@@ -293,6 +293,28 @@ pub fn grips(d: &Drawing, insert: Handle) -> Vec<DynGrip> {
                     });
                 }
             }
+            ParameterKind::BasePoint { at } => {
+                // A real BLOCKBASEPOINTPARAMETER's own grip looks and behaves like a Point
+                // parameter's (a draggable square moving the block's base point), but it has no
+                // label/property of its own (confirmed: see `ParameterKind::BasePoint`'s own doc
+                // comment) — the Properties palette shows nothing for it, so `property` is empty.
+                let at = match r.values.get(&p.node) {
+                    Some(Value::Point { at }) => *at,
+                    _ => *at,
+                };
+                if shown(p.node, grip(0)) {
+                    let at = world(at);
+                    out.push(DynGrip {
+                        node: p.node,
+                        part: GripPart::At,
+                        shape: GripShape::Point,
+                        at,
+                        dir: Vec2::ZERO,
+                        property: String::new(),
+                        choices: Vec::new(),
+                    });
+                }
+            }
             _ => {}
         }
         if out.len() >= MAX_GRIPS {

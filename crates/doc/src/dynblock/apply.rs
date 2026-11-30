@@ -103,7 +103,7 @@ fn current(m: &DynamicBlock, values: &BTreeMap<i32, Value>, node: i32) -> Option
         (_, Some(Value::Point { at })) => Val::Point(*at),
         (_, Some(Value::Points { base, end })) => Val::Points(*base, *end),
         (ParameterKind::Visibility { states, .. }, None) => Val::Text(states.first().map(|s| s.name.clone()).unwrap_or_default()),
-        (ParameterKind::Point { at, .. }, None) => Val::Point(*at),
+        (ParameterKind::Point { at, .. } | ParameterKind::BasePoint { at }, None) => Val::Point(*at),
         (
             ParameterKind::Linear { base, end, .. }
             | ParameterKind::Polar { base, end, .. }
@@ -422,6 +422,10 @@ pub fn drag_grip(d: &mut Drawing, insert: Handle, node: i32, part: super::GripPa
         }
         (ParameterKind::Point { label, .. }, GripPart::At) => {
             let Some(Val::Point(at)) = current(&m, &r.values, node) else { return Err(format!("{label} has no position.")) };
+            plan.set.insert(node, Val::Point(Vec3::new(q.x, q.y, at.z)));
+        }
+        (ParameterKind::BasePoint { .. }, GripPart::At) => {
+            let Some(Val::Point(at)) = current(&m, &r.values, node) else { return Err("The base point has no position.".into()) };
             plan.set.insert(node, Val::Point(Vec3::new(q.x, q.y, at.z)));
         }
         (ParameterKind::Polar { label, .. }, GripPart::End) => {
@@ -1264,6 +1268,97 @@ mod tests {
         f.objects.extend([param_obj, graph_obj, dict_obj]);
         f.records.entry(key).or_default().xdict = Some(xdict);
         (d, r)
+    }
+
+    /// A BasePoint parameter member (graph id 1), one point, grip id 93.
+    fn one_point_param(handle: Handle, owner: Handle, at: Vec3) -> ForeignObject {
+        let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+        tags.push(tag(100, "AcDbEvalExpr"));
+        tags.push(tag(90, "1"));
+        tags.push(tag(100, "AcDbBlockElement"));
+        tags.push(tag(300, "BasePoint1"));
+        tags.push(tag(100, "AcDbBlockParameter"));
+        tags.push(tag(280, "0")); // no Properties entry, confirmed real behaviour
+        tags.push(tag(100, "AcDbBlock1PtParameter"));
+        tags.extend(pt(1010, at));
+        tags.push(tag(93, "11")); // the grip's id
+        ForeignObject { handle, kind: "BLOCKBASEPOINTPARAMETER".into(), tags }
+    }
+
+    /// A drawing with block "B" (no entities of its own) carrying one hand-authored BasePoint
+    /// parameter, and a reference to it (same fixture shape as `fixture_with_param`, just for a
+    /// one-point parameter: `author.rs` doesn't write BasePoint yet, only the reader does).
+    fn basepoint_fixture() -> (Drawing, Handle) {
+        let mut d = Drawing::new_imperial();
+        d.blocks.insert("B".into(), std::sync::Arc::new(Block::new("B")));
+        let ins = Insert {
+            block: "B".into(),
+            insert: Vec3::ZERO,
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: Vec::new(),
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        let r = d.add(&crate::Space::Model, crate::Common::default(), EntityKind::Insert(ins)).expect("insert added");
+        let key: crate::foreign::ForeignKey = ("BLOCK_RECORD".to_string(), "B".to_string());
+        let record_handle = d.new_handle();
+        let graph = d.new_handle();
+        let xdict = d.new_handle();
+        let param_h = d.new_handle();
+        let param_obj = one_point_param(param_h, graph, Vec3::new(2.0, 3.0, 0.0));
+        let graph_obj = ForeignObject {
+            handle: graph,
+            kind: "ACAD_EVALUATION_GRAPH".into(),
+            tags: vec![tag(5, graph.hex()), tag(330, xdict.hex()), tag(100, "AcDbEvalGraph"), tag(360, param_h.hex())],
+        };
+        let dict_obj = ForeignObject {
+            handle: xdict,
+            kind: "DICTIONARY".into(),
+            tags: vec![
+                tag(5, xdict.hex()),
+                tag(330, record_handle.hex()),
+                tag(100, "AcDbDictionary"),
+                tag(280, "1"),
+                tag(281, "1"),
+                tag(3, "ACAD_ENHANCEDBLOCK"),
+                tag(360, graph.hex()),
+            ],
+        };
+        let f = std::sync::Arc::make_mut(&mut d.foreign);
+        f.targets.insert(record_handle, key.clone());
+        f.objects.extend([param_obj, graph_obj, dict_obj]);
+        f.records.entry(key).or_default().xdict = Some(xdict);
+        (d, r)
+    }
+
+    #[test]
+    fn basepoint_parameter_has_no_label_but_shows_a_point_grip() {
+        let (d, r) = basepoint_fixture();
+        // Confirmed real-AutoCAD behaviour (see `ParameterKind::BasePoint`'s own doc comment):
+        // no Properties-palette entry at all, unlike every other parameter with a grip.
+        let (_, props) = super::super::custom_properties(&d, r).expect("a dynamic block reference");
+        assert!(props.is_empty(), "BasePoint shows no custom property");
+        let g = super::super::grips(&d, r);
+        let grip = g.iter().find(|g| g.node == 1).expect("the base point grip is shown");
+        assert_eq!(grip.part, super::super::GripPart::At);
+        assert_eq!(grip.shape, super::super::GripShape::Point);
+        assert_eq!((grip.at.x, grip.at.y), (2.0, 3.0));
+        assert!(grip.property.is_empty());
+    }
+
+    #[test]
+    fn dragging_a_basepoint_grip_moves_the_base_point() {
+        let (mut d, r) = basepoint_fixture();
+        let g = super::super::grips(&d, r);
+        let node = g.iter().find(|g| g.node == 1).expect("the base point grip is shown").node;
+        drag_grip(&mut d, r, node, super::super::GripPart::At, Vec2::new(5.0, 7.0)).expect("the grip can be dragged");
+        let r2 = reference(&d, r).expect("still a reference");
+        let Some(Value::Point { at }) = r2.values.get(&node) else { panic!("expected a recorded point value") };
+        assert_eq!((at.x, at.y), (5.0, 7.0));
     }
 
     fn polar_fixture() -> (Drawing, Handle) {
