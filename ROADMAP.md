@@ -22,7 +22,7 @@ pre-alpha. Beta is ≈ 560–880 h away.
 |---|---|---|
 | Feature breadth (AutoCAD for Mac menu items with a live command) | **60%** (296 / 491; 2D menus only ≈ 65%) | measured ([parity-checklist.md](docs/parity-checklist.md) + UI-only commands) |
 | Ready for real work | **≈ 43%** | re-audited ([target-app-parity.md](docs/target-app-parity.md)) |
-| Mainstream practitioner (2D drafter) | **≈ 31%** (lower than the full number: file exchange, stability and interaction discounts multiply) | re-audited ([target-app-parity.md](docs/target-app-parity.md#mainstream-practitioner)) |
+| Mainstream practitioner (2D drafter) | **≈ 34%** (lower than the full number: file exchange, stability and interaction discounts multiply) | re-audited ([target-app-parity.md](docs/target-app-parity.md#mainstream-practitioner)) |
 | Essentials user | **≈ 48%** | re-audited ([target-app-parity.md](docs/target-app-parity.md#essentials-user)) |
 | Remaining to alpha | **≈ 100–160 h** (the gate rows) | estimated |
 | Remaining to beta | **≈ 560–880 h** (≈ 150–240 h elapsed with 4–6 agents) | estimated |
@@ -33,7 +33,7 @@ pre-alpha. Beta is ≈ 560–880 h away.
 | Audience | Ready % | Opus 5.5 agent wall-clock hours to ~95% | Work that dominates |
 |---|---:|---|---|
 | Full target (ready for real work) | ≈ 43% | ≈ 1,020–1,650 h (≈ 70% parallelises across 4–6 agents: ≈ 270–430 h elapsed) | 3D kernel (300–450 h, still untouched), DWG/DXF binary fidelity, AutoLISP/ecosystem depth, a real draggable Block Editor UI (authoring is JSON-command-only), localization |
-| Mainstream practitioner (2D drafter) | ≈ 31% | ≈ 510–800 h (≈ 70% parallelises: ≈ 135–215 h elapsed) | lossless DWG exchange and a real-file corpus, precision input (tracking, dynamic input), 2D geometry precision (spline/ellipse offset, curve intersection), dynamic-block Block Editor UI, annotation depth |
+| Mainstream practitioner (2D drafter) | ≈ 34% | ≈ 480–750 h (≈ 70% parallelises: ≈ 125–200 h elapsed) | lossless DWG exchange and a real-file corpus, custom-class entities through DWG (acadrust gap), precision input (tracking, dynamic input), 2D geometry precision (spline/ellipse offset, curve intersection), dynamic-block Block Editor UI, annotation depth |
 | Essentials user | ≈ 48% | ≈ 130–210 h (≈ 50% parallelises across 3 agents: ≈ 55–105 h elapsed) | stubbed options in basic draw/modify commands (array grips, CV editing), opening DWGs people send, plot dialog |
 
 Hours are subsets (essentials ⊂ mainstream ⊂ full) and use the calibration in [target-app-parity.md](docs/target-app-parity.md#remaining-effort-and-how-it-was-calibrated): ≈ 25 commands

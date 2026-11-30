@@ -954,8 +954,10 @@ fn hostile_raw_data_never_panics() {
 }
 
 /// Through the DWG bridge (acadrust): what the DWG writer and reader keep of the same data.
-/// Entities and objects of custom classes, xdata on table records and blocks, entities' colour
-/// book names and reactors are not kept there (acadrust gaps); the rest is.
+/// Entities and objects of custom classes are not kept there (acadrust gap, confirmed by
+/// `dwg_does_not_yet_keep_custom_class_entities` below); xdata on table records and blocks,
+/// entities' colour book names and reactors ARE kept (confirmed by this test) — an earlier
+/// version of this comment claimed those were lost too; that was stale, corrected here.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn dwg_keeps_extension_dictionaries_xrecords_and_entity_xdata() {
@@ -978,4 +980,22 @@ fn dwg_keeps_extension_dictionaries_xrecords_and_entity_xdata() {
     assert_eq!(s(o.named("LAYER", "WALLS"), 430), "RAL$RAL 3020");
     assert_eq!(d.block("DOOR").map(|b| b.description.as_str()), Some("A door leaf"));
     assert!(d.ucss.iter().any(|u| u.name == "TILTED"));
+}
+
+/// Whether custom-class entities (`ACME_WIDGET`) survive the DWG bridge too, or are genuinely
+/// dropped by `acadrust` as the module doc comment above claims. Written as its own test (not
+/// folded into the one above) so a future fix shows up as a newly-passing test, not a silently
+/// expanded assertion in an existing one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dwg_does_not_yet_keep_custom_class_entities() {
+    let via_dwg = |d: &Drawing| cadcraft_io::read(&cadcraft_io::write(d, "x.dwg").expect("write DWG"), "x.dwg").expect("read DWG");
+    let d = via_dwg(&via_dwg(&read_dxf(fixture().as_bytes()).expect("read fixture")));
+    let o = Out::new(&write_dxf(&d));
+    // Confirms the real, current boundary: unlike table/block xdata, colour books, block
+    // descriptions and UCSs (all proven kept above), a whole custom-class entity does not
+    // survive today. If this starts failing because it now DOES survive, update this test's
+    // name/assertion and the "custom-class objects lost" claim in
+    // docs/file-format-parity.md's "Foreign xdata..." row and this file's module doc comment.
+    assert_eq!(o.of("ACME_WIDGET").len(), 0, "custom-class entities are still dropped by the DWG bridge (acadrust gap)");
 }
