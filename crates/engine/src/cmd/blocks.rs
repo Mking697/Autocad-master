@@ -22,6 +22,7 @@ mod attedit;
 mod burst;
 mod dyngrip;
 mod extract;
+mod image;
 pub(crate) mod refedit;
 mod xclip;
 
@@ -84,6 +85,7 @@ pub fn specs() -> Vec<CommandSpec> {
         xclip::spec(),
         extract::dataextraction_spec(),
         extract::eattext_spec(),
+        image::spec(),
     ]
     .into_iter()
     .chain(attribs::attdisp_menu_specs())

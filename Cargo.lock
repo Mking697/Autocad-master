@@ -659,6 +659,7 @@ dependencies = [
  "cadcraft-io",
  "cadcraft-render",
  "craft-docpath",
+ "image",
  "libc",
  "log",
  "rstar",
