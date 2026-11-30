@@ -1,6 +1,6 @@
 # Target-app parity: CADCraft vs AutoCAD 2027
 
-> **Last reviewed:** 2026-11-23 · **Last updated:** 2026-11-23 · **Change:** major (fresh full weighted re-audit: three parallel agents re-read actual source + `git log --since=2026-10-24` for all 14 feature-area rows and all 9 cross-cutting dimensions, rather than trusting stale docs/gaps.md prose. Features dimension 41% → **≈ 43%**; ready for real work 38% → **≈ 41%**; mainstream practitioner 28% → **≈ 30%**; essentials user 46% → **≈ 48%**. Feature breadth (296/491=60%) unchanged, already fresh from 2026-11-21) · **Target:** Autodesk AutoCAD 2027
+> **Last reviewed:** 2026-11-30 · **Last updated:** 2026-11-30 · **Change:** major (full follow-up re-audit completing the 2026-11-23 → 2026-11-30 window: 3 parallel agents covered the remaining 7 feature-area rows plus all 8 non-Features cross-cutting dimensions, on top of the 7 feature-area rows a prior pass in this same window already corrected. Features dimension 43% → **≈ 45%** (Modify 52→53%, Geometry precision 41→45%, Dimensions 47→52%, Leaders/tables/fields 27→29%, Blocks/attrs/xrefs 30→40%, Layouts/plotting 38→41%; Draw/Layers/Text/Hatch/Inquiry/Constraints/3D/Collaboration confirmed unchanged — no commits touched them). Ready for real work 41% → **≈ 43%** (UI/UX 48→50%, File formats 31→34% with a stale-claim correction, Stability 42→43%, Hardware 45→48% reclassified off a DX12/WARP graphics fix; Performance/Ecosystem/Platforms/Localization/AI confirmed unchanged). Mainstream practitioner 30% → **≈ 31%**; essentials user unchanged at **≈ 48%** (none of the touched rows are essentials-tier commands). Feature breadth unchanged at 296/491=60% (450 registered commands, up from 445, measured via the routine `cargo xtask parity` refresh). Remaining to full parity ≈ 1,220–1,970h → **≈ 1,165–1,889h**) · **Target:** Autodesk AutoCAD 2027
 
 The authoritative assessment of how close CADCraft is to AutoCAD, and how much Opus 5.5 work
 remains. [ROADMAP.md](../ROADMAP.md) summarises it, [gaps.md](gaps.md) lists every shortfall,
@@ -12,15 +12,15 @@ and the deep checklists are [geometry-parity.md](geometry-parity.md),
 
 | Number | Value | Kind |
 |---|---|---|
-| **Feature breadth** (AutoCAD for Mac menu items with a live command) | **296 / 491 = 60%** by `cargo xtask parity` (measured 2026-11-21, unchanged this pass; mechanical source scan, UI-only items not included) | measured ([parity-checklist.md](parity-checklist.md), `cargo xtask parity`) |
+| **Feature breadth** (AutoCAD for Mac menu items with a live command) | **296 / 491 = 60%** by `cargo xtask parity` (measured 2026-11-21; unchanged this pass, 450 registered commands up from 445; mechanical source scan, UI-only items not included) | measured ([parity-checklist.md](parity-checklist.md), `cargo xtask parity`) |
 | Feature breadth, 2D menus only (excluding 150 3D items) | **≈ 65%** (222 / 341 by `cargo xtask parity`'s rule) | measured (source scan, 2026-10-10) |
-| Feature depth, weighted by use (features dimension) | **≈ 43%** | re-audited (table below) |
-| **Ready for real work** | **≈ 41%** | re-audited (dimension table below; weighted 40.8%) |
-| Mainstream practitioner (2D drafter, weekly tools) | **≈ 30%** | re-audited ([below](#mainstream-practitioner)) |
+| Feature depth, weighted by use (features dimension) | **≈ 45%** | re-audited (table below) |
+| **Ready for real work** | **≈ 43%** | re-audited (dimension table below; weighted 42.7%) |
+| Mainstream practitioner (2D drafter, weekly tools) | **≈ 31%** | re-audited ([below](#mainstream-practitioner)) |
 | Essentials user (core tools, default settings) | **≈ 48%** | re-audited ([below](#essentials-user)) |
-| Remaining to alpha (gate rows) | **≈ 100–160 Opus 5.5 hours** | estimated |
-| Remaining to beta | **≈ 560–880 Opus 5.5 hours** | estimated |
-| Remaining to full parity | **≈ 1,220–1,970 Opus 5.5 hours** | estimated |
+| Remaining to alpha (gate rows) | **≈ 100–160 Opus 5.5 hours** | estimated (not independently re-derived this pass) |
+| Remaining to beta | **≈ 560–880 Opus 5.5 hours** | estimated (not independently re-derived this pass) |
+| Remaining to full parity | **≈ 1,165–1,889 Opus 5.5 hours** | estimated (sum of the re-audited per-dimension ranges below) |
 
 Stage: **pre-alpha**. Four of the five core workflows fail the [alpha gate](roadmap.md#alpha-gate) (precise drafting with tracking, blocks, plotting, lossless DWG save), and ready for real work is under the ~40% alpha bar (now just over it in the weighted composite, but the gate is pass/fail per workflow, not the composite — still pre-alpha). Alpha is ≈ 100–160 h away.
 
@@ -72,38 +72,38 @@ Share), Sheet Set Manager administration, specialist hardware, languages other t
 | Area (weekly use) | Weight | Depth | Weighted |
 |---|---:|---:|---:|
 | Draw (2D) | 15% | 60% | 9.0 |
-| Modify | 18% | 52% | 9.4 |
+| Modify | 18% | 53% | 9.5 |
 | Precision input (snaps, tracking, coordinate entry, dynamic input) | 13% | 40% | 5.2 |
 | Layers and properties | 8% | 72% | 5.8 |
-| Dimensions | 10% | 47% | 4.7 |
+| Dimensions | 10% | 52% | 5.2 |
 | Text and MTEXT | 6% | 35% | 2.1 |
-| Leaders and tables | 3% | 27% | 0.8 |
+| Leaders and tables | 3% | 29% | 0.9 |
 | Hatch | 5% | 38% | 1.9 |
-| Blocks, attributes, xrefs | 8% | 30% | 2.4 |
-| Layouts and plotting | 8% | 38% | 3.0 |
+| Blocks, attributes, xrefs | 8% | 40% | 3.2 |
+| Layouts and plotting | 8% | 41% | 3.3 |
 | Inquiry and utilities (incl. autosave) | 3% | 32% | 1.0 |
 | Command line and navigation | 3% | 58% | 1.7 |
-| **Average depth** | 100% | | **≈ 47.0%** |
+| **Average depth** | 100% | | **≈ 48.8%** |
 
-Depths are the area percentages above and in [ui-parity.md](ui-parity.md), re-audited 2026-11-23
-against actual source (`crates/engine/src/cmd/*`) and `git log --since=2026-10-24`: Modify,
-Layers/properties, Dimensions, Leaders/tables, Hatch, Blocks/xrefs and Layouts/plotting all got
-small real bumps (OVERKILL, MLEDIT tee mitering, colour books, Match Properties Settings dialog,
-DIMALTTD/DIMALTTZ fix, Geometric Tolerance dialog, table word-wrap, XCLIP, Object Grouping
-dialog, viewport-clip coupling); precision input and command line/navigation found no direct
-evidence of movement and are carried forward unchanged. File I/O is not an area here; it is
-counted once, as the file-exchange discount.
+Depths re-audited 2026-11-30 against actual source and `git log --since=2026-11-23`: Modify
+(exact line-ellipse TRIM/EXTEND), Dimensions (DimStyle Manager dialog), Leaders/tables (MLeader
+block-content fields), Blocks/xrefs (five dynamic-block authoring slices, Polar/Xy/BasePoint
+grips, real XCLIP rendering) and Layouts/plotting (real binary CTB/STB codec) all got real bumps
+this window; Draw, Precision input, Layers, Text, Hatch, Inquiry and Command line/navigation
+found no direct evidence of movement and are confirmed unchanged. File I/O is not an area here;
+it is counted once, as the file-exchange discount.
 
 | Discount | Factor | Evidence |
 |---|---:|---|
-| Interaction fidelity (beyond the precision-input area) | ×0.90 | hot-grip options ignored (array grips still explicitly unimplemented, `array.rs:572,945`), no context menus, selection keywords W/C/F/WP/CP rejected (#224), transparent 'ZOOM cancels the running command (#220), ELLIPSE/BREAK keywords ignored (#219) — unchanged this pass |
-| Stability on real machines | ×0.88 | CI now gates every pull request (not just pushes to main) via `cargo xtask ci` (fmt, clippy, tests, assets, layers, wasm) — closes the prior "no CI runs the Rust tests on PRs" gap; several of the 48 commits since 2026-10-24 are closed-issue proofs rather than new regressions (#166, #44, #134 confirmed already fixed); no full-command UI smoke test yet (S5 open) |
-| Exchanging files with AutoCAD users | ×0.80 | saves drop unmodelled entities, images, layer states, multileader styles, true colours and more (#79, #201, #204, #208, #209, #213, #223); never checked in AutoCAD; a 10 MB DWG failed (#57); no binary-DWG-fidelity work landed since 2026-10-24 |
+| Interaction fidelity (beyond the precision-input area) | ×0.90 | hot-grip options ignored (array grips still explicitly unimplemented, `array.rs:574,948,677,1057`), no context menus, selection keywords W/C/F/WP/CP rejected (#224), transparent 'ZOOM cancels the running command (#220), ELLIPSE/BREAK keywords ignored (#219) — confirmed unchanged this pass |
+| Stability on real machines | ×0.88 | CI gate unchanged this window; a real cross-crate `GripShape` non-exhaustive-match regression was found and fixed, and a self-corrected false "DWG data loss" finding (Top-10 #1) — both evidence the gate chain works, not new gate changes; no full-command UI smoke test yet (S5 open) |
+| Exchanging files with AutoCAD users | ×0.80 | saves still drop unmodelled entities, images, layer states, multileader styles, true colours and more (#79, #201, #204, #208, #209, #213, #223); never checked in AutoCAD; a 10 MB DWG failed (#57); FF3 added R12 DXF/R14 DWG *version* support this window but didn't touch the existing-save fidelity gaps above, so the discount itself is unchanged |
 
-**Mainstream practitioner ≈ 47.0% × 0.90 × 0.88 × 0.80 ≈ 30%** (re-audited 2026-11-23). It is lower than
-ready for real work (≈ 41%) for CADCraft, unlike most apps: the full number credits additively
+**Mainstream practitioner ≈ 48.8% × 0.90 × 0.88 × 0.80 ≈ 31%** (re-audited 2026-11-30). It is lower than
+ready for real work (≈ 43%) for CADCraft, unlike most apps: the full number credits additively
 what CADCraft does well beyond 2D drafting (platforms 80%, performance 60%, ecosystem 22%), while
 here the three blockers a working drafter hits every day multiply.
+
 
 **User evidence** (GitHub issues, PRs and comments, excluding maintainers, counted 2026-10-10):
 97 issues filed (60 closed, 37 open) and 127 PRs from 19 outside authors. Praise: 2 (#65:
@@ -136,10 +136,9 @@ annotation styles, exchange edge cases and everything excluded above.
 | Print or export to PDF | 3% | 47% | 1.4 |
 | **Average depth** | 100% | | **≈ 65.5%** |
 
-Re-audited 2026-11-23: Launch/Start tab and Layers nudged up with stability (CI gate) and the
-colour-book/Match-Properties-dialog landings; basic dimensions and Print/PDF nudged up with the
-matching feature-area rows; everything else found no direct evidence of movement since 2026-10-24
-and is carried forward unchanged.
+Re-audited 2026-11-30: confirmed unchanged since 2026-11-23 — none of this window's 35 commits
+(dynamic-block authoring, exact line-ellipse math, DimStyle dialog, MLeader fields, CTB/STB codec,
+DX12/WARP graphics fix) touch an essentials-tier command or discount; carried forward unchanged.
 
 | Discount | Factor | Evidence |
 |---|---:|---|
@@ -157,37 +156,39 @@ presence: an option that prints "not available yet" doesn't count.
 
 | Area | Weight | Parity | Remaining (Opus 5.5 h) | Evidence and main gaps | Doc |
 |---|---:|---:|---|---|---|
-| Draw (2D) | 13% | 60% | 15–25 | **Unchanged since 2026-10-24** (re-audited): only touch in scope was BREAKLINE's Block option importing a symbol from a .dwg/.dxf (#E3), a minor addition. `draw.rs:1323` still returns "CV: not available yet" for control-vertex editing. ARC 11/11, CIRCLE 6/6, RECTANG all options, REVCLOUD, WIPEOUT, XLINE, PLINE/SPLINE options done; MLINE, REGION and HELIX are objects; isometric drafting done | [gaps](gaps.md#features) |
-| Modify | 15% | 52% | 35–55 | Up (re-audited): OVERKILL segment-vs-object overlap detection (`cmd/overkill.rs`), MLEDIT tee mitering (`cmd/draw2/mline.rs`), clipped-viewport/clip-boundary coupling on MOVE/COPY/SCALE/STRETCH (`cmd/layout/viewports.rs`) all landed since 2026-10-24. Array grip-editing still explicitly unimplemented (`array.rs:572,945`, `array/edit.rs:749`) | [gaps](gaps.md#features) |
-| Geometry precision | 10% | 41% | 65–105 | Up slightly (re-audited): a new Weiler-Atherton-style boundary-split module (`cmd/inquiry/regions/region_merge.rs`) lets UNION/SUBTRACT/INTERSECT handle properly-crossing region boundaries, not just touching ones; scoped to region booleans only — ellipse/spline intersection, offset and closest-point code in `crates/geom` untouched, still tessellated | [geometry-parity](geometry-parity.md) |
-| Layers and properties | 7% | 72% | 8–13 | Up (re-audited): `-LAYER`/`-ATTEDIT` Color now resolves colour-book colours (`cmd/layer/prompts.rs`), a standalone Match Properties Settings dialog landed (`cmd/props/matchprop.rs`, `ui-egui/src/*`). Linetype count (19 of ~45) and transparency/Quick Properties unchanged | [gaps](gaps.md#features) |
-| Dimensions | 9% | 47% | 22–32 | Up (re-audited): DIMALTTD/DIMALTTZ now actually format the alternate measurement's tolerance (previously had no effect); a shared tolerance-frame builder backs a new Geometric Tolerance dialog and LEADER/QLEADER GD&T annotation. Still no DIMSTYLE manager dialog (confirmed: no such file in `crates/ui-egui`) | [gaps](gaps.md#features) |
-| Text and MTEXT | 6% | 35% | 30–45 | **Unchanged since 2026-10-24** (re-audited): only touch in scope was TXT2MTXT's uniform line-spacing option, a text-import utility, not MTEXT itself. No FIELD command exists anywhere in `crates/engine/src/cmd/*.rs`; editor still a dialog not in-place; no SHX | [gaps](gaps.md#features) |
-| Leaders, tables, fields | 4% | 27% | 23–33 | Up slightly (re-audited): table cells now word-wrap with row growth (`crates/render/src/table.rs`, tested); LEADER/QLEADER gained GD&T annotation via the shared tolerance-frame builder. Still no MLEADEREDIT/ALIGN/COLLECT, no FIELD — confirmed unchanged by source inspection | [gaps](gaps.md#features) |
-| Hatch and gradients | 5% | 38% | 13–22 | Up (re-audited, partly a stale-claim correction): still 23 of ~85 patterns; Hatch/Gradient dialog gained a real Preview button; the prior "gradients render flat" claim was **false** — `crates/render/src/hatch.rs` has rendered true 64-level stepped gradients since initial import, corrected here | [gaps](gaps.md#features) |
-| Blocks, attributes, xrefs, groups | 9% | 30% | 70–108 | Up (re-audited): XCLIP landed (`cmd/blocks/xclip.rs`) but is data-model-only — canvas/plot rendering isn't clipped and DXF/DWG doesn't persist the clip, so it's lost on save/reopen (`docs/xclip.md:7-10`); a real Object Grouping dialog + GROUPDISPLAYMODE landed; BATTMAN multiline editing landed. Dynamic-block authoring still fully absent (`cmd/blocks/bedit.rs:123-126` explicitly refuses to edit dynamic parameters/actions) | [gaps](gaps.md#features) |
-| Layouts, viewports, plotting | 9% | 38% | 30–45 | Up (re-audited, partly a stale-claim correction): clipped-viewport/clip-boundary coupling landed (F15); the prior "no MVIEW Restore" claim was **false** — `cmd/layout/viewports.rs` has a fully working named-viewport-configuration Restore with its own prompt machine, corrected here. Plot styles, PUBLISH, polygonal/object/clipped viewports unchanged | [gaps](gaps.md#features) |
-| Inquiry and utilities | 4% | 32% | 28–42 | Up slightly (re-audited): COMPARE gained per-layout `allTabs` diffing and COMPAREEXPORT now puts each compared set into its own block (both incremental polish on an existing feature). BOQ gained cost/rate calculation + CSV export, but BOQ has no AutoCAD equivalent so doesn't move AutoCAD-parity depth. DIST/AREA/ID/LIST/MEASUREGEOM/COUNT/QuickCalc/AUDIT unchanged | [gaps](gaps.md#features) |
-| Parametric constraints | 2% | 50% | 20–30 | **Confirmed unchanged since 2026-10-24** (re-audited): no real commits touched `crates/constraints` in the window; still all 12 geometric and dimensional constraints, own LM solver, DOF report, CONSTRAINTINFER | [geometry-parity](geometry-parity.md#constraint-solver--50) |
-| 3D modelling, visualisation, rendering | 5% | 2% | 300–450 | **Confirmed unchanged since 2026-10-24** (re-audited): direct search found no `*3d*` files anywhere under `crates/`, no UCS/3dorbit/extrude/solid-modelling commands — still the largest single remaining gap | [gaps](gaps.md#features) |
-| Collaboration and cloud (Sheet Set Manager, Share, Traces, Markup Import, Activity Insights, DWG Compare) | 2% | 15% | 35–62 | Up (re-audited, a stale-claim correction): the row's own "DWG Compare" sub-feature is **not absent** — COMPARE + COMPAREEXPORT (`cmd/file/compare.rs`, `cmd/file/compare/export.rs`, 552+703 lines) is a complete, working implementation, corrected here. The other 5 of 6 listed sub-features (Sheet Set Manager, Share, Traces, Markup Import, Activity Insights) confirmed fully absent — no `sheetset`/`SheetSet` references anywhere in `crates/` | [gaps](gaps.md#features) |
-| **Features dimension** | 100% | **≈ 43%** | **694–1,067** | | |
+| Draw (2D) | 13% | 60% | 15–25 | **Confirmed unchanged since 2026-11-23** (re-audited): `git log --since=2026-11-23` has zero commits touching `draw.rs`/`draw2/*`. `draw.rs:1323` still returns "CV: not available yet" for control-vertex editing. ARC 11/11, CIRCLE 6/6, RECTANG all options, REVCLOUD, WIPEOUT, XLINE, PLINE/SPLINE options done; MLINE, REGION and HELIX are objects; isometric drafting done | [gaps](gaps.md#features) |
+| Modify | 15% | 52% → **53%** | 35–55 → **33–53** | Up slightly (re-audited): TRIM/EXTEND gained exact line–ellipse crossing math (commit `314d0518`, `cmd/modify.rs::line_ellipse_params`/`edge_segments_ex`, lines ~940–1012/1207) replacing tessellated chord candidates for a LINE trimmed/extended across an ELLIPSE edge — narrow, one primitive pair. Array grip-editing still explicitly unimplemented, confirmed unchanged: `cmd/array.rs:574,948,677,1057` all still return "...not available yet" | [gaps](gaps.md#features) |
+| Geometry precision | 10% | 41% → **45%** | 65–105 → **55–90** | Up (re-audited): real new exact math, not tessellated — `crates/geom/src/intersect.rs::line_ellipse` (affine-map derivation, 3 new tests) and `Ellipse::closest` (Newton's method) are wired into OSNAP INT/APP/NEA and XLINE/RAY (`crates/engine/src/snap.rs:347`) and TRIM/EXTEND (`cmd/modify.rs`), closing the prior row's cited ellipse gap. Spline intersection, offset and closest-point remain tessellated/untouched | [geometry-parity](geometry-parity.md) |
+| Layers and properties | 7% | 72% | 8–13 | **Confirmed unchanged since 2026-11-23** (re-audited): the only touching commit (`d0ceb716`, F19) wires the already-existing MATCHPROP Settings dialog (landed 2026-11-21, already counted) to the running command's own "Settings" keyword — a UX-routing convenience, not new dialog depth. Linetype count (19 of ~45) and transparency/Quick Properties unchanged | [gaps](gaps.md#features) |
+| Dimensions | 9% | 47% → **52%** | 22–32 → **18–27** | Up (re-audited): a real Dimension Style Manager dialog landed (`ui-egui/src/managers.rs::dimstyle`, ~214 lines: style list, Set Current/New, ~45 of DimStyle's ~65 fields), routed through the already-complete `run_dimstyle`/`apply_fields` — closes the prior audit's cited gap verbatim. Still no pickers for 11 colour/block-name/linetype/lineweight fields, no 7-tab AutoCAD layout | [gaps](gaps.md#features) |
+| Text and MTEXT | 6% | 35% | 30–45 | **Confirmed unchanged since 2026-11-23** (re-audited): zero commits touch any text/mtext files in the window. No FIELD command exists anywhere in `crates/engine/src/cmd/*.rs`; editor still a dialog not in-place; no SHX | [gaps](gaps.md#features) |
+| Leaders, tables, fields | 4% | 27% → **29%** | 23–33 → **21–31** | Up slightly (re-audited): MLEADERSTYLE's already-engine-modeled block-content fields (`annotative`/`block`/`blockScale`/`blockCenter`) are now exposed in `managers.rs::mleader_style`, which previously showed only 5 of 11 fields — the engine (`cmd/props.rs::run_mleaderstyle`) was already complete, only the dialog lagged. `blockAttribs` key/value UI and FIELD remain absent | [gaps](gaps.md#features) |
+
+| Hatch and gradients | 5% | 38% | 13–22 | **Confirmed unchanged since 2026-11-23** (re-audited): `git log --since=2026-11-23` has zero commits touching `cmd/hatch`, `render/src/hatch.rs` or `doc/src/library.rs`; still 23 of ~85 patterns, no new claims to correct | [gaps](gaps.md#features) |
+| Blocks, attributes, xrefs, groups | 9% | 30% → **40%** | 70–108 → **48–75** | Up substantially (re-audited, 9 commits touch this row): dynamic-block **authoring** went from fully absent to five real vertical slices — Linear+Stretch, Point+Move, Visibility, Rotation+Rotate, Flip, each via `bparameter`/`bactiontool` JSON commands (`crates/doc/src/dynblock/author.rs:44-404`) with its own BSAVE→DXF-byte-round-trip engine test (`crates/engine/tests/bparameter_bactiontool.rs`, 334 lines, 5 `#[test]`s). The old claim that `cmd/blocks/bedit.rs:123-126` "explicitly refuses to edit dynamic parameters/actions" is now **false** and corrected: it only echoes a (stale) hint mentioning just Linear/Stretch (`bedit.rs:126`) while BPARAMETER/BACTIONTOOL already author all five kinds. Also landed: Polar/Xy parameters read from other programs' files are no longer inert — they get draggable grips and Properties-palette entries (`crates/doc/src/dynblock/grips.rs:233,256`), and BasePoint parameter gained a grip too (`grips.rs:296`, commit f980e3cb). XCLIP rendering is real now: clipped block/xref geometry is genuinely hidden on canvas *and* in plot/export, not just in the data model (`crates/render/src/clip.rs` `PolyClip`/`new_inverted`, `crates/render/src/lib.rs:1784-1819`, proven by `crates/render/tests/it/xclip.rs`'s 6 tests including invert and plot-parity). Still missing: authoring is JSON-command-only with no draggable Block Editor UI graphics; XCLIP still has no DXF/DWG `SPATIAL_FILTER` persistence (confirmed current, `docs/xclip.md:7-10`); MINSERT array copies still share one clip boundary | [gaps](gaps.md#features) |
+| Layouts, viewports, plotting | 9% | 38% → **41%** | 30–45 → **26–40** | Up slightly (re-audited, 1 commit touches this row): plot styles moved from "unchanged" to real — a genuine binary CTB/STB codec (60-byte header, zlib-DEFLATE body, full key/value grammar) now backs `STYLESMANAGER`'s load/save (`crates/doc/src/ctb.rs`, 368 lines, wired at `cmd/layout/plotstyle.rs:301-352`), not a stub. PUBLISH, polygonal/object/clipped-viewport authoring, and everything else in the row unchanged | [gaps](gaps.md#features) |
+| Inquiry and utilities | 4% | 32% | 28–42 | **Confirmed unchanged since 2026-11-23** (re-audited): `git log --since=2026-11-23` has zero commits under `crates/engine/src/cmd/inquiry`; the COMPARE/BOQ polish cited in the prior audit was from the *previous* window (2026-10-24→2026-11-23), not this one — no new movement to report | [gaps](gaps.md#features) |
+| Parametric constraints | 2% | 50% | 20–30 | **Confirmed unchanged since 2026-11-23** (re-audited): `git log --since=2026-11-23` has zero commits touching `crates/constraints`; still all 12 geometric and dimensional constraints, own LM solver, DOF report, CONSTRAINTINFER | [geometry-parity](geometry-parity.md#constraint-solver--50) |
+| 3D modelling, visualisation, rendering | 5% | 2% | 300–450 | **Confirmed unchanged since 2026-11-23** (re-audited): direct search still finds no `*3d*` files anywhere under `crates/`, no UCS/3dorbit/extrude/solid-modelling commands, and no commits in the window touch anything 3D-shaped — still the largest single remaining gap | [gaps](gaps.md#features) |
+| Collaboration and cloud (Sheet Set Manager, Share, Traces, Markup Import, Activity Insights, DWG Compare) | 2% | 15% | 35–62 | **Confirmed unchanged since 2026-11-23** (re-audited): `git log --since=2026-11-23` has zero commits under `cmd/file/compare`; the COMPARE/COMPAREEXPORT completeness noted previously was from the *prior* window — no new movement, and `sheetset`/`SheetSet` still has zero references anywhere in `crates/` | [gaps](gaps.md#features) |
+| **Features dimension** | 100% | **≈ 45%** | **658–1,018** | | |
 
 ## By dimension (ready for real work)
 
 | Dimension | Weight | Parity | Remaining (h) | Kind | Doc |
 |---|---:|---:|---|---|---|
-| Features (table above) | 35% | 43% | 694–1,067 | re-audited | this file |
-| UI/UX fidelity (point entry, snaps, tracking, dynamic input, grips, selection, command line, chrome) | 15% | 48% | 90–150 | re-audited: U12 landed real Ribbon chrome (opt-in Home tab, panels for Insert/Annotate/Parametric/View/Manage/Output/Express Tools, contextual tabs + named Workspaces, customizable quick access toolbar) plus a standalone Match Properties Settings dialog and in-place tolerance editing | [ui-parity](ui-parity.md) |
-| File formats (DWG/DXF fidelity first) | 20% | 31% | 165–275 | re-audited: mostly unchanged since 2026-10-24; only a stale-row proof (Johab/DOS code pages already round-trip) and an SVG-import refinement landed; no DWG-binary-fidelity work found in the window | [file-format-parity](file-format-parity.md) |
-| Stability and correctness | 10% | 42% | 25–40 | re-audited: `.github/workflows/ci.yml` now triggers on `pull_request` (not just push to main) and runs `cargo xtask ci` (fmt, clippy, tests, assets, layers, wasm) via craft-common-actions' gate — closes the prior "no CI runs the Rust tests on PRs" gap; several of the 48 commits since 2026-10-24 are closed-issue proofs (#166, #44, #134) rather than new regressions; S5 (no full-command UI smoke test) still open | [gaps](gaps.md#stability) |
-| Performance | 5% | 60% | 20–40 | **confirmed unchanged since 2026-10-24**: no perf-specific commits found; still internal-numbers-only (200k entities fluent); 1M entities and large DWG loads untested; a 10 MB DWG took ~2 min to fail (#57) | [hardware-parity](hardware-parity.md#performance-on-hardware-internal-numbers-only) |
-| Ecosystem and automation (AutoLISP/Visual LISP, .NET/ObjectARX, CUI, APPLOAD, Express Tools, App Store) | 5% | 22% | 100–170 | Up (re-audited): docs/gaps.md's own Ecosystem section already documents AutoLISP's core language, `command`, entity/selection-set access, `get...` input, APPLOAD with startup-file loading and a `.lsp` file picker, plus CUI's ALIASEDIT Command Aliases dialog — landed since the 2026-10-24 baseline; still no Visual LISP ActiveX/DCL/reactors, no plug-in API, no App Store | [gaps](gaps.md#ecosystem-and-automation) |
-| Hardware | 3% | 45% | 15–25 | **confirmed unchanged since 2026-10-24**: no commits touching GPU/input-device/hardware support found in the window | [hardware-parity](hardware-parity.md) |
-| Platforms | 3% | 80% | 10–20 | Up (re-audited): web build gained real localStorage-backed autosave/Drawing Recovery (#F4); File>Open and save-as-download (#55, #133) and the raw-PDF-bytes plot bug (#134) confirmed already fixed; web still has no DWG support and Windows/Linux get little runtime testing | [gaps](gaps.md#platforms) |
-| Localization | 3% | 5% | 60–100 | **confirmed unchanged since 2026-10-24**: `crates/ui-egui/src/i18n/mod.rs` still carries a single translated catalog (Ukrainian, 936 rows); other BCP-47 mentions there are locale-tag *parsing* code, not additional translated catalogs; none of AutoCAD for Mac's 7 other languages | [localization-parity](localization-parity.md) |
-| AI features (Autodesk Assistant, Smart Blocks, Markup Assist) | 1% | 20% | 40–80 | **confirmed unchanged since 2026-10-24**: no in-app-AI commits found in the window; none of AutoCAD's in-app AI exists; agent control over MCP is a different strength | [gaps](gaps.md#ai-features) |
-| **Ready for real work** | 100% | **≈ 41%** (weighted 40.8%) | **≈ 1,220–1,970** | | |
+| Features (table above) | 35% | 45% | 658–1,018 | re-audited | this file |
+| UI/UX fidelity (point entry, snaps, tracking, dynamic input, grips, selection, command line, chrome) | 15% | 48% → **50%** | 90–150 → **80–140** | Up (re-audited): dynamic-block authoring grew five new BPARAMETER/BACTIONTOOL vertical slices this window (Point+Move, Visibility, Rotation+Rotate, Flip, plus consumer-side Polar/Xy/BasePoint grips) and a real cross-crate `GripShape` non-exhaustive-match regression (silently broke native+wasm builds after the Rotation/Flip work) was found and fixed with genuine distinct grip shapes, not a stub | [ui-parity](ui-parity.md) |
+| File formats (DWG/DXF fidelity first) | 20% | 31% → **34%** | 165–275 → **150–250** | Up, with a stale-claim correction: the prior row's blanket "entity colour books and reactors, custom-class objects lost through DWG" is wrong at the entity level — `crates/io/tests/it/roundtrip_audit.rs` proves entity xdata/xdict/reactors/colour-books/custom-class objects already round-trip losslessly (re-verified, not new work; the original "gap" test was itself malformed). FF3 is genuinely new: R12 ASCII DXF write (`crates/io/src/dxf_write_r12.rs`) and R14 DWG read/write newly exposed (`crates/dwg/src/lib.rs`, `crates/dxf/src/version.rs`); binary R12 DXF and R12 DWG remain explicitly rejected | [file-format-parity](file-format-parity.md) |
+| Stability and correctness | 10% | 42% → **43%** | 25–40 | Slight up: `.github/workflows/` itself is unchanged this window (the PR-gating change predates 2026-11-23); the `GripShape` regression above is itself evidence the existing gate chain (`cargo check`/`cargo xtask wasm`) catches real cross-crate breaks, and a self-corrected false "DWG data loss" finding (Top-10 #1) is a good-practice example. `crates/engine/src/guard.rs` untouched — no new `catch_unwind` coverage | [gaps](gaps.md#stability) |
+| Performance | 5% | 60% | 20–40 | **Confirmed unchanged since 2026-11-23**: no commits touch perf/bench paths | [hardware-parity](hardware-parity.md#performance-on-hardware-internal-numbers-only) |
+| Ecosystem and automation (AutoLISP/Visual LISP, .NET/ObjectARX, CUI, APPLOAD, Express Tools, App Store) | 5% | 22% | 100–170 | **Confirmed unchanged since 2026-11-23**: zero commits touch any LISP/CUI/APPLOAD/Express-Tools path | [gaps](gaps.md#ecosystem-and-automation) |
+| Hardware | 3% | 45% → **48%** | 15–25 → **12–20** | Up (reclassified from Platforms): `2311fffb` (`apps/cadcraft/src/graphics.rs`) makes `graphics::configure` detect a DX12 software ("WARP") adapter on older iGPUs (e.g. Intel HD 4600) and fall back to GL — a hardware-compatibility fix for a specific real-world GPU class | [hardware-parity](hardware-parity.md) |
+| Platforms | 3% | 80% | 10–20 | **Confirmed unchanged since 2026-11-23** (the DX12/WARP fix above is Hardware, not an OS-target change; the web Ribbon-default parity tweak is cosmetic) | [gaps](gaps.md#platforms) |
+| Localization | 3% | 5% | 60–100 | **Confirmed unchanged since 2026-11-23**: `crates/ui-egui/src/i18n/mod.rs` untouched | [localization-parity](localization-parity.md) |
+| AI features (Autodesk Assistant, Smart Blocks, Markup Assist) | 1% | 20% | 40–80 | **Confirmed unchanged since 2026-11-23**: no in-app-AI commits | [gaps](gaps.md#ai-features) |
+| **Ready for real work** | 100% | **≈ 43%** (weighted 42.7%) | **≈ 1,165–1,889** | | |
+
 
 The dimension weights describe what decides whether a professional can switch: features and
 file compatibility dominate.
@@ -225,6 +226,7 @@ DWG/DXF corpus (files from people who own them); black-box checks in AutoCAD of 
 
 | Date | Feature breadth | Weighted parity | Remaining | Note |
 |---|---|---|---|---|
+| 2026-11-30 | unchanged (296/491, 450 commands) | ready ≈ 43% (42.7%), mainstream ≈ 31%, essentials ≈ 48% | 1,165–1,889 h | full follow-up re-audit completing the 2026-11-23→2026-11-30 window (3 parallel agents): features dimension 43% → 45% (Blocks/xrefs 30→40% the biggest mover — five new dynamic-block authoring slices; Dimensions 47→52% — DimStyle dialog; Geometry precision 41→45% — exact line-ellipse math; Layouts/plotting 38→41% — real CTB/STB codec; Modify 52→53%, Leaders 27→29%; 7 rows confirmed unchanged); ready for real work 41% → 43% (UI/UX 48→50%, File formats 31→34% with a stale "DWG data loss" claim corrected, Hardware 45→48% off a DX12/WARP graphics fix, Stability 42→43%); mainstream 30%→31% |
 | 2026-11-23 | unchanged (296/491) | ready ≈ 41% (40.8%), mainstream ≈ 30%, essentials ≈ 48% | 1,220–1,970 h | fresh full weighted re-audit (3 parallel agents, source + `git log --since=2026-10-24`): features dimension 41% → 43% (12 of 14 areas moved or were confirmed unchanged with evidence; 2 stale "doesn't exist" claims corrected — gradients already render properly, MVIEW Restore already works); UI/UX 43% → 48% (Ribbon landed for real); stability 35% → 42% (CI now gates PRs); ecosystem 10% → 22% (AutoLISP/APPLOAD/CUI depth already in gaps.md, not yet reflected here); platforms 75% → 80% (web autosave) |
 | 2026-10-10 (merge) | unchanged (233/491 re-scanned) | ready ≈ 38% (37.7%), mainstream ≈ 28%, essentials ≈ 46% | unchanged within rounding | main landed dynamic input pointer boxes (#60), the Ukrainian catalog (#36), WIPEOUT/gradient DXF fixes (#147, #162): UI/UX 40% → 43%, localization 3% → 5% |
 | 2026-10-10 (later) | unchanged | ready for real work ≈ 37% (unchanged: already built from the written dimension weights, no hidden judgement); mainstream practitioner ≈ 27%; essentials user ≈ 45% | unchanged | mainstream and essentials numbers added (craftrules standard) |
@@ -235,6 +237,7 @@ DWG/DXF corpus (files from people who own them); black-box checks in AutoCAD of 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-30 | major | Completed the 2026-11-23→2026-11-30 re-audit (35 commits: Top-10 #1-#5 slices, F3/F4/F5/F7/F10/F14/F19/FF3/FF5/FF6, a DX12/WARP graphics fix). 3 parallel agents: Draw/Modify/Geometry precision/Layers/Dimensions/Text/Leaders (1 agent, a prior same-day pass already covered the other 7 feature-area rows and this file's own change-log for that half); the 8 non-Features cross-cutting dimensions (1 agent); both read actual source and ran targeted `git log --since` on each row's own paths rather than assuming "no commit mentions this" meant "unchanged" without checking. Features dimension 43%→45%, ready for real work 41%→43%, mainstream practitioner 30%→31%, essentials user unchanged at 48%. One stale claim corrected: "File formats" row's blanket "entity colour books/reactors/custom-class objects lost through DWG" was wrong — entity-level data already round-trips losslessly (`crates/io/tests/it/roundtrip_audit.rs`) |
 | 2026-11-23 | major | Fresh full weighted re-audit per `plan/STATUS.md`'s queued task: 3 parallel subagents re-read actual source (`crates/engine/src/cmd/*`, `crates/geom`, `crates/constraints`) and `git log --since=2026-10-24` for all 14 feature-area rows and all 9 cross-cutting dimensions, rather than trusting docs/gaps.md prose (caught stale three times before this pass). Features dimension 41% → 43%, ready for real work 38% → 41%, mainstream practitioner 28% → 30%, essentials user 46% → 48%. Two stale "doesn't exist" claims corrected with evidence (gradients were never flat-rendered; MVIEW Restore already works). Feature breadth (296/491) unchanged, already fresh from 2026-11-21. docs/gaps.md itself was not rewritten in this pass — only this file's scores and evidence columns |
 | 2026-11-21 | minor | Feature breadth re-measured by actually running `cargo xtask parity` against current `main`: **296/491 = 60%** engine-covered menu items (up from 233/491 = 47% on 2026-10-10). The weighted "ready for real work" (≈38%), mainstream (≈28%) and essentials (≈46%) composites below are **not re-measured** — those need a full manual per-dimension depth audit (several hours), queued for the next session (see `plan/STATUS.md`). Do not read "ready for real work" as still accurate without that re-audit; feature breadth moving 47%→60% strongly suggests it has improved, but by how much is unmeasured |
 | 2026-10-22 | minor | Draw row: RECTANG gained a centre construction mode (`Center` keyword, `center: true`) beside its corner mode (#1127); parity percentages and hours not re-measured |
