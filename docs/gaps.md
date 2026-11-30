@@ -355,7 +355,7 @@ Detail: [file-format-parity.md](file-format-parity.md).
 | FF7 | Table record and object handles from other programs' files are renumbered on the first save (entity handles are kept; `*D` blocks no longer duplicate and once reopened, CADCraft's own files keep every handle across saves, #495) | Low | 4–6 |
 | FF8 | SHX fonts (shape and big fonts) not read | Medium-high (text metrics differ) | 8–12 |
 | FF9 | `.pc3` plotter configuration files; linetype shape (SHX) elements are skipped (templates and `.dwt`, user `.lin`/`.pat` and `.pgp` alias files landed, #552; `.ctb`/`.stb`, #410) | Low-medium | 5–10 |
-| FF10 | PDF import and underlays (PDFATTACH); raster image attach (IMAGEATTACH). PDF export has real text in embedded TrueType subsets, PDF layers, several sheets per file and hyperlinks (#567, #571) | Medium | 20–35 |
+| FF10 | PDF import and underlays (PDFATTACH); raster image attach landed 2026-11-30 (IMAGEATTACH, `crates/engine/src/cmd/blocks/image.rs`: a real PNG/JPEG header read gives the attached entity its correct pixel size; native only, matching XATTACH's own web-build limit); still no canvas/plot display of the actual pixels (`crates/render/src/lib.rs` still draws IMAGE as an outline box, not the picture). PDF export has real text in embedded TrueType subsets, PDF layers, several sheets per file and hyperlinks (#567, #571) | Medium | 15–28 |
 | FF11 | DWF/DWFx, DGN, WMF, EPS, ACIS/STL and other exchange formats | Low-medium | 50–100 |
 | FF12 | DWG in the web build | Medium | 6–10 |
 | FF13 | Binary R12 DXF, R12 DWG (ASCII R12 DXF and R14 DWG landed 2026-11-28, see FF3) | Low | 5–15 |
