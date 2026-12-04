@@ -58,15 +58,16 @@ pub enum PendingParam {
     Flip(cadcraft_doc::dynblock::FlipParam),
 }
 
-/// An action authored in this session (BACTIONTOOL), paired with [`PendingParam`]: a Stretch
-/// action pairs with a Linear parameter, a Move action with a Point parameter, a Rotate action
-/// with a Rotation parameter, a Flip action with a Flip parameter.
+/// An action authored in this session (BACTIONTOOL), paired with [`PendingParam`]: a Stretch or
+/// Scale action pairs with a Linear parameter, a Move action with a Point parameter, a Rotate
+/// action with a Rotation parameter, a Flip action with a Flip parameter.
 #[derive(Clone, Debug)]
 pub enum PendingAction {
     Stretch(cadcraft_doc::dynblock::StretchAction),
     Move(cadcraft_doc::dynblock::MoveAction),
     Rotate(cadcraft_doc::dynblock::RotateAction),
     Flip(cadcraft_doc::dynblock::FlipAction),
+    Scale(cadcraft_doc::dynblock::ScaleAction),
 }
 
 /// The Block Editor open in a drawing.
@@ -320,6 +321,7 @@ impl DocState {
                 (PendingParam::Linear(p), Some(PendingAction::Stretch(a))) => {
                     cadcraft_doc::dynblock::author_linear_stretch(&mut d, &record, p, Some(a))
                 }
+                (PendingParam::Linear(p), Some(PendingAction::Scale(a))) => cadcraft_doc::dynblock::author_linear_scale(&mut d, &record, p, Some(a)),
                 (PendingParam::Point(p), None) => cadcraft_doc::dynblock::author_point_move(&mut d, &record, p, None),
                 (PendingParam::Point(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_point_move(&mut d, &record, p, Some(a)),
                 (PendingParam::Visibility(p), None) => cadcraft_doc::dynblock::author_visibility(&mut d, &record, p),
@@ -335,13 +337,16 @@ impl DocState {
                 | (PendingParam::Point(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Point(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Point(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Point(_), Some(PendingAction::Scale(_)))
                 | (PendingParam::Visibility(_), Some(_))
                 | (PendingParam::Rotation(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Rotation(_), Some(PendingAction::Move(_)))
                 | (PendingParam::Rotation(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Rotation(_), Some(PendingAction::Scale(_)))
                 | (PendingParam::Flip(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Flip(_), Some(PendingAction::Move(_)))
-                | (PendingParam::Flip(_), Some(PendingAction::Rotate(_))) => {
+                | (PendingParam::Flip(_), Some(PendingAction::Rotate(_)))
+                | (PendingParam::Flip(_), Some(PendingAction::Scale(_))) => {
                     Err("That action type doesn't pair with the authored parameter type.".into())
                 }
             };

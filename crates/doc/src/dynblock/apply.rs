@@ -502,6 +502,28 @@ fn rotation_delta(old: &Val, new: &Val) -> Option<f64> {
     Some(cross.atan2(dot))
 }
 
+/// The ratio a Scale action's connected property changed by, from `old` to `new`: `property`
+/// containing "x" (not "y") reads the x-axis distance's own ratio, "y" (not "x") the y-axis's,
+/// anything else (the uniform "Scale" connection) the overall base->end length's ratio. `None`
+/// when either value isn't two points, or the distance/axis being compared starts at
+/// (effectively) zero, or the ratio isn't finite.
+fn scale_ratio(old: &Val, new: &Val, property: &str) -> Option<f64> {
+    let (Val::Points(ob, oe), Val::Points(nb, ne)) = (old, new) else { return None };
+    let p = property.to_ascii_lowercase();
+    let (o, n) = if p.contains('x') && !p.contains('y') {
+        (oe.x - ob.x, ne.x - nb.x)
+    } else if p.contains('y') && !p.contains('x') {
+        (oe.y - ob.y, ne.y - nb.y)
+    } else {
+        ((*oe - *ob).len(), (*ne - *nb).len())
+    };
+    if o.abs() < 1e-9 {
+        return None;
+    }
+    let r = n / o;
+    r.is_finite().then_some(r)
+}
+
 /// Move entity `e` by `v`: the listed vertices of a line or polyline, else the whole object.
 fn move_entity(e: &mut Entity, vertices: Option<&[i32]>, v: Vec2) {
     match (&mut e.kind, vertices) {
@@ -570,6 +592,7 @@ fn apply(
     let mut moves: HashMap<Handle, Vec<(Option<Vec<i32>>, Vec2)>> = HashMap::new();
     let mut rotations: HashMap<Handle, Vec<(Vec2, f64)>> = HashMap::new();
     let mut flips: HashMap<Handle, Vec<(Vec2, Vec2)>> = HashMap::new();
+    let mut scales: HashMap<Handle, Vec<(Vec2, f64, f64)>> = HashMap::new();
     let param_of: HashMap<Handle, i32> = m.parameters.iter().map(|p| (p.handle, p.node)).collect();
     for a in &m.actions {
         let changed: Vec<&(i32, String)> = a.connections.iter().filter(|(n, _)| set.contains_key(n)).collect();
@@ -622,6 +645,47 @@ fn apply(
                 }
                 if let Some(c) = copy_of(h) {
                     flips.entry(c).or_default().push((pb, pe));
+                }
+            }
+            continue;
+        }
+        if let ActionKind::Scale { base } = &a.kind {
+            // A Scale action's whole selection scales about its connected parameter's own
+            // base->end change: the uniform "Scale" connection sets both axes, then
+            // "XScale"/"YScale" (when present, an XY-paired Scale action) override each axis
+            // independently, in the order a real file writes them (see `ActionKind::Scale`'s
+            // own doc comment). A moving base point tied to another parameter is not yet
+            // followed, the same simplification `ActionKind::Rotate` makes for its own.
+            let (mut sx, mut sy) = (1.0, 1.0);
+            let mut changed = false;
+            for (node, property) in &a.connections {
+                let (Some(new_v), Some(old_v)) = (set.get(node), current(&m, values, *node)) else { continue };
+                let Some(r) = scale_ratio(&old_v, new_v, property) else { continue };
+                if !(r.is_finite() && r > 0.0) {
+                    continue;
+                }
+                let p = property.to_ascii_lowercase();
+                if p.contains('x') && !p.contains('y') {
+                    sx = r;
+                } else if p.contains('y') && !p.contains('x') {
+                    sy = r;
+                } else {
+                    sx = r;
+                    sy = r;
+                }
+                changed = true;
+            }
+            if !changed || ((sx - 1.0).abs() < 1e-12 && (sy - 1.0).abs() < 1e-12) {
+                continue;
+            }
+            let pivot = base.xy();
+            let mut handled: HashSet<Handle> = HashSet::new();
+            for h in &a.selection {
+                if !handled.insert(*h) || param_of.contains_key(h) {
+                    continue;
+                }
+                if let Some(c) = copy_of(h) {
+                    scales.entry(c).or_default().push((pivot, sx, sy));
                 }
             }
             continue;
@@ -738,6 +802,9 @@ fn apply(
         }
         for (pb, pe) in flips.get(&e.handle).into_iter().flatten() {
             c.kind.transform(&Mat3::mirror(*pb, *pe));
+        }
+        for (pivot, sx, sy) in scales.get(&e.handle).into_iter().flatten() {
+            c.kind.transform(&Mat3::scale_about_xy(*pivot, *sx, *sy));
         }
         if let EntityKind::Hatch(h) = &mut c.kind {
             for l in &mut h.loops {

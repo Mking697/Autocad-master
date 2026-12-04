@@ -43,6 +43,61 @@ fn gap_tolerance_closes_small_gaps() {
 }
 
 #[test]
+fn gap_tolerance_closes_gaps_between_arc_ends() {
+    // Two half circles (radius 5) with a 3-degree gap at each junction: the boundary tracer
+    // sees their tessellated chords, not the ARC entities, so this exercises the same code as
+    // the line case, but it previously had no test of its own (#F13: HPGAPTOL narrowed from
+    // "closes gaps between curve ends only [lines]" after this held already).
+    let mut s = Session::new();
+    s.execute("arc", &json!({ "center": [0, 0], "radius": 5.0, "start": 1.5, "end": 178.5 })).unwrap();
+    s.execute("arc", &json!({ "center": [0, 0], "radius": 5.0, "start": 181.5, "end": 358.5 })).unwrap();
+    assert!(s.execute("hatch", &json!({ "points": [[0, 0]] })).is_err(), "open without a gap tolerance");
+    s.execute("setvar", &json!({ "name": "HPGAPTOL", "value": 0.3 })).unwrap();
+    let h = handle(&s.execute("hatch", &json!({ "points": [[0, 0]] })).unwrap());
+    assert_eq!(hatch(&s, &h).loops[0].sources.len(), 2);
+}
+
+#[test]
+fn gap_tolerance_closes_gaps_between_elliptic_arc_ends() {
+    // Two half ellipses (major 8, ratio 0.5) with a 3-degree gap at each junction.
+    let mut s = Session::new();
+    s.execute("ellipse", &json!({ "center": [0, 0], "major": [8, 0], "ratio": 0.5, "start": 1.5, "end": 178.5 })).unwrap();
+    s.execute("ellipse", &json!({ "center": [0, 0], "major": [8, 0], "ratio": 0.5, "start": 181.5, "end": 358.5 })).unwrap();
+    assert!(s.execute("hatch", &json!({ "points": [[0, 0]] })).is_err(), "open without a gap tolerance");
+    s.execute("setvar", &json!({ "name": "HPGAPTOL", "value": 0.3 })).unwrap();
+    let h = handle(&s.execute("hatch", &json!({ "points": [[0, 0]] })).unwrap());
+    assert_eq!(hatch(&s, &h).loops[0].sources.len(), 2);
+}
+
+#[test]
+fn gap_tolerance_closes_gaps_between_spline_ends() {
+    // Three sides of a square as a single open spline (fit points), the fourth as a line that
+    // stops 0.4 short of each spline end.
+    let mut s = Session::new();
+    s.execute("spline", &json!({ "fit": [[0.4, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.4]] })).unwrap();
+    s.execute("line", &json!({ "points": [[0.0, 0.0], [0.4, 0.0]] })).unwrap();
+    assert!(s.execute("hatch", &json!({ "points": [[5, 5]] })).is_err(), "open without a gap tolerance");
+    s.execute("setvar", &json!({ "name": "HPGAPTOL", "value": 0.5 })).unwrap();
+    let h = handle(&s.execute("hatch", &json!({ "points": [[5, 5]] })).unwrap());
+    assert_eq!(hatch(&s, &h).loops[0].sources.len(), 2);
+}
+
+#[test]
+fn hostile_gap_tolerance_on_curve_entities_never_panics() {
+    // Degenerate arcs/ellipse/spline (zero radius, zero ratio collapsed to a point, two
+    // identical fit points) mixed with a huge HPGAPTOL: never panics, errors cleanly.
+    let mut s = Session::new();
+    let _ = s.execute("arc", &json!({ "center": [0, 0], "radius": 0.0, "start": 0.0, "end": 180.0 }));
+    let _ = s.execute("ellipse", &json!({ "center": [1, 1], "major": [1e-300, 0], "ratio": 1.0 }));
+    let _ = s.execute("spline", &json!({ "fit": [[0.0, 0.0], [0.0, 0.0]] }));
+    s.execute("line", &json!({ "points": [[0.0, 0.0], [1.0, 1.0]] })).unwrap();
+    let _ = s.execute("setvar", &json!({ "name": "HPGAPTOL", "value": 5000.0 }));
+    let _ = s.execute("hatch", &json!({ "points": [[0.5, 0.5]] }));
+    let _ = s.execute("setvar", &json!({ "name": "HPGAPTOL", "value": f64::NAN }));
+    let _ = s.execute("hatch", &json!({ "points": [[0.5, 0.5]] }));
+}
+
+#[test]
 fn lines_ending_on_an_ellipse_close_a_boundary() {
     // #1690: the verticals end on the true ellipse, which the boundary tracer sees as chords
     // that pass just below those ends.

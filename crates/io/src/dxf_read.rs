@@ -474,8 +474,16 @@ fn entity_with_table_budget(kind: &str, tags: &[Tag], table_cells_left: &mut usi
         }
         "MLINE" => EntityKind::MLine(crate::dxf_mline::read_entity(tags)),
         "3DFACE" => EntityKind::Face3d(Face3d { corners: [t.p(10), t.p(11), t.p(12), t.p(13)], hidden_edges: t.i(70).unwrap_or(0) as u8 }),
-        "HATCH" => {
-            let mut k = hatch(tags, &t)?;
+        // MPOLYGON shares HATCH's boundary-path encoding (the DXF Reference documents both
+        // under "HATCH (DXF)"); AutoCAD itself implements MPOLYGON as a wrapper around an
+        // internal AcDbHatch, so reading it into our Hatch entity isn't a simplification of
+        // convenience, it matches the real object model. Group 70/71 are repurposed for
+        // MPolygon (version / solid-fill flag instead of solid-fill flag / associativity), so
+        // this entity type still isn't silently dropped, but its own entity identity (and the
+        // offset-vector/degenerate-loop fields unique to it) aren't round-tripped yet; it
+        // writes back out as a plain HATCH.
+        "HATCH" | "MPOLYGON" => {
+            let mut k = hatch(tags, &t, kind == "MPOLYGON")?;
             if c.extrusion.z < 0.0
                 && let EntityKind::Hatch(h) = &mut k
             {
@@ -628,10 +636,14 @@ fn acad_table(tags: &[Tag], table_cells_left: &mut usize) -> Table {
     t
 }
 
-fn hatch(tags: &[Tag], t: &T) -> Option<EntityKind> {
+/// Parses a HATCH entity's body, or an MPOLYGON's (`is_mpolygon`): both share the same
+/// boundary-path encoding, but MPolygon repurposes groups 70/71 (version / solid-fill flag
+/// instead of HATCH's solid-fill flag / associativity flag) and has no associativity of its
+/// own, so those two are read differently for the two entity types.
+fn hatch(tags: &[Tag], t: &T, is_mpolygon: bool) -> Option<EntityKind> {
     let (origin, background) = hatch_xdata(tags);
     let pattern = t.s(2).unwrap_or_else(|| "SOLID".into());
-    let solid = t.i(70).unwrap_or(0) == 1;
+    let solid = if is_mpolygon { t.i(71).unwrap_or(0) != 0 } else { t.i(70).unwrap_or(0) == 1 };
     let n_loops = t.i(91).unwrap_or(0).clamp(0, 100_000) as usize;
     let mut loops = Vec::new();
     // Walk the boundary data after the 91 tag.
@@ -835,7 +847,7 @@ fn hatch(tags: &[Tag], t: &T) -> Option<EntityKind> {
         loops,
         scale,
         angle,
-        associative: t.i(71).unwrap_or(0) != 0,
+        associative: !is_mpolygon && t.i(71).unwrap_or(0) != 0,
         style: t.i(75).unwrap_or(0) as u8,
         // The first 30 is the elevation point's z (boundary points are 2D).
         elevation: t.f(30).filter(|z| z.is_finite()).unwrap_or(0.0),
@@ -1268,7 +1280,7 @@ fn parse_entities(
                 extra.into_iter().map(|f| (owner.clone(), paper, Entity { handle: d.new_handle(), common: c.clone(), kind: f })).collect();
             out.push((owner, paper, Entity { handle: h, common: c, kind: k }));
             out.extend(more);
-        } else if kind == "HATCH" {
+        } else if kind == "HATCH" || kind == "MPOLYGON" {
             // Without boundary data. The other records `entity` returns nothing for are read
             // elsewhere (the writer's paper viewport, the loops of a region).
             *skipped = skipped.saturating_add(1);

@@ -7,7 +7,8 @@
 //! (`cadcraft_doc::dynblock::author_*`), since nothing else keeps it between saves.
 
 use cadcraft_doc::dynblock::{
-    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, RotateAction, RotationParam, StretchAction, VisibilityParam, VisibilityStateDef,
+    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, RotateAction, RotationParam, ScaleAction, StretchAction, VisibilityParam,
+    VisibilityStateDef,
 };
 use serde_json::{Value, json};
 
@@ -31,7 +32,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
             .params(
-                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\")} → {node}",
+                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\")} → {node}",
             )
             .enabled(has_parameter),
     ]
@@ -173,8 +174,11 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
     } else if kind.eq_ignore_ascii_case("flip") {
         let name = str_param(p, "name").unwrap_or("Flip1").trim().to_string();
         PendingAction::Flip(FlipAction { selection, name })
+    } else if kind.eq_ignore_ascii_case("scale") {
+        let name = str_param(p, "name").unwrap_or("Scale1").trim().to_string();
+        PendingAction::Scale(ScaleAction { selection, name })
     } else {
-        return Err(bad(cmd, "`type` must be \"stretch\", \"move\", \"rotate\" or \"flip\" (the only types this build can author)"));
+        return Err(bad(cmd, "`type` must be \"stretch\", \"move\", \"rotate\", \"flip\" or \"scale\" (the only types this build can author)"));
     };
     let st = s.state_mut()?;
     let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;

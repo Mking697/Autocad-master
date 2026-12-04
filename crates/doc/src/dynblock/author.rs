@@ -67,6 +67,18 @@ pub struct StretchAction {
     pub name: String,
 }
 
+/// A Scale action paired with the Linear parameter: changing its distance scales `selection`'s
+/// objects, whole, uniformly about the parameter's base point by the ratio the distance changed
+/// (unlike Stretch, there is no frame — every selected object scales, the same whole-selection
+/// shape [`MoveAction`] uses).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScaleAction {
+    /// The entities it scales.
+    pub selection: Vec<Handle>,
+    /// Shown in the block editor ("Scale1").
+    pub name: String,
+}
+
 /// A Point parameter to author: a single draggable position
 /// (`AcDbBlock1PtParameter` + `AcDbBlockPointParameter`).
 #[derive(Clone, Debug, PartialEq)]
@@ -223,6 +235,41 @@ fn stretch_object(handle: Handle, owner: Handle, a: &StretchAction) -> ForeignOb
     tags.push(tag(140, "1")); // multiplier
     tags.push(tag(141, "0")); // angle offset
     ForeignObject { handle, kind: "BLOCKSTRETCHACTION".into(), tags }
+}
+
+/// A Scale action paired with the Linear parameter: `base` is the parameter's own base point
+/// (this slice always scales about a fixed base, see [`super::ActionKind::Scale`]'s own doc
+/// comment); the base-point connections (`AcDbBlockActionWithBasePt`'s 92/93/301/302) are
+/// written as unused placeholders pointing at the parameter, the same conservative choice
+/// `rotate_object` makes for its own. `AcDbBlockScaleAction` writes only the uniform "Scale"
+/// connection (94/303) — the "XScale"/"YScale" pair a real XY-paired Scale action also carries
+/// (95/96, 304/305) is left out, since a Linear parameter has only one distance to follow (group
+/// codes checked against a real BLOCKSCALEACTION object, see the module's own doc comment).
+fn scale_object(handle: Handle, owner: Handle, base: Vec3, a: &ScaleAction) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, ACTION_NODE.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, a.name.clone()));
+    tags.push(tag(100, "AcDbBlockAction"));
+    tags.push(tag(70, "0"));
+    tags.push(tag(71, a.selection.len().to_string()));
+    for h in &a.selection {
+        tags.push(tag(330, h.hex()));
+    }
+    tags.extend(point_tags(1010, base));
+    tags.push(tag(100, "AcDbBlockActionWithBasePt"));
+    tags.push(tag(92, PARAM_NODE.to_string()));
+    tags.push(tag(301, "UpdatedBaseX"));
+    tags.push(tag(93, PARAM_NODE.to_string()));
+    tags.push(tag(302, "UpdatedBaseY"));
+    tags.extend(point_tags(1011, base));
+    tags.push(tag(280, "0"));
+    tags.extend(point_tags(1012, base));
+    tags.push(tag(100, "AcDbBlockScaleAction"));
+    tags.push(tag(94, PARAM_NODE.to_string()));
+    tags.push(tag(303, "Scale"));
+    ForeignObject { handle, kind: "BLOCKSCALEACTION".into(), tags }
 }
 
 fn point_object(handle: Handle, owner: Handle, p: &PointParam) -> ForeignObject {
@@ -495,6 +542,33 @@ pub fn author_linear_stretch(d: &mut Drawing, name: &str, param: &LinearParam, a
 }
 
 /// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
+/// dynamic-block data, pairing the Linear parameter with a Scale action the same way
+/// [`author_linear_stretch`] pairs it with a Stretch action: an error, changing nothing, when
+/// the block already has dynamic-block data, or `action` has an empty selection.
+pub fn author_linear_scale(d: &mut Drawing, name: &str, param: &LinearParam, action: Option<&ScaleAction>) -> Result<(), String> {
+    if let Some(why) = refusal(d, name) {
+        return Err(why);
+    }
+    if let Some(a) = action
+        && a.selection.is_empty()
+    {
+        return Err("The Scale action needs at least one selected object.".into());
+    }
+    let (record_handle, key) = record_and_key(d, name);
+    let graph = d.new_handle();
+    let param_h = d.new_handle();
+    let mut members = vec![param_h];
+    let mut objects = vec![parameter_object(param_h, graph, param)];
+    if let Some(a) = action {
+        let action_h = d.new_handle();
+        objects.push(scale_object(action_h, graph, param.base, a));
+        members.push(action_h);
+    }
+    finish(d, key, record_handle, graph, objects, members);
+    Ok(())
+}
+
+/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
 /// dynamic-block data, pairing a Point parameter with a Move action the same way
 /// [`author_linear_stretch`] pairs a Linear parameter with a Stretch action: an error, changing
 /// nothing, when the block already has dynamic-block data, or `action` has an empty selection.
@@ -739,6 +813,45 @@ mod tests {
         // Dragging (2,0) to (5,3) is a +3,+3 move, applied to the selected line (h2's copy) only.
         assert_eq!(lines[0], Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(2.0, 0.0, 0.0) }, "the un-selected line is unchanged");
         assert_eq!(lines[1], Line { a: Vec3::new(5.0, 3.0, 0.0), b: Vec3::new(5.0, 4.0, 0.0) }, "the selected line moved by the drag");
+        let _ = h1;
+    }
+
+    #[test]
+    fn authored_linear_scale_data_reads_back_and_setting_the_distance_scales_the_selected_line() {
+        let (mut d, h1, h2, r) = fixture();
+        let param = LinearParam {
+            base: Vec3::new(0.0, 0.0, 0.0),
+            end: Vec3::new(2.0, 0.0, 0.0),
+            label: "Distance1".into(),
+            description: "Width".into(),
+            from_midpoint: false,
+        };
+        let action = ScaleAction { selection: vec![h2], name: "Scale1".into() };
+        author_linear_scale(&mut d, "B", &param, Some(&action)).unwrap();
+
+        let m = super::super::dynamic_block(&d, "B").expect("B is now a dynamic block");
+        assert_eq!(m.parameters.len(), 1);
+        assert_eq!(m.actions.len(), 1);
+        let a = &m.actions[0];
+        assert_eq!((a.node, a.name.as_str()), (2, "Scale1"));
+        assert_eq!(a.selection, [h2]);
+        assert_eq!(a.connections, [(1, "Scale".to_string())]);
+        let super::super::ActionKind::Scale { base } = &a.kind else { panic!("{a:?}") };
+        assert_eq!((base.x, base.y), (0.0, 0.0));
+
+        // Doubling the distance (2 -> 4) scales the whole selected line, (2,0)-(2,1), by 2 about
+        // the parameter's own base point (0,0): (4,0)-(4,2); the un-selected line is unchanged.
+        super::super::set_property(&mut d, r, "Distance1", "4").unwrap();
+        let name = match &d.entity(r).unwrap().kind {
+            EntityKind::Insert(i) => i.block.clone(),
+            _ => panic!(),
+        };
+        let b = d.block(&name).unwrap();
+        let lines: Vec<Line> = b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { Some(l.clone()) } else { None }).collect();
+        assert_eq!(lines[0], Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(2.0, 0.0, 0.0) }, "the un-selected line is unchanged");
+        let scaled = &lines[1];
+        assert!((scaled.a.x - 4.0).abs() < 1e-9 && (scaled.a.y - 0.0).abs() < 1e-9, "{scaled:?}");
+        assert!((scaled.b.x - 4.0).abs() < 1e-9 && (scaled.b.y - 2.0).abs() < 1e-9, "{scaled:?}");
         let _ = h1;
     }
 

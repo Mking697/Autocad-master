@@ -36,6 +36,10 @@ impl Mat3 {
     pub fn scale_about(base: Vec2, s: f64) -> Mat3 {
         Mat3::translate(base).then_before(Mat3::scale(s, s)).then_before(Mat3::translate(-base))
     }
+    /// Scale about `base`, independently on each axis.
+    pub fn scale_about_xy(base: Vec2, sx: f64, sy: f64) -> Mat3 {
+        Mat3::translate(base).then_before(Mat3::scale(sx, sy)).then_before(Mat3::translate(-base))
+    }
     pub fn rotate_about(base: Vec2, angle: f64) -> Mat3 {
         Mat3::translate(base).then_before(Mat3::rotate(angle)).then_before(Mat3::translate(-base))
     }

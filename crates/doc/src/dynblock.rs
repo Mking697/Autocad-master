@@ -25,8 +25,8 @@ mod grips;
 mod reference;
 pub use apply::{drag_grip, set_property};
 pub use author::{
-    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, RotateAction, RotationParam, StretchAction, VisibilityParam, VisibilityStateDef,
-    author_flip_flip, author_linear_stretch, author_point_move, author_rotation_rotate, author_visibility,
+    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, RotateAction, RotationParam, ScaleAction, StretchAction, VisibilityParam,
+    VisibilityStateDef, author_flip_flip, author_linear_scale, author_linear_stretch, author_point_move, author_rotation_rotate, author_visibility,
 };
 pub use grips::{DynGrip, GripPart, GripShape, grips};
 pub use reference::{CustomProperty, Reference, Value, custom_properties, reference};
@@ -237,7 +237,19 @@ pub enum ActionKind {
         multiplier: f64,
         angle_offset: f64,
     },
-    Scale,
+    /// Scales the selection about `base` by the ratio its connected parameter's own distance
+    /// changed: uniformly for the "Scale" connection (`connections` above), or independently per
+    /// axis for "XScale"/"YScale". A real `AcDbBlockScaleAction` always writes all three
+    /// connections (checked against a real BLOCKSCALEACTION object found in a publicly posted
+    /// AutoCAD-exported DXF file, a glass-fitting manufacturer's product download, never any file
+    /// from an AutoCAD install on this machine); this build authors only the uniform "Scale"
+    /// connection, paired with a Linear parameter (see `author::author_linear_scale`), but reads
+    /// all three so a reference's own XY-paired Scale action (independent X/Y connections) also
+    /// works. A moving pivot tied to another parameter is the same simplification
+    /// [`ActionKind::Rotate`] makes for its own base point.
+    Scale {
+        base: Vec3,
+    },
     /// Turns the selection about `base` by the angle change of the Rotation parameter it follows
     /// (the parameter's graph id and "AngleDelta" are in `connections` above). The public DXF
     /// Reference's `AcDbBlockRotateAction` carries a base point and a base-point connection pair
@@ -551,7 +563,7 @@ fn action(handle: Handle, node: i32, name: String, kind: &str, secs: &[(&str, &[
             let (multiplier, angle_offset) = (c.real(140), c.real(141));
             (two_connections(tags), ActionKind::Move { multiplier, angle_offset })
         }
-        "BLOCKSCALEACTION" => (Vec::new(), ActionKind::Scale),
+        "BLOCKSCALEACTION" => scale(secs),
         "BLOCKROTATEACTION" => rotate(secs),
         "BLOCKFLIPACTION" => flip(secs),
         "BLOCKARRAYACTION" => (Vec::new(), ActionKind::Array),
@@ -581,6 +593,27 @@ fn rotate(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind) {
     let property = c.string(303);
     let connections = if property.is_empty() { Vec::new() } else { vec![(node, property)] };
     (connections, ActionKind::Rotate { base })
+}
+
+/// A scale action: the base point it scales about (`AcDbBlockActionWithBasePt`'s current point,
+/// 1011/1021/1031 — read directly, like `rotate`'s own base point, since the surrounding
+/// base-point connections, 92/93/301/302, are not yet followed either) and up to three
+/// connections to a parameter's Scale/XScale/YScale properties (`AcDbBlockScaleAction`'s 94/303,
+/// 95/304, 96/305, always present and in that order in a real file, see
+/// [`ActionKind::Scale`]'s own doc comment); an authored-here Linear-paired action only ever
+/// carries the first, so the other two read as empty properties and are left out of
+/// `connections`.
+fn scale(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind) {
+    let base = Cursor::new(section(secs, "AcDbBlockActionWithBasePt")).point(1011);
+    let mut c = Cursor::new(section(secs, "AcDbBlockScaleAction"));
+    let node_s = c.int(94);
+    let node_x = c.int(95);
+    let node_y = c.int(96);
+    let prop_s = c.string(303);
+    let prop_x = c.string(304);
+    let prop_y = c.string(305);
+    let connections = [(node_s, prop_s), (node_x, prop_x), (node_y, prop_y)].into_iter().filter(|(_, p)| !p.is_empty()).collect();
+    (connections, ActionKind::Scale { base })
 }
 
 /// A flip action: its connections to the Flip parameter's own properties

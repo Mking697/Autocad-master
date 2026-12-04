@@ -332,3 +332,60 @@ fn bparameter_flip_bactiontool_flip_bsave_round_trips_through_dxf_and_the_toggle
     assert!((mirrored.a.x - 4.0).abs() < 1e-9 && (mirrored.a.y - 0.0).abs() < 1e-9, "{mirrored:?}");
     assert!((mirrored.b.x - 2.0).abs() < 1e-9 && (mirrored.b.y - 0.0).abs() < 1e-9, "{mirrored:?}");
 }
+
+#[test]
+fn bparameter_linear_bactiontool_scale_bsave_round_trips_through_dxf_and_setting_the_distance_scales_the_selection() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    // Edit the block: author a Linear parameter (Width, base (0,0), end (2,0)) and pair a Scale
+    // action that scales the swing line, (2,0)-(2,1) (the leaf's own width line is not in the
+    // selection, so it stays put).
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    let r = s.execute("bparameter", &json!({ "type": "linear", "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width" })).unwrap();
+    assert_eq!(r["node"], 1);
+    let r = s.execute("bactiontool", &json!({ "type": "scale", "handles": [swing_in_editor.hex()], "name": "Scale1" })).unwrap();
+    assert_eq!(r["node"], 2);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // In the same session, it already reads as a dynamic block with a Scale action.
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is now a dynamic block");
+    assert_eq!(m.parameters.len(), 1);
+    assert_eq!(m.actions.len(), 1);
+    let a = &m.actions[0];
+    let dynblock::ActionKind::Scale { .. } = &a.kind else { panic!("{a:?}") };
+
+    // The real proof: write it to DXF bytes and reparse them, exactly as a saved file reopens.
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    assert_eq!(m2.parameters.len(), 1);
+    assert_eq!(m2.actions.len(), 1);
+    let p = &m2.parameters[0];
+    let dynblock::ParameterKind::Linear { base, end, label, from_midpoint, .. } = &p.kind else { panic!("{p:?}") };
+    assert_eq!((base.x, base.y, end.x, end.y, *from_midpoint), (0.0, 0.0, 2.0, 0.0, false));
+    assert_eq!(label, "Width");
+    let a = &m2.actions[0];
+    assert_eq!(a.connections, [(p.node, "Scale".to_string())]);
+    let dynblock::ActionKind::Scale { base: action_base } = &a.kind else { panic!("{a:?}") };
+    assert_eq!((action_base.x, action_base.y), (0.0, 0.0));
+
+    // Setting Width to 4 on the reopened reference doubles the distance (2 -> 4), which scales
+    // the swing line, (2,0)-(2,1) in block coordinates, by 2 about the parameter's own base
+    // point (0,0): (4,0)-(4,2); the leaf's own width line, not in the selection, is untouched.
+    let mut reopened = reopened;
+    dynblock::set_property(&mut reopened, reference, "Width", "4").unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let b = reopened.block(&ins.block).unwrap();
+    let lines: Vec<Line> = b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { Some(l.clone()) } else { None }).collect();
+    let still = lines.iter().find(|l| l.a.y == 0.0 && l.b.y == 0.0).expect("the leaf's own width line's copy");
+    assert_eq!((still.a.x, still.a.y, still.b.x, still.b.y), (0.0, 0.0, 2.0, 0.0), "the un-selected line is unchanged");
+    let scaled = lines.iter().find(|l| l.a.y != 0.0 || l.b.y != 0.0).expect("the scaled swing line's copy");
+    assert!((scaled.a.x - 4.0).abs() < 1e-9 && (scaled.a.y - 0.0).abs() < 1e-9, "{scaled:?}");
+    assert!((scaled.b.x - 4.0).abs() < 1e-9 && (scaled.b.y - 2.0).abs() < 1e-9, "{scaled:?}");
+}
