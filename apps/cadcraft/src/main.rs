@@ -213,6 +213,15 @@ fn config_dir_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<s
     }
 }
 
+/// Explicit profiles must also isolate eframe's profile/preferences/egui storage. On Windows
+/// eframe resolves RoamingAppData through the OS, independently of the APPDATA environment.
+/// Leave ordinary launches unchanged so existing user settings are neither migrated nor reset.
+fn configure_profile_storage(options: &mut eframe::NativeOptions, var: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    if let Some(dir) = var("CADCRAFT_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        options.persistence_path = Some(std::path::PathBuf::from(dir).join("egui.ron"));
+    }
+}
+
 const APP_ID: &str = "ai.storyteller.cadcraft";
 
 /// Stencil bits of the window's render pass (see `NativeOptions::stencil_buffer`).
@@ -321,6 +330,7 @@ fn main() -> eframe::Result {
         stencil_buffer: STENCIL_BITS,
         ..Default::default()
     };
+    configure_profile_storage(&mut options, |key| std::env::var_os(key));
     if let Some(icon) = app_icon() {
         options.viewport = options.viewport.with_icon(icon);
     }
@@ -475,6 +485,22 @@ mod tests {
         // A port given on the command line still wins over the variable.
         assert_eq!(control_flag(Some(47321), Some("7979".into())), Some(7979));
         assert_eq!(control_flag(Some(47321), Some("abc".into())), None);
+    }
+
+    #[test]
+    fn explicit_profile_override_isolates_eframe_storage() {
+        let mut options = eframe::NativeOptions::default();
+        super::configure_profile_storage(&mut options, env(&[("CADCRAFT_CONFIG_DIR", "C:/private/cadcraft-qa")]));
+        assert_eq!(options.persistence_path, Some(PathBuf::from("C:/private/cadcraft-qa").join("egui.ron")));
+    }
+
+    #[test]
+    fn ordinary_launch_keeps_eframe_storage_defaults() {
+        for vars in [vec![], vec![("CADCRAFT_CONFIG_DIR", "")], vec![("APPDATA", "C:/other/roaming")]] {
+            let mut options = eframe::NativeOptions::default();
+            super::configure_profile_storage(&mut options, env(&vars));
+            assert_eq!(options.persistence_path, None, "do not migrate or reset ordinary user settings");
+        }
     }
 
     #[test]

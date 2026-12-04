@@ -66,14 +66,48 @@ pub fn export_list(list: &cadcraft_render::DisplayList, window: Option<Bounds2>)
         1600.0,
         1600.0 * vh / vw
     );
+    // One embedded PNG per shared resource, even for repeated block/viewport instances.
+    s.push_str("<defs>");
+    let mut embedded = std::collections::BTreeSet::new();
+    for image in &list.images {
+        let id = image.pixels.id;
+        if !embedded.insert(id) {
+            continue;
+        }
+        let Some(png) = image.pixels.png() else { continue };
+        let _ = write!(s, r#"<image id="raster-{id}" width="1" height="1" preserveAspectRatio="none" href="data:image/png,"#);
+        for byte in png {
+            let _ = write!(s, "%{byte:02X}");
+        }
+        s.push_str(r#""/>"#);
+    }
+    s.push_str("</defs>");
     let white = Rgb(255, 255, 255);
     let tx = |x: f64| x - x0;
     let ty = |y: f64| y1 - y;
-    for p in &list.prims {
+    for (index, p) in list.prims.iter().enumerate() {
         let c = p.display_rgb(white).hex();
         let op = opacity(p);
         let pts = list.points(p);
         match p.kind {
+            Kind::Image { instance } => {
+                let Some(image) = list.images.get(instance as usize) else { continue };
+                let _ = write!(s, r#"<clipPath id="raster-clip-{index}"><path d=""#);
+                for [a, b, c] in pts.as_chunks::<3>().0 {
+                    let _ = write!(s, "M{:.dp$} {:.dp$}L{:.dp$} {:.dp$}L{:.dp$} {:.dp$}Z", tx(a.x), ty(a.y), tx(b.x), ty(b.y), tx(c.x), ty(c.y));
+                }
+                let _ = write!(
+                    s,
+                    r##""/></clipPath><g clip-path="url(#raster-clip-{index})"><use href="#raster-{}"{op} transform="matrix({:.dp$} {:.dp$} {:.dp$} {:.dp$} {:.dp$} {:.dp$})"/></g>"##,
+                    image.pixels.id,
+                    image.u.x,
+                    -image.u.y,
+                    image.v.x,
+                    -image.v.y,
+                    tx(image.origin.x),
+                    ty(image.origin.y)
+                );
+            }
             Kind::Polyline => {
                 let _ = write!(
                     s,

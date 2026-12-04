@@ -78,6 +78,7 @@ pub fn render(list: &DisplayList, view: &View, o: &RasterOptions) -> Option<Pixm
     let mut pm = Pixmap::new(view.width, view.height)?;
     pm.fill(tiny_skia::Color::from_rgba8(o.background.0, o.background.1, o.background.2, 255));
     let vis = view.world_bounds();
+    let mut images = std::collections::HashMap::<u64, Pixmap>::new();
     for p in &list.prims {
         let c = p.display_rgb(o.background);
         let mut paint = Paint::default();
@@ -86,6 +87,54 @@ pub fn render(list: &DisplayList, view: &View, o: &RasterOptions) -> Option<Pixm
         paint.anti_alias = o.antialias;
         let pts = list.points(p);
         match p.kind {
+            Kind::Image { instance } => {
+                let Some(image) = list.images.get(instance as usize) else { continue };
+                if !Bounds2::from_points(pts.iter().copied()).intersects(&vis) {
+                    continue;
+                }
+                let id = image.pixels.id;
+                if let std::collections::hash_map::Entry::Vacant(entry) = images.entry(id) {
+                    let mut rgba = image.pixels.rgba().to_vec();
+                    for [r, g, b, a] in rgba.as_chunks_mut::<4>().0 {
+                        for channel in [r, g, b] {
+                            *channel = ((u16::from(*channel) * u16::from(*a) + 127) / 255) as u8;
+                        }
+                    }
+                    let Some(size) = tiny_skia::IntSize::from_wh(image.pixels.width, image.pixels.height) else { continue };
+                    let Some(pixmap) = Pixmap::from_vec(rgba, size) else { continue };
+                    entry.insert(pixmap);
+                }
+                let Some(pixels) = images.get(&id) else { continue };
+                let (ox, oy) = view.to_screen(image.origin);
+                let (ux, uy) = view.to_screen(image.origin + image.u);
+                let (vx, vy) = view.to_screen(image.origin + image.v);
+                let w = image.pixels.width as f32;
+                let h = image.pixels.height as f32;
+                let transform = Transform::from_row((ux - ox) / w, (uy - oy) / w, (vx - ox) / h, (vy - oy) / h, ox, oy);
+                if !transform.is_finite() || ![ox, oy, ux, uy, vx, vy].iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                paint.shader = tiny_skia::Pattern::new(
+                    pixels.as_ref(),
+                    tiny_skia::SpreadMode::Pad,
+                    tiny_skia::FilterQuality::Nearest,
+                    f32::from(p.alpha()) / 255.0,
+                    transform,
+                );
+                let mut pb = PathBuilder::new();
+                for [a, b, c] in pts.as_chunks::<3>().0 {
+                    let (ax, ay) = view.to_screen(*a);
+                    let (bx, by) = view.to_screen(*b);
+                    let (cx, cy) = view.to_screen(*c);
+                    pb.move_to(ax, ay);
+                    pb.line_to(bx, by);
+                    pb.line_to(cx, cy);
+                    pb.close();
+                }
+                if let Some(path) = pb.finish() {
+                    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
             Kind::Polyline => {
                 let bb = Bounds2::from_points(pts.iter().copied());
                 if !bb.intersects(&vis) {

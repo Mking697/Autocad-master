@@ -335,6 +335,7 @@ fn text_seen_through_a_viewport_and_on_layers() {
         layer_colors: Vec::new(),
         clip: None,
         on: true,
+        ..Default::default()
     };
     d.add(&paper, Common::default(), EntityKind::Viewport(vp)).unwrap();
     text(&mut d, &paper, "Real", (20.0, 20.0), "B", (0.0, 1.0, 0.0));
@@ -348,6 +349,59 @@ fn text_seen_through_a_viewport_and_on_layers() {
     let first_bt = ops.iter().position(|o| o.op == "BT").unwrap();
     let layer0 = p.pages[0].properties.iter().find(|(_, g)| g == "0").map(|(k, _)| k.clone()).unwrap();
     assert!(ops[..first_bt].iter().any(|o| o.op == "BDC" && o.names.get(1) == Some(&layer0)));
+}
+
+#[test]
+fn tiny_viewport_glyphs_keep_outlines_without_disabling_normal_text() {
+    let mut d = drawing();
+    let paper = Space::Paper("Layout1".into());
+    text(&mut d, &Space::Model, "Real", (0.0, 0.0), "AB", (0.0, 1.0, 0.0));
+    let vp = Viewport {
+        center: Vec3::new(150.0, 100.0, 0.0),
+        width: 100.0,
+        height: 100.0,
+        view_center: Vec2::ZERO,
+        view_height: 10_000_000.0,
+        id: 2,
+        locked: false,
+        frozen_layers: Vec::new(),
+        layer_colors: Vec::new(),
+        clip: None,
+        on: true,
+        ..Default::default()
+    };
+    d.add(&paper, Common::default(), EntityKind::Viewport(vp)).unwrap();
+    let tiny = pdf(&d, &paper, json!({}));
+    let outlines = pdf(&d, &paper, json!({"text": "geometry"}));
+    assert_eq!(tiny.content(), outlines.content(), "both tiny glyphs keep exactly the geometry-mode paths and placement");
+    text(&mut d, &paper, "Real", (20.0, 20.0), "B", (0.0, 1.0, 0.0));
+    let p = pdf(&d, &paper, json!({}));
+    // Nearly collapsed embedded glyph transforms can produce oversized marks in PDF
+    // viewers at low zoom. Keep those exact outlines instead, not missing or enlarged text.
+    // Ordinary paper-space text must still be selectable in the same document.
+    assert_eq!(pdf_read::count(p.content(), "Tj"), 1, "only normal text is embedded");
+    assert!(fills(&p) > 0, "tiny viewport glyphs retain filled outlines");
+    assert_eq!(font_files(&p), 1, "normal text keeps its embedded font");
+}
+
+#[test]
+fn model_plot_glyph_admission_uses_final_scale_and_shear() {
+    for (oblique, target_pt, embedded) in
+        [(0.0, 0.009, false), (0.0, 0.011, true), (80_f64.to_radians(), 0.009, false), (80_f64.to_radians(), 0.011, true)]
+    {
+        let mut d = drawing();
+        text(&mut d, &Space::Model, "Real", (0.0, 0.0), "AB", (0.0, 1.0, oblique));
+        let list = cadcraft_render::build_plot(&d, &Space::Model, &cadcraft_render::Options::default());
+        let g = &list.texts.first().expect("synthetic glyph metadata").glyph;
+        let transverse = g.x.cross(g.y).abs() / g.x.len().max(g.y.len());
+        let scale = target_pt / (transverse * 72.0 / 25.4);
+        let p = pdf(&d, &Space::Model, json!({"fit": false, "scale": scale}));
+        assert_eq!(pdf_read::count(p.content(), "Tj"), if embedded { 2 } else { 0 }, "oblique {oblique}, projected em {target_pt}");
+        if !embedded {
+            let outlines = pdf(&d, &Space::Model, json!({"fit": false, "scale": scale, "text": "geometry"}));
+            assert_eq!(p.content(), outlines.content(), "fallback retains exact model geometry");
+        }
+    }
 }
 
 #[test]

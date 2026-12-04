@@ -1,7 +1,7 @@
 //! Snap queries through the same rectangular layout viewports that the renderer displays.
 
 use cadcraft_doc::{Drawing, EntityKind, Handle, Space, Viewport};
-use cadcraft_geom::{Bounds2, Vec2};
+use cadcraft_geom::{Bounds2, Mat3, Vec2};
 use serde::Serialize;
 
 use super::{Deferred, SnapCurve, SnapHit};
@@ -22,6 +22,8 @@ pub(super) struct Projection<'a> {
     pub scale: f64,
     pub model_clip: Bounds2,
     paper_clip: Bounds2,
+    model_to_paper: Mat3,
+    paper_to_model: Mat3,
 }
 
 impl<'a> Projection<'a> {
@@ -40,19 +42,21 @@ impl<'a> Projection<'a> {
         }
         let half = Vec2::new(viewport.width / 2.0, viewport.height / 2.0);
         let paper_clip = Bounds2::new(center - half, center + half);
-        let model_clip = Bounds2::new(viewport.view_center - half / scale, viewport.view_center + half / scale);
+        let model_to_paper = viewport.model_to_paper()?;
+        let paper_to_model = viewport.paper_to_model()?;
+        let model_clip = Bounds2::from_points(paper_clip.corners().into_iter().map(|p| paper_to_model.apply(p)));
         if ![paper_clip.min, paper_clip.max, model_clip.min, model_clip.max].into_iter().all(Vec2::is_finite) {
             return None;
         }
-        Some(Self { handle, viewport, scale, model_clip, paper_clip })
+        Some(Self { handle, viewport, scale, model_clip, paper_clip, model_to_paper, paper_to_model })
     }
 
     pub fn to_model(&self, point: Vec2) -> Vec2 {
-        self.viewport.view_center + (point - self.viewport.center.xy()) / self.scale
+        self.paper_to_model.apply(point)
     }
 
     fn to_paper(&self, point: Vec2) -> Vec2 {
-        self.viewport.center.xy() + (point - self.viewport.view_center) * self.scale
+        self.model_to_paper.apply(point)
     }
 
     pub fn hit(&self, mut hit: SnapHit) -> Option<SnapHit> {
@@ -76,7 +80,7 @@ impl<'a> Projection<'a> {
                     if !(center.is_finite() && radius.is_finite() && radius > 0.0) {
                         return None;
                     }
-                    SnapCurve::Arc { center, radius, start, end }
+                    SnapCurve::Arc { center, radius, start: start + self.viewport.twist, end: end + self.viewport.twist }
                 }
                 SnapCurve::Line { a, b } => {
                     let (a, b) = (self.to_paper(a), self.to_paper(b));

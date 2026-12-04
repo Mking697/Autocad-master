@@ -161,6 +161,32 @@ fn write_bytes(s: &Session, cmd: &str, path: &str, opts: &SaveAs) -> Result<Vec<
     }
     // A drawing file is the drawing outside the Block Editor; an image is what is shown.
     let d: &cadcraft_doc::Drawing = if is_drawing_file(path) { s.state()?.drawing() } else { s.doc()? };
+    // Serialize an anchored copy: SAVEAS must neither retarget relative images nor mutate
+    // the live document when serialization or the atomic store fails.
+    let mut anchored = d.clone();
+    crate::anchor_image_paths(&mut anchored);
+    if is_drawing_file(path) {
+        let stores =
+            std::iter::once(&anchored.model).chain(anchored.layouts.iter().map(|l| &l.entities)).chain(anchored.blocks.values().map(|b| &b.entities));
+        for e in stores.flat_map(|st| st.iter()) {
+            if let cadcraft_doc::EntityKind::Image(i) = &e.kind {
+                let resource = i.path.trim();
+                // A relative resource without an origin currently resolves nowhere. Writing it
+                // beside the new drawing must not silently give it an unrelated target.
+                if !resource.is_empty()
+                    && std::path::Path::new(resource).is_relative()
+                    && !resource.starts_with(['/', '\\'])
+                    && !resource.contains(':')
+                {
+                    return Err(bad(
+                        cmd,
+                        "an IMAGE has a relative path without a resolvable source drawing; reattach it with an explicit file path before saving",
+                    ));
+                }
+            }
+        }
+    }
+    let d = &anchored;
     let r = if *opts == SaveAs::default() {
         (hooks.write)(d, path)
     } else {
@@ -553,6 +579,8 @@ fn commit_save(s: &mut Session, path: &str, bytes: &[u8], store: impl FnOnce(&st
         return Ok(bytes.len());
     }
     let st = s.state_mut()?;
+    // Resource origins belong to snapshots, not the non-undoable destination file name.
+    // IMAGE paths are anchored on adoption and in the serialization copy before SAVEAS.
     st.saved = st.drawing().clone();
     st.path = Some(path.to_string());
     st.title = file_name(path);

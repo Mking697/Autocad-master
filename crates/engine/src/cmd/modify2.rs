@@ -1440,11 +1440,8 @@ fn chspace(s: &mut Session, hs: &[Handle], to: Option<&str>, vp: Option<Handle>)
         (Space::Paper(n), _) => (Space::Model, n.clone()),
     };
     let m = match viewport_of(s, &layout, vp) {
-        Some(v) => {
-            let k = v.view_height / v.height;
-            let to_paper = Mat3::translate(v.center.xy()).then_before(Mat3::scale(1.0 / k, 1.0 / k)).then_before(Mat3::translate(-v.view_center));
-            if target == Space::Model { to_paper.inverse().unwrap_or(Mat3::IDENTITY) } else { to_paper }
-        }
+        Some(v) => if target == Space::Model { v.paper_to_model() } else { v.model_to_paper() }
+            .ok_or_else(|| bad("chspace", "invalid viewport projection"))?,
         None => Mat3::IDENTITY,
     };
     let mut n = 0;

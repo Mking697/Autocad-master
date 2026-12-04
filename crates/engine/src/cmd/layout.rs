@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params("{p1?, p2?, layout?}")
             .interactive(|s| Ok(super::view::model_vports(s, Some(4)).unwrap_or_else(|| Box::new(MviewM::new(4, false))))),
         CommandSpec::new("viewport.set", "Viewport Properties", run_viewport_set).params(
-            "{handle? (default: selected viewports), scale?: paper units per model unit | \"1:50\", viewHeight?, center?: [x,y], locked?, freeze?: [layer], thaw?: [layer], colors?: {layer: color | null}}",
+            "{handle? (default: selected viewports), scale?: paper units per model unit | \"1:50\", viewHeight?, center?: [x,y], twist?: degrees (plan view), locked?, freeze?: [layer], thaw?: [layer], colors?: {layer: color | null}}",
         ),
         CommandSpec::new("vplayer", "Viewport Layer Freeze", run_viewport_set)
             .params("{handle?, freeze?: [layer], thaw?: [layer], colors?: {layer: color (\"red\" | 1..255 | \"r,g,b\") | null to clear}} (typed: option prompts)")
@@ -517,6 +517,8 @@ fn viewport_json(h: Handle, v: &Viewport) -> Value {
         "height": v.height,
         "viewCenter": [v.view_center.x, v.view_center.y],
         "viewHeight": v.view_height,
+        "twist": v.twist.to_degrees(),
+        "viewTarget": [v.view_target.x, v.view_target.y, v.view_target.z],
         "scale": if v.view_height > 0.0 { v.height / v.view_height } else { 0.0 },
         "locked": v.locked,
         "on": v.on,
@@ -557,6 +559,16 @@ fn run_viewport_set(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(point_value(v).ok_or_else(|| bad(cmd, "`center` must be [x, y]"))?),
         None => None,
     };
+    let twist = match p.get("twist") {
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|x| x.is_finite() && x.abs() <= 1e12)
+                .ok_or_else(|| bad(cmd, "`twist` must be a finite angle in degrees (magnitude <= 1e12)"))?
+                .rem_euclid(360.0)
+                .to_radians(),
+        ),
+        None => None,
+    };
     let locked = p.get("locked").and_then(Value::as_bool);
     let freeze = layer_list(p, "freeze");
     let thaw = layer_list(p, "thaw");
@@ -582,7 +594,7 @@ fn run_viewport_set(s: &mut Session, p: &Value) -> Result<Value> {
             colors.push((layer.clone(), col));
         }
     }
-    let changes_view = scale.is_some() || view_height.is_some() || center.is_some();
+    let changes_view = scale.is_some() || view_height.is_some() || center.is_some() || twist.is_some();
     let mut out = Vec::new();
     for h in hs {
         let Some(EntityKind::Viewport(cur)) = s.doc()?.entity(h).map(|e| e.kind.clone()) else { continue };
@@ -601,6 +613,9 @@ fn run_viewport_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(c) = center {
             v.view_center = c;
+        }
+        if let Some(angle) = twist {
+            v.twist = angle;
         }
         if let Some(l) = locked {
             v.locked = l;

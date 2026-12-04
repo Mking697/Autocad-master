@@ -131,6 +131,8 @@ fn vp(center: Vec2, w: f64, h: f64, view_center: Vec2, view_height: f64, id: u32
         height: h,
         view_center,
         view_height,
+        twist: 0.0,
+        view_target: Vec3::ZERO,
         id,
         locked: false,
         frozen_layers: Vec::new(),

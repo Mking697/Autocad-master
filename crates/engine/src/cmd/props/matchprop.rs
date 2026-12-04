@@ -208,6 +208,7 @@ fn copy_props(src: &Entity, dst: &mut Entity, m: &MatchProps) {
         }
         (EntityKind::Viewport(a), EntityKind::Viewport(b)) if m.viewport => {
             b.locked = a.locked;
+            b.twist = a.twist;
             // The same scale: paper height per model height.
             let k = a.view_height / a.height;
             if a.height > 0.0 && k.is_finite() && k > 0.0 && b.height > 0.0 {

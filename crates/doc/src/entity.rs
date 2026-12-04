@@ -504,8 +504,9 @@ pub struct Insert {
     pub col_spacing: f64,
     #[serde(default)]
     pub row_spacing: f64,
-    /// In-session XCLIP boundary in block-definition coordinates. DXF/DWG SPATIAL_FILTER
-    /// import/export and display-list clipping are not implemented yet.
+    /// Independent XCLIP boundary in block-definition coordinates. Rendering shares
+    /// the viewport clipping pipeline; IO persists normal clips as SPATIAL_FILTER.
+    /// Inverted native saves are refused, and depth values remain metadata only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip: Option<InsertClip>,
 }
@@ -833,8 +834,15 @@ pub struct Viewport {
     pub center: Vec3,
     pub width: f64,
     pub height: f64,
+    /// Model-space WCS point at the paper viewport's center (not the DXF DCS offset).
     pub view_center: Vec2,
     pub view_height: f64,
+    /// Plan-view rotation from model WCS to display axes, in radians (DXF group 51).
+    #[serde(default)]
+    pub twist: f64,
+    /// Native WCS view target; retained separately from the effective WCS center.
+    #[serde(default)]
+    pub view_target: Vec3,
     #[serde(default)]
     pub id: u32,
     #[serde(default)]
@@ -860,6 +868,8 @@ impl Default for Viewport {
             height: 1.0,
             view_center: Vec2::ZERO,
             view_height: 1.0,
+            twist: 0.0,
+            view_target: Vec3::ZERO,
             id: 0,
             locked: false,
             frozen_layers: Vec::new(),
@@ -867,6 +877,35 @@ impl Default for Viewport {
             clip: None,
             on: true,
         }
+    }
+}
+impl Viewport {
+    /// Shared plan-view projection for rendering, snapping, MSPACE and CHSPACE.
+    /// Invalid input-derived geometry has no usable projection.
+    pub fn model_to_paper(&self) -> Option<Mat3> {
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        if !self.center.is_finite()
+            || !self.view_center.is_finite()
+            || !self.view_target.is_finite()
+            || !self.twist.is_finite()
+            || ![self.width, self.height, self.view_height].into_iter().all(positive)
+        {
+            return None;
+        }
+        let scale = self.height / self.view_height;
+        if !positive(scale) || !positive(1.0 / scale) {
+            return None;
+        }
+        let xf = Mat3::translate(self.center.xy())
+            .then_before(Mat3::scale(scale, scale))
+            .then_before(Mat3::rotate(self.twist))
+            .then_before(Mat3::translate(-self.view_center));
+        [xf.a, xf.b, xf.c, xf.d, xf.e, xf.f].into_iter().all(f64::is_finite).then_some(xf)
+    }
+
+    pub fn paper_to_model(&self) -> Option<Mat3> {
+        let xf = self.model_to_paper()?.inverse()?;
+        [xf.a, xf.b, xf.c, xf.d, xf.e, xf.f].into_iter().all(f64::is_finite).then_some(xf)
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

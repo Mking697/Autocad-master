@@ -1,13 +1,33 @@
-# XCLIP command data (in-session)
+# XCLIP — clipping and native normal-boundary persistence
 
 `xclip` is a single registered engine command reached by the command line, scripts,
 menus, CLI, control channel and MCP. It works on one block or external-reference
 INSERT in the current space, supplied by `handle` or the current selection.
 
-**This first implementation manages clipping data only. The canvas and plotted /
-exported geometry are NOT visually clipped. DXF and DWG do NOT persist the boundary.**
-The command reports that limitation when changing the data. JSON serialization and
-undo/redo retain it. Do not use a DXF/DWG save as a way to keep this data yet.
+Canvas and plot/export geometry use the shared reference-clipping renderer, including
+in-session inversion. Normal boundaries now persist through native `SPATIAL_FILTER`
+objects in DXF/DWG/DWT 2000 or later. ON/OFF and depth metadata survive save/reopen;
+transformed, independent, nested and paper-space references are covered by synthetic tests.
+
+Checked native saves reject inverted boundaries and clipped R12/R14 output before writing
+bytes. Inversion remains available in-session, undo/redo and JSON, but is not native-file
+interoperability. Import rejects filter extension graphs (including potentially inverted
+ones), tilted planes and nonzero clipping-plane origins instead of showing the wrong clip.
+Depth remains metadata only, not 3D clipping.
+
+P1-004 (2026-12-04) fixes an in-session filled-primitive containment defect: a triangle
+whose vertices and edges are all outside the excluded polygon could still paint over a
+hole entirely inside its fill. Such triangles now use the existing hole-aware clipping
+path. Enclosure, transformed/mirrored/scaled winding cases and exact unchanged-geometry
+fast paths are regression-tested. Fresh native Model/Layout1 canvas and actual Plot
+Preview, PDFium-rendered Model/polygonal-paper/transformed-paper outputs, eight real-copy
+exports and source-attributed seven-stage CI passed. This does not add native-file
+inversion, viewport twist or independent AutoCAD fidelity. Evidence is recorded in
+`docs/autocad-parity-programme.md` and `dist/verification-real-dwg-2026-12-03/p1-004/`.
+
+The legacy infallible `cadcraft_io::write_dxf -> String` does not validate unsupported
+clipping and may omit inversion; user-facing code must use checked `write`/`write_with`.
+No real AutoCAD-reader, customer-file or target-hardware acceptance is implied.
 
 ## JSON form
 
@@ -55,10 +75,12 @@ The public **Clip Blocks and Xrefs (.NET)** documentation, GUID
 `ACAD_FILTER` dictionary and its `SPATIAL` entry. No proprietary implementation or
 reference-application drawing was used.
 
-A real round-trip needs that object/dictionary ownership graph, transforms and
-inverted-filter representation, plus DWG support; no custom/fake DXF encoding was
-added. Rendering follow-up must share the viewport's `PolyClip` pipeline while
-handling nested INSERT transforms, shared expansion budgets, inverted fills,
-attributes, infinite primitives and plot-text metadata. The existing viewport path
-clips an isolated sub-display-list; directly reusing it on arbitrary INSERTs without
-those invariants would silently lose content or break resource bounds.
+The native object/dictionary ownership graph and column-major transforms are implemented
+in `crates/io/src/dxf_xclip.rs`; no custom/fake clipping encoding was added. Tests include
+literal unequal input matrices, native CLASS/reactor ownership and actual clipped geometry
+after DXF/DWG reopen, rather than only round-tripping the codec's own typed fields.
+
+Remaining work includes inverted-file interoperability, unsupported native clipping planes,
+3D depth rendering, and plot-style/PDF real-text metadata through the isolated clipping
+pipeline. The legacy serializer is explicitly unchecked as described above. Full native-file
+acceptance still requires a licensed production corpus and independent reader verification.

@@ -19,19 +19,36 @@ pub struct Xf {
     pub center: Vec2,
     /// Pixels (points) per drawing unit.
     pub scale: f64,
+    /// Model-to-display plan-view rotation of the active paper viewport.
+    pub twist: f64,
 }
 
 impl Xf {
     pub fn to_screen(&self, p: Vec2) -> Pos2 {
         let c = self.rect.center();
-        pos2(c.x + ((p.x - self.center.x) * self.scale) as f32, c.y - ((p.y - self.center.y) * self.scale) as f32)
+        let d = (p - self.center).rotate(self.twist) * self.scale;
+        pos2(c.x + d.x as f32, c.y - d.y as f32)
     }
     pub fn to_world(&self, p: Pos2) -> Vec2 {
         let c = self.rect.center();
-        Vec2::new(self.center.x + f64::from(p.x - c.x) / self.scale, self.center.y - f64::from(p.y - c.y) / self.scale)
+        self.center + self.world_delta(p - c)
     }
     pub fn world_bounds(&self) -> Bounds2 {
-        Bounds2::new(self.to_world(self.rect.left_bottom()), self.to_world(self.rect.right_top()))
+        Bounds2::from_points(
+            [self.rect.left_top(), self.rect.right_top(), self.rect.right_bottom(), self.rect.left_bottom()].map(|p| self.to_world(p)),
+        )
+    }
+    /// Screen pixel delta to a model-space vector (no translation).
+    pub fn world_delta(&self, d: egui::Vec2) -> Vec2 {
+        (Vec2::new(f64::from(d.x), -f64::from(d.y)) / self.scale).rotate(-self.twist)
+    }
+    fn gpu_offset(&self, origin: Vec2) -> [f32; 2] {
+        let d = (origin - self.center).rotate(self.twist);
+        [d.x as f32, d.y as f32]
+    }
+    fn gpu_xform(&self, matrix: cadcraft_geom::Mat3) -> [f32; 6] {
+        let m = cadcraft_geom::Mat3::rotate(self.twist).then_before(matrix);
+        [m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32]
     }
 }
 
@@ -69,6 +86,7 @@ pub struct CanvasState {
     /// [`draw_drag_gpu`]).
     drag_key: Option<u64>,
     drag_slot: crate::gpu::MeshSlot,
+    drag_images: Option<DisplayList>,
     drag_origin: Vec2,
     /// The selection highlight on the GPU (see [`draw_highlight_gpu`]).
     hl_key: Option<u64>,
@@ -144,7 +162,7 @@ pub struct CanvasState {
 
 /// The command, prompt, drawing (and its revision) and view that the objects under the cursor
 /// were listed for: when any of them changes, the list and the Shift+Space highlight are stale.
-type CycleKey = (Option<String>, Option<String>, u64, u64, Vec2, f64);
+type CycleKey = (Option<String>, Option<String>, u64, u64, Vec2, f64, f64);
 
 impl CanvasState {
     /// The active MSPACE viewport's contents when they are drawn apart from the layout's list
@@ -300,7 +318,7 @@ fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], ctx: &egui::
         if split.is_none()
             && let Some((h, vp)) = st.active_viewport()
         {
-            (h, vp.view_center.x.to_bits(), vp.view_center.y.to_bits(), vp.view_height.to_bits()).hash(&mut s);
+            (h, vp.view_center.x.to_bits(), vp.view_center.y.to_bits(), vp.view_height.to_bits(), vp.twist.to_bits()).hash(&mut s);
         }
         s.finish()
     };
@@ -413,6 +431,8 @@ struct VpContent {
     key: Option<(u64, u64, usize, Handle, i32, bool, bool)>,
     /// The viewport's view (centre, height) the list was built for, and the paper area it covers.
     view: (Vec2, f64),
+    /// Changes rebuild the paper-space list; realtime motion then has fixed orientation.
+    twist: f64,
     area: Bounds2,
     /// The view on the previous frame and when it last changed (ms).
     last_view: (Vec2, f64),
@@ -444,7 +464,7 @@ impl VpContent {
 /// unit, so k = s / s0 and b = c (1 − k) + s (c0 − vc).
 fn vp_motion(vp: &cadcraft_doc::Viewport, built: (Vec2, f64)) -> Option<(f64, Vec2)> {
     let (s, k) = (vp.height / vp.view_height, built.1 / vp.view_height);
-    let b = vp.center.xy() * (1.0 - k) + (built.0 - vp.view_center) * s;
+    let b = vp.center.xy() * (1.0 - k) + (built.0 - vp.view_center).rotate(vp.twist) * s;
     (k.is_finite() && k > 0.0 && b.is_finite()).then_some((k, b))
 }
 
@@ -484,7 +504,7 @@ fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Context) -> Op
         c.last_view = view;
         c.moved_at = now;
     }
-    let rebuild = match vp_motion(&vp, c.view).filter(|_| c.key == Some(key)) {
+    let rebuild = match vp_motion(&vp, c.view).filter(|_| c.key == Some(key) && c.twist == vp.twist) {
         Some((k, b)) => {
             // The viewport in the list's own coordinates.
             let visible = Bounds2::new((rect.min - b) / k, (rect.max - b) / k);
@@ -518,6 +538,7 @@ fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Context) -> Op
         c.list = cadcraft_render::viewport_content(&st.doc, &st.space, h, area, &opts);
         c.key = Some(key);
         c.view = view;
+        c.twist = vp.twist;
         c.area = area;
         c.builds = c.builds.wrapping_add(1);
         app.canvas.build_ms = crate::now_ms() - t0;
@@ -526,7 +547,7 @@ fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Context) -> Op
     let (k, b) = vp_motion(&vp, c.view)?;
     c.motion = Some((k, b));
     // Paper p = k·p0 + b, so the list is drawn by the paper transform scaled by k about b.
-    let xf = Xf { rect: xf_paper.rect, center: (xf_paper.center - b) / k, scale: xf_paper.scale * k };
+    let xf = Xf { rect: xf_paper.rect, center: (xf_paper.center - b) / k, scale: xf_paper.scale * k, twist: 0.0 };
     let on_screen = Rect::from_two_pos(xf_paper.to_screen(Vec2::new(rect.min.x, rect.max.y)), xf_paper.to_screen(Vec2::new(rect.max.x, rect.min.y)));
     Some(VpFrame { xf, on_screen, outline: clip.map(|p| p.polygon().to_vec()) })
 }
@@ -536,15 +557,26 @@ fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Context) -> Op
 /// the stencil buffer first.
 fn draw_vp_content(c: &mut VpContent, gpu: bool, p: &egui::Painter, f: &VpFrame, xf_paper: &Xf, bg: Rgb, lwdisplay: bool) {
     let xf = &f.xf;
-    if !gpu {
+    // Selection highlights still use the custom stencil pass when the image-bearing contents
+    // below use egui meshes. Populate it before either rendering path can return.
+    if gpu && let Some(outline) = &f.outline {
+        draw_vp_mask(c, p, outline, xf_paper);
+    }
+    if !gpu || !c.list.images.is_empty() {
+        // egui's textured meshes use the GPU too. Clip geometry before submission, because
+        // egui meshes do not participate in the custom canvas stencil pass.
+        if let Some(outline) = &f.outline {
+            let points: Vec<Vec2> = outline.iter().map(|q| xf.to_world(xf_paper.to_screen(*q))).collect();
+            if let Some(poly) = cadcraft_render::clip::PolyClip::new(&points) {
+                let clipped = cadcraft_render::clipped(&c.list, &poly);
+                draw_list(p, xf, &clipped, bg, lwdisplay);
+                return;
+            }
+        }
         draw_list(p, xf, &c.list, bg, lwdisplay);
         return;
     }
-    let mut stencil = crate::gpu::Stencil::Off;
-    if let Some(outline) = &f.outline {
-        draw_vp_mask(c, p, outline, xf_paper);
-        stencil = crate::gpu::Stencil::Inside;
-    }
+    let stencil = if f.outline.is_some() { crate::gpu::Stencil::Inside } else { crate::gpu::Stencil::Off };
     let origin = crate::gpu::choose_origin(&c.list.bounds, xf.center, f64::from(xf.rect.height()) / xf.scale.max(1e-300));
     let key = {
         use std::hash::{Hash, Hasher};
@@ -566,11 +598,11 @@ fn draw_vp_content(c: &mut VpContent, gpu: bool, p: &egui::Painter, f: &VpFrame,
         crate::gpu::CanvasCallback {
             key,
             slot: c.mesh_slot.clone(),
-            offset: [(c.mesh_origin.x - xf.center.x) as f32, (c.mesh_origin.y - xf.center.y) as f32],
+            offset: xf.gpu_offset(c.mesh_origin),
             scale: xf.scale as f32,
             center: [center.x, center.y],
             layer: crate::gpu::LAYER_VIEWPORT,
-            xform: crate::gpu::IDENTITY_XFORM,
+            xform: xf.gpu_xform(cadcraft_geom::Mat3::IDENTITY),
             dash: 0.0,
             stencil,
         },
@@ -621,11 +653,11 @@ fn draw_vp_mask(c: &mut VpContent, p: &egui::Painter, outline: &[Vec2], xf_paper
         crate::gpu::CanvasCallback {
             key,
             slot: c.mask_slot.clone(),
-            offset: [(c.mask_origin.x - xf_paper.center.x) as f32, (c.mask_origin.y - xf_paper.center.y) as f32],
+            offset: xf_paper.gpu_offset(c.mask_origin),
             scale: xf_paper.scale as f32,
             center: [center.x, center.y],
             layer: crate::gpu::LAYER_MASK,
-            xform: crate::gpu::IDENTITY_XFORM,
+            xform: xf_paper.gpu_xform(cadcraft_geom::Mat3::IDENTITY),
             dash: 0.0,
             stencil: crate::gpu::Stencil::Mask,
         },
@@ -781,6 +813,65 @@ fn clip_infinite(xf: &Xf, base: Vec2, dir: Vec2, ray: bool) -> Option<[Pos2; 2]>
     Some([xf.to_screen(a), xf.to_screen(b)])
 }
 
+type ImageTextures =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, (std::sync::Weak<cadcraft_render::image::RasterImage>, egui::TextureHandle)>>>;
+
+/// Textured GPU mesh; UV is derived from the uncut affine placement after any geometry clip.
+fn image_shape(ctx: &egui::Context, xf: &Xf, list: &DisplayList, prim: &cadcraft_render::DPrim, instance: u32) -> Option<Shape> {
+    let image = list.images.get(instance as usize)?;
+    let pts = list.points(prim);
+    if !Bounds2::from_points(pts.iter().copied()).intersects(&xf.world_bounds()) {
+        return None;
+    }
+    let key = egui::Id::unique("cadcraft-raster-textures");
+    let textures = ctx.data_mut(|data| {
+        if let Some(cache) = data.get_temp::<ImageTextures>(key) {
+            cache
+        } else {
+            let cache = ImageTextures::default();
+            data.insert_temp(key, cache.clone());
+            cache
+        }
+    });
+    let mut textures = textures.lock().ok()?;
+    textures.retain(|_, (pixels, _)| pixels.strong_count() > 0);
+    let id = image.pixels.id;
+    let max_side = ctx.input(|input| input.max_texture_side).clamp(1, 4096) as u32;
+    let handle = textures.entry(id).or_insert_with(|| {
+        // A valid source can be wider than a downlevel device's texture limit. Reduce only
+        // the upload, leaving the shared/exported source and normalized UVs unchanged.
+        let pixels = if image.pixels.width > max_side || image.pixels.height > max_side {
+            let w = (u64::from(image.pixels.width) * u64::from(max_side) / u64::from(image.pixels.width.max(image.pixels.height))).max(1) as u32;
+            let h = (u64::from(image.pixels.height) * u64::from(max_side) / u64::from(image.pixels.width.max(image.pixels.height))).max(1) as u32;
+            match image::RgbaImage::from_raw(image.pixels.width, image.pixels.height, image.pixels.rgba().to_vec()) {
+                Some(source) => {
+                    let resized = image::imageops::resize(&source, w, h, image::imageops::FilterType::Nearest);
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], resized.as_raw())
+                }
+                None => egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]),
+            }
+        } else {
+            egui::ColorImage::from_rgba_unmultiplied([image.pixels.width as usize, image.pixels.height as usize], image.pixels.rgba())
+        };
+        (std::sync::Arc::downgrade(&image.pixels), ctx.load_texture(format!("image-{id}"), pixels, egui::TextureOptions::NEAREST))
+    });
+    let mut mesh = egui::Mesh::with_texture(handle.1.id());
+    let color = Color32::from_white_alpha(prim.alpha());
+    for [a, b, c] in pts.as_chunks::<3>().0 {
+        let index = u32::try_from(mesh.vertices.len()).ok()?;
+        for point in [a, b, c] {
+            let uv = image.uv(*point)?;
+            let pos = xf.to_screen(*point);
+            if !pos.x.is_finite() || !pos.y.is_finite() || uv.x.abs() > 1e6 || uv.y.abs() > 1e6 {
+                return None;
+            }
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::pos2(uv.x as f32, uv.y as f32), color });
+        }
+        mesh.add_triangle(index, index + 1, index + 2);
+    }
+    Some(Shape::mesh(mesh))
+}
+
 /// Draw a display list.
 pub(crate) fn draw_list(p: &egui::Painter, xf: &Xf, list: &DisplayList, bg: Rgb, lwdisplay: bool) {
     let vis = xf.world_bounds();
@@ -790,6 +881,11 @@ pub(crate) fn draw_list(p: &egui::Painter, xf: &Xf, list: &DisplayList, bg: Rgb,
         let col = prim_color32(prim, bg);
         let pts = list.points(prim);
         match prim.kind {
+            Kind::Image { instance } => {
+                if let Some(shape) = image_shape(p.ctx(), xf, list, prim, instance) {
+                    shapes.push(shape);
+                }
+            }
             Kind::Polyline => {
                 let bb = Bounds2::from_points(pts.iter().copied());
                 if !bb.intersects(&vis) {
@@ -888,11 +984,11 @@ fn draw_highlight_gpu(
         crate::gpu::CanvasCallback {
             key,
             slot: hl_slot.clone(),
-            offset: [(hl_origin.x - xf.center.x) as f32, (hl_origin.y - xf.center.y) as f32],
+            offset: xf.gpu_offset(*hl_origin),
             scale: xf.scale as f32,
             center: [center.x, center.y],
             layer: crate::gpu::LAYER_HIGHLIGHT,
-            xform: crate::gpu::IDENTITY_XFORM,
+            xform: xf.gpu_xform(cadcraft_geom::Mat3::IDENTITY),
             dash: if look.dashed { 10.0 } else { 0.0 },
             stencil,
         },
@@ -938,11 +1034,26 @@ fn draw_drag_gpu(
         };
         let origin = if list.bounds.is_empty() { Vec2::ZERO } else { list.bounds.center() };
         let mesh = crate::gpu::build_mesh(&list, origin, bg, false);
+        c.drag_images = (!list.images.is_empty()).then_some(list);
         if let Ok(mut slot) = c.drag_slot.lock() {
             *slot = Some(mesh);
         }
         c.drag_key = Some(key);
         c.drag_origin = origin;
+    }
+    if let Some(list) = &c.drag_images {
+        let mut list = list.clone();
+        for q in list.verts.iter_mut().chain(list.tris.iter_mut()) {
+            *q = drag.matrix.apply(*q);
+        }
+        for image in &mut list.images {
+            let origin = drag.matrix.apply(image.origin);
+            image.u = drag.matrix.apply(image.origin + image.u) - origin;
+            image.v = drag.matrix.apply(image.origin + image.v) - origin;
+            image.origin = origin;
+        }
+        draw_list(p, xf, &list, bg, false);
+        return;
     }
     // Positions are relative to the origin o: M(o + p) = L·p + (M(o) − o).
     let m = drag.matrix;
@@ -954,11 +1065,11 @@ fn draw_drag_gpu(
         crate::gpu::CanvasCallback {
             key,
             slot: c.drag_slot.clone(),
-            offset: [(o.x - xf.center.x) as f32, (o.y - xf.center.y) as f32],
+            offset: xf.gpu_offset(o),
             scale: xf.scale as f32,
             center: [center.x, center.y],
             layer: crate::gpu::LAYER_DRAG,
-            xform: [m.a as f32, m.b as f32, m.c as f32, m.d as f32, t.x as f32, t.y as f32],
+            xform: xf.gpu_xform(cadcraft_geom::Mat3 { e: t.x, f: t.y, ..m }),
             dash: 0.0,
             stencil: crate::gpu::Stencil::Off,
         },
@@ -977,6 +1088,10 @@ fn list_mesh_key(key: &ListKey, list_gen: u64, origin: Vec2, bg: Rgb, lwdisplay:
 /// the infinite lines, which are clipped to the view on the CPU every frame.
 fn draw_list_gpu(c: &mut CanvasState, p: &egui::Painter, xf: &Xf, bg: Rgb, lwdisplay: bool) {
     let Some(list) = &c.list else { return };
+    if !list.images.is_empty() {
+        draw_list(p, xf, list, bg, lwdisplay);
+        return;
+    }
     let origin = crate::gpu::choose_origin(&list.bounds, xf.center, f64::from(xf.rect.height()) / xf.scale.max(1e-300));
     let key = list_mesh_key(&c.key, c.list_gen, origin, bg, lwdisplay);
     if c.mesh_key != Some(key) {
@@ -1000,7 +1115,7 @@ fn draw_list_gpu(c: &mut CanvasState, p: &egui::Painter, xf: &Xf, bg: Rgb, lwdis
             scale: xf.scale as f32,
             center: [center.x, center.y],
             layer: crate::gpu::LAYER_DRAWING,
-            xform: crate::gpu::IDENTITY_XFORM,
+            xform: xf.gpu_xform(cadcraft_geom::Mat3::IDENTITY),
             dash: 0.0,
             stencil: crate::gpu::Stencil::Off,
         },
@@ -1074,7 +1189,7 @@ pub(crate) fn draw_highlight(p: &egui::Painter, xf: &Xf, list: &DisplayList, pri
                     fill.indices.push(i);
                 }
             }
-            Kind::Tris | Kind::Mask => {
+            Kind::Tris | Kind::Mask | Kind::Image { .. } => {
                 for outline in list.fill_outlines(prim) {
                     line(outline.iter().map(|q| xf.to_screen(*q)).collect(), &mut shapes);
                 }
@@ -1091,12 +1206,39 @@ pub(crate) fn draw_highlight(p: &egui::Painter, xf: &Xf, list: &DisplayList, pri
 mod highlight_stability_tests {
     use super::*;
 
+    #[test]
+    fn rotated_gpu_rebased_highlights_and_drag_match_cpu_points() {
+        use cadcraft_geom::Mat3;
+        for angle in [0.0_f64, 90.0, -30.0] {
+            let origin = Vec2::new(1e9, -1e9);
+            let xf = Xf {
+                rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0)),
+                center: origin + Vec2::new(11.0, -3.0),
+                scale: 4.0,
+                twist: angle.to_radians(),
+            };
+            let point = origin + Vec2::new(2.0, 5.0);
+            for matrix in [Mat3::IDENTITY, Mat3::translate(Vec2::new(3.0, -2.0)), Mat3::rotate_about(origin, 0.3)] {
+                let translation = matrix.apply(origin) - origin;
+                let rebased = Mat3 { e: translation.x, f: translation.y, ..matrix };
+                let m = xf.gpu_xform(rebased);
+                let offset = xf.gpu_offset(origin);
+                let p = point - origin;
+                let px = m[0] * p.x as f32 + m[2] * p.y as f32 + m[4] + offset[0];
+                let py = m[1] * p.x as f32 + m[3] * p.y as f32 + m[5] + offset[1];
+                let gpu = xf.rect.center() + vec2(px * xf.scale as f32, -py * xf.scale as f32);
+                let cpu = xf.to_screen(matrix.apply(point));
+                assert!(gpu.distance(cpu) < 1e-3, "angle {angle}: {gpu:?} != {cpu:?}");
+            }
+        }
+    }
+
     fn frame(list: &DisplayList, look: Look, pointer: Pos2) -> Vec<egui::epaint::ClippedShape> {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
         let input = egui::RawInput { screen_rect: Some(rect), events: vec![egui::Event::PointerMoved(pointer)], ..Default::default() };
         let mut output = ctx.run_ui(input, |ui| {
-            draw_highlight(ui.painter(), &Xf { rect, center: Vec2::ZERO, scale: 11.0 }, list, &[0], Color32::LIGHT_BLUE, look);
+            draw_highlight(ui.painter(), &Xf { rect, center: Vec2::ZERO, scale: 11.0, twist: 0.0 }, list, &[0], Color32::LIGHT_BLUE, look);
         });
         let shapes = std::mem::take(&mut output.shapes);
         output.textures_delta.clear();
@@ -1153,7 +1295,7 @@ mod highlight_stability_tests {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
             let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 400.0)).build_ui(|ui| {
-                let xf = Xf { rect: ui.max_rect(), center: Vec2::new(3.5, 1.5), scale: 31.0 };
+                let xf = Xf { rect: ui.max_rect(), center: Vec2::new(3.5, 1.5), scale: 31.0, twist: 0.0 };
                 draw_highlight(ui.painter(), &xf, &list, &[0], Color32::LIGHT_BLUE, Look { width: 2.0, dashed: true });
             });
             h.run_steps(3);
@@ -1384,7 +1526,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     let Ok(st) = app.session.state() else { return };
     let view = st.view();
     let scale = f64::from(rect.height()) / view.height.max(1e-12);
-    let xf = Xf { rect, center: view.center, scale };
+    let xf = Xf { rect, center: view.center, scale, twist: st.view_twist() };
     app.canvas.xf = Some(xf);
 
     // ---------- input ----------
@@ -1432,10 +1574,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         // Pinch (and Cmd+scroll) still zoom via `zoom_delta` below.
         if let Ok(st) = app.session.state_mut() {
             let v = st.view();
-            st.set_view_quiet(cadcraft_engine::View {
-                center: v.center - Vec2::new(f64::from(scroll.x) / scale, -f64::from(scroll.y) / scale),
-                height: v.height,
-            });
+            st.set_view_quiet(cadcraft_engine::View { center: v.center - xf.world_delta(scroll), height: v.height });
         }
     }
     let opts = ui.ctx().options(|o| o.input_options);
@@ -1469,10 +1608,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
             let d = hp - last;
             if let Ok(st) = app.session.state_mut() {
                 let v = st.view();
-                st.set_view_quiet(cadcraft_engine::View {
-                    center: v.center - Vec2::new(f64::from(d.x) / scale, -f64::from(d.y) / scale),
-                    height: v.height,
-                });
+                st.set_view_quiet(cadcraft_engine::View { center: v.center - xf.world_delta(d), height: v.height });
             }
         }
         app.canvas.pan_last = Some(hp);
@@ -1501,13 +1637,13 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     // Re-read the view after navigation.
     let view = app.session.state().map(|s| s.view()).unwrap_or(view);
     let scale = f64::from(rect.height()) / view.height.max(1e-12);
-    let xf = Xf { rect, center: view.center, scale };
+    let xf = Xf { rect, center: view.center, scale, twist: app.session.state().map_or(0.0, |s| s.view_twist()) };
     app.canvas.xf = Some(xf);
     // The paper (display) transform; equal to `xf` except inside an MSPACE viewport.
     let (xf_paper, active_vp) = match app.session.state() {
         Ok(st) => {
             let pv = st.paper_view();
-            let xp = Xf { rect, center: pv.center, scale: f64::from(rect.height()) / pv.height.max(1e-12) };
+            let xp = Xf { rect, center: pv.center, scale: f64::from(rect.height()) / pv.height.max(1e-12), twist: 0.0 };
             (if st.mspace.is_some() { xp } else { xf }, st.active_viewport().map(|(_, v)| v))
         }
         Err(_) => (xf, None),
@@ -1659,11 +1795,13 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         app.session.state().map_or(0, |st| st.revision),
         xf.center,
         xf.scale,
+        xf.twist,
     );
     if app.canvas.cycle_key.as_ref() != Some(&key) {
         app.canvas.cycle = None;
         app.canvas.hover_cycle = None;
         app.canvas.cycle_key = Some(key);
+        app.canvas.hover_at = None;
     }
     let cycled = pressed_primary && !middle_down && cycle_click(app, &xf, hover_pos, raw_world.filter(|_| inside), mods.shift);
     // Clicks.
@@ -1954,9 +2092,8 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         // bounding box and/or a single centroid grip instead of every member's own grips.
         let group_display = app.session.group_display(&sel);
         if let Some(b) = group_display.as_ref().and_then(|gd| gd.bounds) {
-            let a = xf.to_screen(b.min);
-            let c = xf.to_screen(b.max);
-            painter.rect_stroke(Rect::from_two_pos(a, c), 0.0, Stroke::new(1.0, t.grip), egui::StrokeKind::Middle);
+            let points = b.corners().map(|p| xf.to_screen(p)).to_vec();
+            painter.add(Shape::closed_line(points, Stroke::new(1.0, t.grip)));
         }
         if let Some(center) = group_display.as_ref().and_then(|gd| gd.grip) {
             let sp = xf.to_screen(center);
@@ -2036,7 +2173,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         let a = xf.to_screen(pw.corner);
         let b = xf.to_screen(c);
         let r = Rect::from_two_pos(a, b);
-        let crossing = c.x < pw.corner.x;
+        let crossing = b.x < a.x;
         if let Some(fill) = selection_area_fill(&app.session.settings, crossing) {
             painter.rect_filled(r, 0.0, fill);
         }
@@ -2137,7 +2274,7 @@ fn tile_rects(app: &CadApp, full: Rect) -> Vec<(Rect, cadcraft_engine::ModelTile
 
 /// The world ↔ screen transform of a model tile drawn in `r`.
 fn tile_xf(r: Rect, tile: &cadcraft_engine::ModelTile) -> Xf {
-    Xf { rect: r, center: tile.view.center, scale: f64::from(r.height()) / tile.view.height.max(1e-12) }
+    Xf { rect: r, center: tile.view.center, scale: f64::from(r.height()) / tile.view.height.max(1e-12), twist: 0.0 }
 }
 
 /// The tiles other than the current one (each with its own view, clipped to it), then the
@@ -2778,7 +2915,7 @@ pub(crate) mod tests {
         let h = d.add(&cadcraft_doc::Space::Model, common, cadcraft_doc::EntityKind::Line(line)).unwrap();
         let drag = cadcraft_engine::Drag { handles: vec![h], matrix: cadcraft_geom::Mat3::IDENTITY, extra: Vec::new(), clipboard: false };
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
-        let xf = Xf { rect, center: Vec2::new(5.0, 0.0), scale: 10.0 };
+        let xf = Xf { rect, center: Vec2::new(5.0, 0.0), scale: 10.0, twist: 0.0 };
         let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), rect);
         // One canvas across the toggle: the cached drag mesh must be rebuilt.
         let mut c = CanvasState::default();
@@ -3055,5 +3192,118 @@ mod grid_range_tests {
         assert_eq!(super::grid_index_ranges(&huge, 1.0), None);
         let normal = Bounds2::new(Vec2::new(-5.0, 0.0), Vec2::new(5.0, 10.0));
         assert_eq!(super::grid_index_ranges(&normal, 1.0), Some(((-5, 5), (0, 10))));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_pixel_tests {
+    use super::*;
+
+    #[test]
+    fn textured_viewport_still_submits_the_selection_stencil_before_returning() {
+        let dir = std::env::temp_dir().join(format!("cadcraft-image-stencil-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pixel.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255])).save(&path).unwrap();
+        let mut doc = cadcraft_doc::Drawing::new_metric();
+        doc.header.set_i64("IMAGEFRAME", 0);
+        doc.add(
+            &cadcraft_doc::Space::Model,
+            cadcraft_doc::Common::default(),
+            cadcraft_doc::EntityKind::Image(cadcraft_doc::Image {
+                path: path.to_string_lossy().into_owned(),
+                size: Vec2::new(2.0, 2.0),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let mut content =
+            VpContent { list: cadcraft_render::build(&doc, &cadcraft_doc::Space::Model, &cadcraft_render::Options::default()), ..Default::default() };
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(64.0, 64.0));
+        let xf = Xf { rect, center: Vec2::new(1.0, 1.0), scale: 32.0, twist: 0.0 };
+        let frame = VpFrame {
+            xf: Xf { rect, center: xf.center, scale: xf.scale, twist: 0.0 },
+            on_screen: rect,
+            outline: Some(vec![Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(0.0, 2.0)]),
+        };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            draw_vp_content(&mut content, true, ui.painter(), &frame, &xf, Rgb(33, 40, 48), false);
+        });
+        let mask = out.shapes.iter().position(|s| matches!(&s.shape, Shape::Callback(_))).expect("GPU selection mask submitted");
+        let pixels = out
+            .shapes
+            .iter()
+            .position(|s| matches!(&s.shape, Shape::Mesh(m) if m.texture_id != egui::TextureId::default()))
+            .expect("textured viewport submitted");
+        assert!(mask < pixels, "the stencil must be initialized before highlights use it");
+        assert!(content.mask_key.is_some());
+        out.textures_delta.clear();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gpu_canvas_submits_shared_real_color_texture_and_uvs_in_drawing_order() {
+        let dir = std::env::temp_dir().join(format!("cadcraft-egui-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pixels.png");
+        let mut png = image::RgbaImage::new(2, 2);
+        png.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        png.put_pixel(1, 0, image::Rgba([0, 255, 0, 255]));
+        png.put_pixel(0, 1, image::Rgba([0, 0, 255, 255]));
+        png.put_pixel(1, 1, image::Rgba([255, 255, 0, 255]));
+        png.save(&path).unwrap();
+        let mut doc = cadcraft_doc::Drawing::new_metric();
+        doc.header.set_i64("IMAGEFRAME", 0);
+        let image = cadcraft_doc::EntityKind::Image(cadcraft_doc::Image {
+            path: path.to_string_lossy().into_owned(),
+            size: Vec2::new(2.0, 2.0),
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            doc.add(&cadcraft_doc::Space::Model, cadcraft_doc::Common::default(), image.clone()).unwrap();
+        }
+        doc.add(
+            &cadcraft_doc::Space::Model,
+            cadcraft_doc::Common::default(),
+            cadcraft_doc::EntityKind::Solid(cadcraft_doc::Solid {
+                corners: [
+                    cadcraft_geom::Vec3::ZERO,
+                    cadcraft_geom::Vec3::new(2.0, 0.0, 0.0),
+                    cadcraft_geom::Vec3::new(0.0, 2.0, 0.0),
+                    cadcraft_geom::Vec3::new(2.0, 2.0, 0.0),
+                ],
+            }),
+        )
+        .unwrap();
+        let list = cadcraft_render::build(&doc, &cadcraft_doc::Space::Model, &cadcraft_render::Options::default());
+        let mut state = CanvasState { list: Some(list), ..Default::default() };
+        let xf = Xf { rect: Rect::from_min_size(Pos2::ZERO, vec2(64.0, 64.0)), center: Vec2::new(1.0, 1.0), scale: 32.0, twist: 0.0 };
+        let ctx = egui::Context::default();
+        let mut frame = || {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(xf.rect), ..Default::default() }, |ui| {
+                draw_list_gpu(&mut state, ui.painter(), &xf, Rgb(33, 40, 48), false);
+            })
+        };
+        let mut out = frame();
+        let meshes: Vec<_> = out.shapes.iter().filter_map(|s| if let Shape::Mesh(mesh) = &s.shape { Some(mesh) } else { None }).collect();
+        assert_eq!(meshes.len(), 3);
+        let texture = meshes[0].texture_id;
+        assert_ne!(texture, egui::TextureId::default());
+        assert_eq!(meshes[1].texture_id, texture);
+        assert_eq!(meshes[2].texture_id, egui::TextureId::default(), "vector cover stays after the images");
+        assert_eq!(meshes[0].vertices[0].uv, pos2(0.0, 1.0));
+        assert_eq!(meshes[0].vertices[2].uv, pos2(1.0, 0.0));
+        let uploads = out.textures_delta.set.get(&texture).expect("texture upload");
+        assert_eq!(uploads.len(), 1);
+        let egui::ImageData::Color(pixels) = &uploads[0].image;
+        assert_eq!(pixels.size, [2, 2]);
+        assert_eq!(pixels.pixels[0], Color32::RED);
+        assert_eq!(pixels.pixels[2], Color32::BLUE);
+        out.textures_delta.clear();
+        let mut repaint = frame();
+        assert!(!repaint.textures_delta.set.contains_key(&texture), "repaint does not re-upload pixels");
+        repaint.textures_delta.clear();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

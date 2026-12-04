@@ -1,11 +1,8 @@
 //! IMAGEATTACH: attach a raster image file (PNG/JPEG) as an IMAGE entity.
 //!
-//! Only the file's pixel dimensions are read here (a cheap header peek, not a full decode) so the
-//! entity's `size` and its U/V pixel vectors come out at the image's real aspect ratio; the pixels
-//! themselves are not loaded or displayed yet (see `docs/file-format-parity.md`'s "Raster images
-//! attach" row — FF10's display/canvas half is a separate, larger slice). Reading the file from
-//! disk only happens natively: the web build has no local file system, matching XATTACH's own
-//! `cfg!(target_arch = "wasm32")` boundary in `xref/load.rs`.
+//! Validate the selected file with the same bounded PNG/JPEG decoder policy as the renderer.
+//! Explicit relative selections name files against cwd and are stored absolutely, independently
+//! of whether the drawing is named. Local files are only available natively.
 
 use std::path::Path;
 
@@ -13,12 +10,12 @@ use cadcraft_doc::Image;
 use cadcraft_geom::{Vec2, Vec3};
 use serde_json::{Value, json};
 
-use crate::cmd::{CommandSpec, bad, f64_or, point_param, str_param};
+use crate::cmd::{CommandSpec, bad, point_param, str_param};
 use crate::{Result, Session};
 
 /// Largest image file IMAGEATTACH will read (native only).
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_IMAGE_BYTES: u64 = 64 << 20;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn spec() -> CommandSpec {
     CommandSpec::new("imageattach", "Attach Image...", run_imageattach)
@@ -39,13 +36,26 @@ fn dimensions(path: &str) -> std::result::Result<(u32, u32), String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
-        if meta.len() > MAX_IMAGE_BYTES {
-            return Err(format!("{path}: file is too large ({} bytes)", meta.len()));
+        use image::ImageDecoder;
+        let bytes = crate::capped_read::read_capped(Path::new(path), MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e}"))?;
+        let format = image::guess_format(&bytes).map_err(|e| format!("{path}: not a readable PNG/JPEG ({e})"))?;
+        if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
+            return Err(format!("{path}: only PNG and JPEG images are supported"));
         }
-        let reader = image::ImageReader::open(path).map_err(|e| format!("{path}: {e}"))?;
-        let reader = reader.with_guessed_format().map_err(|e| format!("{path}: {e}"))?;
-        reader.into_dimensions().map_err(|e| format!("{path}: not a readable image ({e})"))
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        reader.limits(limits);
+        let decoder = reader.into_decoder().map_err(|e| format!("{path}: PNG/JPEG decoder limit or invalid image ({e})"))?;
+        let (w, h) = decoder.dimensions();
+        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 4 * 1024 * 1024 {
+            return Err(format!("{path}: image must have 1–4194304 pixels and at most 4096 pixels per side"));
+        }
+        // Header success alone accepts truncated files that can never display.
+        image::DynamicImage::from_decoder(decoder).map_err(|e| format!("{path}: not a readable PNG/JPEG ({e})"))?;
+        Ok((w, h))
     }
 }
 
@@ -58,14 +68,26 @@ fn run_imageattach(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "imageattach";
     let path = str_param(p, "path").map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad(cmd, "`path` is required"))?.to_string();
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| stem(&path));
-    let at = point_param(p, "at").unwrap_or(Vec2::ZERO);
-    let scale = f64_or(p, "scale", 1.0);
+    if path.len() > 32_768 {
+        return Err(bad(cmd, "`path` is too long"));
+    }
+    let path = std::path::absolute(&path).map_err(|e| bad(cmd, format!("{path}: {e}")))?.to_string_lossy().into_owned();
+    let at = if p.get("at").is_none() { Vec2::ZERO } else { point_param(p, "at").ok_or_else(|| bad(cmd, "`at` must be a finite [x,y] point"))? };
+    let scale = match p.get("scale") {
+        None => 1.0,
+        Some(v) => v.as_f64().ok_or_else(|| bad(cmd, "`scale` must be a positive finite number"))?,
+    };
     if !(scale.is_finite() && scale > 0.0) {
         return Err(bad(cmd, "`scale` must be a positive number"));
     }
     let (w, h) = dimensions(&path).map_err(|e| bad(cmd, e))?;
     if w == 0 || h == 0 {
         return Err(bad(cmd, format!("{path}: the image has no pixels")));
+    }
+    let u = Vec2::new(f64::from(w) * scale, 0.0);
+    let v = Vec2::new(0.0, f64::from(h) * scale);
+    if [at, at + u, at + v, at + u + v].iter().any(|p| !p.is_finite()) || !(u.x * v.y).is_finite() || u.x * v.y < 1e-20 {
+        return Err(bad(cmd, "image placement is too large or too small to represent"));
     }
     let img = Image {
         insert: Vec3::new(at.x, at.y, 0.0),
@@ -125,6 +147,65 @@ mod tests {
     fn imageattach_refuses_a_missing_file_without_panicking() {
         let mut s = Session::new();
         assert!(s.execute("imageattach", &json!({ "path": "no/such/file.png" })).is_err());
+    }
+
+    #[test]
+    fn relative_selection_is_anchored_to_cwd_for_untitled_and_saved_documents() {
+        let cwd = std::env::current_dir().unwrap();
+        let name = format!("cadcraft-attach-relative-{}.png", std::process::id());
+        let path = cwd.join(&name);
+        write_test_png(&path);
+        for saved in [false, true] {
+            let mut s = Session::new();
+            if saved {
+                let origin = std::env::temp_dir().join("elsewhere/host.dxf");
+                s.open_drawing(cadcraft_doc::Drawing::default(), "host", Some(origin.to_string_lossy().into_owned()));
+            }
+            s.execute("imageattach", &json!({"path": name})).unwrap();
+            let e = s.doc().unwrap().model.iter().next().unwrap();
+            let cadcraft_doc::EntityKind::Image(i) = &e.kind else { panic!("not image") };
+            assert_eq!(Path::new(&i.path), path);
+            let list = cadcraft_render::build(s.doc().unwrap(), &cadcraft_doc::Space::Model, &cadcraft_render::Options::default());
+            assert!(list.prims.iter().any(|p| matches!(p.kind, cadcraft_render::Kind::Image { .. })));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn decoder_limits_and_hostile_geometry_are_rejected_without_mutation() {
+        let dir = std::env::temp_dir().join(format!("cadcraft-image-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, w, h) in [("wide.png", 4097, 1), ("pixels.png", 2049, 2049)] {
+            let path = dir.join(name);
+            image::RgbaImage::new(w, h).save(&path).unwrap();
+            let mut s = Session::new();
+            let before = s.state().unwrap().doc.clone();
+            let e = s.execute("imageattach", &json!({"path": path})).unwrap_err();
+            assert!(matches!(e, crate::EngineError::BadParams { .. }));
+            assert!(std::sync::Arc::ptr_eq(&before, &s.state().unwrap().doc));
+        }
+        let good = dir.join("good.png");
+        write_test_png(&good);
+        for params in [
+            json!({"path": good, "at": ["NaN", 0]}),
+            json!({"path": good, "scale": "NaN"}),
+            json!({"path": good, "scale": 1e308}),
+            json!({"path": good, "at": [1e308, 1e308], "scale": 1e308}),
+        ] {
+            let mut s = Session::new();
+            let e = s.execute("imageattach", &params).unwrap_err();
+            assert!(matches!(e, crate::EngineError::BadParams { .. }));
+            assert_eq!(s.doc().unwrap().entity_count(), 0);
+        }
+        let too_big = dir.join("too-big.png");
+        std::fs::File::create(&too_big).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+        assert!(dimensions(too_big.to_str().unwrap()).unwrap_err().contains("limit"));
+        let broken = dir.join("truncated.png");
+        let mut bytes = std::fs::read(&good).unwrap();
+        bytes.truncate(29);
+        std::fs::write(&broken, bytes).unwrap();
+        assert!(dimensions(broken.to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

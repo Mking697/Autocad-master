@@ -953,16 +953,14 @@ fn hostile_raw_data_never_panics() {
     }
 }
 
-/// Through the DWG bridge (acadrust): what the DWG writer and reader keep of the same data.
-/// Entities and objects of custom classes are not kept there (acadrust gap, confirmed by
-/// `dwg_does_not_yet_keep_custom_class_entities` below); xdata on table records and blocks,
-/// entities' colour book names and reactors ARE kept (confirmed by this test) — an earlier
-/// version of this comment claimed those were lost too; that was stale, corrected here.
+/// Through the DWG bridge (acadrust): supported metadata survives two save/reopen cycles.
+/// Unsupported custom entities/objects are excluded explicitly here and independently tested
+/// for safe-save rejection below, rather than silently discarded by the production writer.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn dwg_keeps_extension_dictionaries_xrecords_and_entity_xdata() {
     let via_dwg = |d: &Drawing| cadcraft_io::read(&cadcraft_io::write(d, "x.dwg").expect("write DWG"), "x.dwg").expect("read DWG");
-    let d = via_dwg(&via_dwg(&read_dxf(fixture().as_bytes()).expect("read fixture")));
+    let d = via_dwg(&via_dwg(&dwg_fixture(false, false)));
     let o = Out::new(&write_dxf(&d));
     assert_eq!(o.dangling(), Vec::<String>::new());
     let line = o.handle("2A").expect("line").1;
@@ -982,20 +980,54 @@ fn dwg_keeps_extension_dictionaries_xrecords_and_entity_xdata() {
     assert!(d.ucss.iter().any(|u| u.name == "TILTED"));
 }
 
-/// Whether custom-class entities (`ACME_WIDGET`) survive the DWG bridge too, or are genuinely
-/// dropped by `acadrust` as the module doc comment above claims. Written as its own test (not
-/// folded into the one above) so a future fix shows up as a newly-passing test, not a silently
-/// expanded assertion in an existing one.
+/// Start with the real parsed fixture, then remove only the independently unsupported types.
+/// The ordinary DXF writer resolves the surviving dictionary/handle graph.
+#[cfg(not(target_arch = "wasm32"))]
+fn dwg_fixture(entities: bool, objects: bool) -> Drawing {
+    let mut d = read_dxf(fixture().as_bytes()).expect("read fixture");
+    if !entities {
+        let remove = |store: &mut cadcraft_doc::EntityStore| {
+            let handles: Vec<_> = store.iter().filter(|e| e.kind.dxf_name() == "ACME_WIDGET").map(|e| e.handle).collect();
+            for handle in handles {
+                store.remove(handle);
+            }
+        };
+        remove(&mut d.model);
+        for layout in &mut d.layouts {
+            remove(&mut layout.entities);
+        }
+        for block in d.blocks.values_mut() {
+            remove(&mut std::sync::Arc::make_mut(block).entities);
+        }
+    }
+    if !objects {
+        std::sync::Arc::make_mut(&mut d.foreign).objects.retain(|o| o.kind != "ACME_OBJECT");
+    }
+    d
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn dwg_does_not_yet_keep_custom_class_entities() {
-    let via_dwg = |d: &Drawing| cadcraft_io::read(&cadcraft_io::write(d, "x.dwg").expect("write DWG"), "x.dwg").expect("read DWG");
-    let d = via_dwg(&via_dwg(&read_dxf(fixture().as_bytes()).expect("read fixture")));
-    let o = Out::new(&write_dxf(&d));
-    // Confirms the real, current boundary: unlike table/block xdata, colour books, block
-    // descriptions and UCSs (all proven kept above), a whole custom-class entity does not
-    // survive today. If this starts failing because it now DOES survive, update this test's
-    // name/assertion and the "custom-class objects lost" claim in
-    // docs/file-format-parity.md's "Foreign xdata..." row and this file's module doc comment.
-    assert_eq!(o.of("ACME_WIDGET").len(), 0, "custom-class entities are still dropped by the DWG bridge (acadrust gap)");
+fn dwg_rejects_unsupported_custom_entities_without_mutating_drawing() {
+    let d = dwg_fixture(true, false);
+    let before = write_dxf(&d);
+    assert_eq!(Out::new(&before).of("ACME_WIDGET").len(), 3);
+    assert!(Out::new(&before).of("ACME_OBJECT").is_empty());
+    let error = cadcraft_io::write(&d, "x.dwg").expect_err("must not silently delete custom entities").to_string();
+    assert!(error.contains("Cannot encode custom entity ACME_WIDGET"), "{error}");
+    assert!(error.contains("compatible raw DWG data is required"), "{error}");
+    assert_eq!(write_dxf(&d), before, "rejected conversion must preserve the live drawing");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dwg_rejects_unsupported_custom_objects_without_mutating_drawing() {
+    let d = dwg_fixture(false, true);
+    let before = write_dxf(&d);
+    assert!(Out::new(&before).of("ACME_WIDGET").is_empty());
+    assert_eq!(Out::new(&before).of("ACME_OBJECT").len(), 1);
+    let error = cadcraft_io::write(&d, "x.dwg").expect_err("must not silently delete owned custom objects").to_string();
+    assert!(error.contains("Cannot encode custom object ACME_OBJECT"), "{error}");
+    assert!(error.contains("compatible raw DWG data is required"), "{error}");
+    assert_eq!(write_dxf(&d), before, "DXF fallback remains lossless after rejection");
 }

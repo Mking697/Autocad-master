@@ -1,5 +1,11 @@
 # CADCraft roadmap
 
+Current execution contract (owner authorized 2026-12-03):
+[End-to-end AutoCAD compatibility programme](docs/autocad-parity-programme.md).
+Target is complex professional drafting, then full-product compatibility; P1-001 starts
+with the observed paper-space plotting overlap. Historical percentages/ETAs below are
+not a fresh assessment or a guaranteed delivery date. No phase is accepted yet.
+
 **Stage: pre-alpha** · next: alpha, ~1 point (43% → ~44% ready for real work composite; the gate is per-workflow, not the composite) and ~100–160 Opus 5.5 hours away (the four failing core workflows of the [alpha gate](docs/roadmap.md#alpha-gate))
 
 > **Last reviewed:** 2026-11-30 · **Last updated:** 2026-11-30 · **Change:** major (full follow-up re-audit: ready for real work 41% → 43%, mainstream 30% → 31%, essentials unchanged at 48%; see [target-app-parity.md](docs/target-app-parity.md) for full evidence) · **Target:** Autodesk AutoCAD 2027

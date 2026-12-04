@@ -11,6 +11,7 @@ pub mod clip;
 mod dim;
 mod fill;
 mod hatch;
+pub mod image;
 mod linetype;
 mod linetype_text;
 mod mline;
@@ -50,6 +51,8 @@ pub enum Kind {
     Polyline,
     /// `tris[start..start+len]`, three vertices per triangle.
     Tris,
+    /// Textured triangles in `tris`, mapped by `images[instance]`.
+    Image { instance: u32 },
     /// A wipeout: triangles laid out like [`Kind::Tris`], filled with the background colour
     /// (paper white when plotting, the canvas colour on screen) so they hide what was drawn
     /// before them.
@@ -82,6 +85,8 @@ pub struct DisplayList {
     pub prims: Vec<DPrim>,
     pub verts: Vec<Vec2>,
     pub tris: Vec<Vec2>,
+    /// Affine image placements; decoded pixels are shared across placements and lists.
+    pub images: Vec<image::ImageInstance>,
     /// Plots ([`build_plot`]): for each primitive, the index in [`Drawing::layers`] of the layer
     /// it is drawn on (block contents on layer 0: the block reference's; [`NO_LAYER`] when the
     /// layer isn't in the table), for PDF layers. Empty for other lists.
@@ -179,16 +184,17 @@ impl DisplayList {
     }
     /// The polyline points of a primitive.
     pub fn points(&self, p: &DPrim) -> &[Vec2] {
+        let Some(end) = p.start.checked_add(p.len) else { return &[] };
         match p.kind {
-            Kind::Tris | Kind::Mask => self.tris.get(p.start as usize..(p.start + p.len) as usize).unwrap_or(&[]),
-            _ => self.verts.get(p.start as usize..(p.start + p.len) as usize).unwrap_or(&[]),
+            Kind::Tris | Kind::Mask | Kind::Image { .. } => self.tris.get(p.start as usize..end as usize).unwrap_or(&[]),
+            _ => self.verts.get(p.start as usize..end as usize).unwrap_or(&[]),
         }
     }
     /// The boundary of a filled primitive ([`Kind::Tris`], [`Kind::Mask`]) as closed polylines,
     /// for highlighting it; empty for other kinds.
     pub fn fill_outlines(&self, p: &DPrim) -> Vec<Vec<Vec2>> {
         match p.kind {
-            Kind::Tris | Kind::Mask => outline::fill_outlines(self.points(p)),
+            Kind::Tris | Kind::Mask | Kind::Image { .. } => outline::fill_outlines(self.points(p)),
             _ => Vec::new(),
         }
     }
@@ -309,6 +315,8 @@ struct Builder<'a> {
     named: Option<usize>,
     /// The block-expansion budget shared by the parts of a list built in parallel.
     shared_budget: Option<&'a std::sync::atomic::AtomicUsize>,
+    /// Raster placements admitted across parallel chunks, blocks and viewports in this build.
+    image_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Transparency (percent) of the entity being drawn.
     transparency: u8,
 }
@@ -516,7 +524,16 @@ fn top_ctx<'a>(d: &'a Drawing, xf: Mat3, top: Handle, frozen: &'a [String], vp_c
 fn build_space(d: &Drawing, space: &Space, opts: &Options, plotting: bool) -> DisplayList {
     let opts = &with_point_view(d, space, opts);
     let styler = style_table(d, space, opts, plotting).map(|t| plotstyle::Styler::new(d, t));
-    let mut b = Builder { list: DisplayList::default(), opts, plotting, styles: styler.as_ref(), named: None, shared_budget: None, transparency: 0 };
+    let mut b = Builder {
+        list: DisplayList::default(),
+        opts,
+        plotting,
+        styles: styler.as_ref(),
+        named: None,
+        shared_budget: None,
+        image_budget: Default::default(),
+        transparency: 0,
+    };
     if let Space::Paper(name) = space {
         b.list.sheet = paper::sheet(d, name);
     }
@@ -567,8 +584,16 @@ fn build_parallel(b: &mut Builder, d: &Drawing, store: &cadcraft_doc::EntityStor
     let parts: Vec<DisplayList> = ents
         .par_chunks(PARALLEL_CHUNK)
         .map(|chunk| {
-            let mut part =
-                Builder { list: DisplayList::default(), opts, plotting, styles: None, named: None, shared_budget: Some(&budget), transparency: 0 };
+            let mut part = Builder {
+                list: DisplayList::default(),
+                opts,
+                plotting,
+                styles: None,
+                named: None,
+                shared_budget: Some(&budget),
+                image_budget: b.image_budget.clone(),
+                transparency: 0,
+            };
             for e in chunk {
                 entity(&mut part, &top_ctx(d, Mat3::IDENTITY, e.handle, &[], &[]), e);
             }
@@ -592,8 +617,13 @@ fn append(dst: &mut DisplayList, src: DisplayList) {
     if !src.pens.is_empty() {
         dst.pens.resize(dst.prims.len(), Pen::default());
     }
+    let images = dst.images.len() as u32;
+    dst.images.extend(src.images);
     dst.prims.extend(src.prims.into_iter().map(|mut p| {
-        p.start += if matches!(p.kind, Kind::Tris | Kind::Mask) { tris } else { verts };
+        if let Kind::Image { instance } = &mut p.kind {
+            *instance += images;
+        }
+        p.start += if matches!(p.kind, Kind::Tris | Kind::Mask | Kind::Image { .. }) { tris } else { verts };
         p
     }));
     dst.verts.extend(src.verts);
@@ -695,8 +725,16 @@ pub fn viewport_content(d: &Drawing, space: &Space, handle: Handle, area: Bounds
     }
     let opts = &with_point_view(d, space, opts);
     let styler = style_table(d, space, opts, false).map(|t| plotstyle::Styler::new(d, t));
-    let mut b =
-        Builder { list: DisplayList::default(), opts, plotting: false, styles: styler.as_ref(), named: None, shared_budget: None, transparency: 0 };
+    let mut b = Builder {
+        list: DisplayList::default(),
+        opts,
+        plotting: false,
+        styles: styler.as_ref(),
+        named: None,
+        shared_budget: None,
+        image_budget: Default::default(),
+        transparency: 0,
+    };
     contents(&mut b, d, vp, area, &Clip::Rect(area), paper::unit_mm_of(d, handle));
     b.list
 }
@@ -716,11 +754,12 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
     if !ok(s) {
         return;
     }
-    let xf = Mat3::translate(center).then_before(Mat3::scale(s, s)).then_before(Mat3::translate(-vp.view_center));
-    let mhalf = Vec2::new(area.width(), area.height()) / (2.0 * s);
-    let mcenter = vp.view_center + (area.center() - center) / s;
-    // Model window with slack: entity bounds are approximate (text, dimensions).
-    let win = Bounds2::new(mcenter - mhalf, mcenter + mhalf).expand(mhalf.x.max(mhalf.y) * 0.1);
+    let (Some(xf), Some(inverse)) = (vp.model_to_paper(), vp.paper_to_model()) else { return };
+    // All four inverse-projected paper corners are needed after rotation: an
+    // axis-aligned, unrotated model window can wrongly cull visible geometry.
+    let model_area = Bounds2::from_points(area.corners().map(|p| inverse.apply(p)));
+    let slack = model_area.width().max(model_area.height()) * 0.05;
+    let win = model_area.expand(slack);
     // PSLTSCALE on: model-space dashes are scaled so they measure the same on paper as in
     // paper space, whatever the viewport scale.
     let lt_factor = if d.header.i64("PSLTSCALE", 1) != 0 { 1.0 / s } else { 1.0 };
@@ -746,6 +785,7 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
         styles: b.styles,
         named: None,
         shared_budget: Some(&budget),
+        image_budget: b.image_budget.clone(),
         transparency: 0,
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -769,6 +809,7 @@ fn contents(b: &mut Builder, d: &Drawing, vp: &cadcraft_doc::Viewport, area: Bou
                         styles: None,
                         named: None,
                         shared_budget: Some(&budget),
+                        image_budget: b.image_budget.clone(),
                         transparency: 0,
                     };
                     let c = ctx();
@@ -826,6 +867,8 @@ enum Clip<'a> {
 fn append_clipped(dst: &mut DisplayList, src: &DisplayList, clip: &Clip) {
     for p in &src.prims {
         let pts = src.points(p);
+        let Some(kind) = image::rebase(dst, src, p) else { continue };
+        let p = &DPrim { kind, ..*p };
         match (p.kind, clip) {
             (Kind::Polyline, Clip::Rect(rect)) => {
                 for piece in clip::clip_polyline(pts, rect) {
@@ -837,11 +880,11 @@ fn append_clipped(dst: &mut DisplayList, src: &DisplayList, clip: &Clip) {
                     push_raw(dst, p, Kind::Polyline, &piece);
                 }
             }
-            (Kind::Tris | Kind::Mask, Clip::Rect(rect)) => {
+            (Kind::Tris | Kind::Mask | Kind::Image { .. }, Clip::Rect(rect)) => {
                 let t = clip::clip_triangles(pts, rect);
                 push_raw(dst, p, p.kind, &t);
             }
-            (Kind::Tris | Kind::Mask, Clip::Poly(c)) => {
+            (Kind::Tris | Kind::Mask | Kind::Image { .. }, Clip::Poly(c)) => {
                 let t = c.clip_triangles(pts);
                 push_raw(dst, p, p.kind, &t);
             }
@@ -900,6 +943,13 @@ fn insert_clip_poly(clip: &cadcraft_doc::InsertClip, xf: Mat3, content_bounds: B
     clip::PolyClip::new_inverted(&pts, content_bounds.expand(pad))
 }
 
+/// Clip an existing list to a polygon, preserving textured placements and drawing order.
+pub fn clipped(src: &DisplayList, poly: &clip::PolyClip) -> DisplayList {
+    let mut dst = DisplayList::default();
+    append_insert_clipped(&mut dst, src, poly);
+    dst
+}
+
 /// Append `src` (a block reference's own expanded, unclipped contents) to `dst`, clipped to
 /// `poly` (its XCLIP boundary in world space). Like [`append_clipped`]'s polygon path, but also
 /// carries [`DisplayList::prim_layers`] (duplicated per clipped piece, for PDF layers) and drops
@@ -911,13 +961,15 @@ fn append_insert_clipped(dst: &mut DisplayList, src: &DisplayList, poly: &clip::
     let tracked = !src.prim_layers.is_empty();
     for (i, p) in src.prims.iter().enumerate() {
         let pts = src.points(p);
+        let Some(kind) = image::rebase(dst, src, p) else { continue };
+        let p = &DPrim { kind, ..*p };
         match p.kind {
             Kind::Polyline => {
                 for piece in poly.clip_polyline(pts) {
                     push_raw(dst, p, Kind::Polyline, &piece);
                 }
             }
-            Kind::Tris | Kind::Mask => {
+            Kind::Tris | Kind::Mask | Kind::Image { .. } => {
                 let t = poly.clip_triangles(pts);
                 push_raw(dst, p, p.kind, &t);
             }
@@ -953,8 +1005,13 @@ fn append_whole(dst: &mut DisplayList, src: DisplayList) {
     if !src.pens.is_empty() {
         dst.pens.resize(dst.prims.len(), Pen::default());
     }
+    let images = dst.images.len() as u32;
+    dst.images.extend(src.images);
     dst.prims.extend(src.prims.into_iter().map(|mut p| {
-        p.start += if matches!(p.kind, Kind::Tris | Kind::Mask) { tris } else { verts };
+        if let Kind::Image { instance } = &mut p.kind {
+            *instance += images;
+        }
+        p.start += if matches!(p.kind, Kind::Tris | Kind::Mask | Kind::Image { .. }) { tris } else { verts };
         p
     }));
     dst.verts.extend(src.verts);
@@ -974,13 +1031,13 @@ fn append_whole(dst: &mut DisplayList, src: DisplayList) {
 fn push_raw(dst: &mut DisplayList, p: &DPrim, kind: Kind, pts: &[Vec2]) {
     let min = match kind {
         Kind::Polyline => 2,
-        Kind::Tris | Kind::Mask => 3,
+        Kind::Tris | Kind::Mask | Kind::Image { .. } => 3,
         _ => 1,
     };
     if pts.len() < min {
         return;
     }
-    let tris = matches!(kind, Kind::Tris | Kind::Mask);
+    let tris = matches!(kind, Kind::Tris | Kind::Mask | Kind::Image { .. });
     let start = if tris { dst.tris.len() } else { dst.verts.len() } as u32;
     for q in pts {
         dst.bounds.add(*q);
@@ -1013,7 +1070,16 @@ pub fn build_entities<'a, I: IntoIterator<Item = &'a Entity>>(d: &Drawing, ents:
     } else {
         opts
     };
-    let mut b = Builder { list: DisplayList::default(), opts, plotting: false, styles: None, named: None, shared_budget: None, transparency: 0 };
+    let mut b = Builder {
+        list: DisplayList::default(),
+        opts,
+        plotting: false,
+        styles: None,
+        named: None,
+        shared_budget: None,
+        image_budget: Default::default(),
+        transparency: 0,
+    };
     for e in ents {
         entity(&mut b, &top_ctx(d, Mat3::IDENTITY, e.handle, &[], &[]), e);
     }
@@ -1347,14 +1413,7 @@ fn entity_parts(b: &mut Builder, ctx: &Ctx, e: &Entity) {
                 b.polyline(ctx, rgb, lw, &pts);
             }
         }
-        EntityKind::Image(i) => {
-            let o = i.insert.xy();
-            let u = i.u.xy() * i.size.x;
-            let v = i.v.xy() * i.size.y;
-            b.polyline(ctx, rgb, lw, &[o, o + u, o + u + v, o + v, o]);
-            b.polyline(ctx, rgb, lw, &[o, o + u + v]);
-            b.polyline(ctx, rgb, lw, &[o + u, o + v]);
-        }
+        EntityKind::Image(i) => image::draw(b, ctx, i, rgb, lw),
         EntityKind::Table(t) => table(b, ctx, t, rgb, lw),
         EntityKind::Tolerance(t) => tolerance::draw(b, ctx, e, t, lw, tol),
         EntityKind::Leader(l) => {
@@ -1791,6 +1850,7 @@ fn insert(b: &mut Builder, ctx: &Ctx, e: &Entity, ins: &cadcraft_doc::Insert, rg
             styles: b.styles,
             named: b.named,
             shared_budget: b.shared_budget,
+            image_budget: b.image_budget.clone(),
             transparency: b.transparency,
         });
         {

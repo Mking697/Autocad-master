@@ -120,7 +120,7 @@ fn fit(s: &mut Session, b: Bounds2) -> Result<()> {
     let (w, h) = s.viewport_px;
     let st = s.state_mut()?;
     let aspect = st.zoom_aspect(w / h.max(1.0));
-    let height = b.height().max(b.width() / aspect.max(1e-6)).max(1e-9);
+    let height = st.fit_height(b, aspect).max(1e-9);
     st.set_zoom_frame(View { center: b.center(), height });
     Ok(())
 }
@@ -136,7 +136,17 @@ pub(crate) fn zoom(s: &mut Session, p: &Value) -> Result<Value> {
         "window" | "w" => {
             let a = point_req("zoom", p, "p1")?;
             let b = point_req("zoom", p, "p2")?;
-            fit(s, Bounds2::new(a, b))?;
+            let twist = s.state()?.view_twist();
+            if twist == 0.0 {
+                fit(s, Bounds2::new(a, b))?;
+            } else {
+                let bounds = Bounds2::new(a.rotate(twist), b.rotate(twist));
+                let (w, h) = s.viewport_px;
+                let st = s.state_mut()?;
+                let aspect = st.zoom_aspect(w / h.max(1.0));
+                let height = bounds.height().max(bounds.width() / aspect.max(1e-6)).max(1e-9);
+                st.set_zoom_frame(View { center: bounds.center().rotate(-twist), height });
+            }
         }
         "previous" | "p" => {
             let st = s.state_mut()?;
@@ -242,7 +252,8 @@ fn pan_frac(s: &mut Session, f: Vec2) -> Result<Value> {
     let st = s.state_mut()?;
     let v = st.view();
     let ww = v.height * w / h.max(1.0);
-    st.set_view(View { center: v.center + Vec2::new(f.x * ww, f.y * v.height), height: v.height });
+    let delta = Vec2::new(f.x * ww, f.y * v.height).rotate(-st.view_twist());
+    st.set_view(View { center: v.center + delta, height: v.height });
     ok()
 }
 

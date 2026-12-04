@@ -297,6 +297,21 @@ pub(crate) fn in_window(d: &Drawing, e: &Entity, known: Option<Bounds2>, bx: &Bo
     false
 }
 
+/// Crossing direction follows display X, not WCS X, in a rotated paper viewport.
+pub fn window_crossing(a: Vec2, b: Vec2, twist: f64) -> bool {
+    (b - a).rotate(twist).x < 0.0
+}
+
+/// A screen-aligned window represented by two model-space points.
+pub fn select_view_window(d: &Drawing, space: &Space, a: Vec2, b: Vec2, crossing: bool, twist: f64) -> Vec<Handle> {
+    if twist == 0.0 {
+        return select_window(d, space, Bounds2::new(a, b), crossing);
+    }
+    let display = Bounds2::new(a.rotate(twist), b.rotate(twist));
+    let poly = display.corners().map(|p| p.rotate(-twist));
+    select_polygon(d, space, &poly, crossing)
+}
+
 /// Fence selection: entities crossed by the fence polyline.
 pub fn select_fence(d: &Drawing, space: &Space, fence: &[Vec2]) -> Vec<Handle> {
     let ix = spatial::index(d, space);
@@ -447,11 +462,15 @@ impl SelectMode {
     }
     /// The objects the mode selects, or `None` while it has too few points.
     pub fn select(&self, d: &Drawing, space: &Space) -> Option<Vec<Handle>> {
+        self.select_oriented(d, space, 0.0)
+    }
+    /// Selection in the display axes of the active paper viewport.
+    pub fn select_oriented(&self, d: &Drawing, space: &Space, twist: f64) -> Option<Vec<Handle>> {
         match (self.kind, self.pts.as_slice()) {
             (SelectKind::Window | SelectKind::Crossing, [a, b, ..]) => {
-                Some(select_window(d, space, Bounds2::new(*a, *b), self.kind == SelectKind::Crossing))
+                Some(select_view_window(d, space, *a, *b, self.kind == SelectKind::Crossing, twist))
             }
-            (SelectKind::Box, [a, b, ..]) => Some(select_window(d, space, Bounds2::new(*a, *b), b.x < a.x)),
+            (SelectKind::Box, [a, b, ..]) => Some(select_view_window(d, space, *a, *b, window_crossing(*a, *b, twist), twist)),
             (SelectKind::Fence, pts) if pts.len() >= 2 => Some(select_fence(d, space, pts)),
             (SelectKind::WPolygon | SelectKind::CPolygon, pts) if pts.len() >= 3 => {
                 Some(select_polygon(d, space, pts, self.kind == SelectKind::CPolygon))

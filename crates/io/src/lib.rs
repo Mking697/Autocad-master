@@ -13,6 +13,7 @@ mod dxf_read;
 mod dxf_table;
 mod dxf_write;
 mod dxf_write_r12;
+mod dxf_xclip;
 mod dxf_xref;
 pub mod pdf;
 pub mod plotter;
@@ -63,6 +64,16 @@ fn ext(name: &str) -> String {
 /// Read a drawing; the format comes from the content (DXF ASCII/binary, DWG) or the name
 /// (SVG and gzip-compressed SVGZ).
 pub fn read(bytes: &[u8], name: &str) -> Result<Drawing> {
+    let mut drawing = read_content(bytes, name)?;
+    // A bare display name supplied with uploaded bytes is not a filesystem base directory.
+    let path = std::path::Path::new(name);
+    if path.is_absolute() || path.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        drawing.source_path = std::path::absolute(path).ok();
+    }
+    Ok(drawing)
+}
+
+fn read_content(bytes: &[u8], name: &str) -> Result<Drawing> {
     if cadcraft_dwg::is_dwg(bytes) {
         let (dxf, notes) = cadcraft_dwg::dwg_to_dxf_noted(bytes, cadcraft_dwg::Limits::DEFAULT).map_err(IoError::Format)?;
         let mut d = dxf_read::read(&dxf).map_err(|e| IoError::Format(format!("{e} (in the DXF converted from this DWG)")))?;
@@ -88,6 +99,12 @@ pub fn write(d: &Drawing, name: &str) -> Result<Vec<u8>> {
 /// DXF only; asking for it with another format is an error.
 pub fn write_with(d: &Drawing, name: &str, opts: &SaveOptions) -> Result<Vec<u8>> {
     let version = opts.version.unwrap_or_else(|| save_version(d));
+    if matches!(ext(name).as_str(), "dxf" | "dwg" | "dwt" | "") {
+        crate::dxf_xclip::check(d, version)?;
+    }
+    if ext(name) == "dwt" {
+        return write_with(d, &format!("{name}.dwg"), opts);
+    }
     match ext(name).as_str() {
         // R12 predates the AC1013 structure break (subclass markers, mandatory handles, the
         // OBJECTS/CLASSES sections) every other version shares, so it has its own writer rather
@@ -203,6 +220,13 @@ pub fn read_dxf(bytes: &[u8]) -> Result<Drawing> {
     dxf_read::read(bytes)
 }
 /// The drawing as R2000 ASCII DXF, whatever its own version ([`write_with`] chooses one).
+///
+/// This legacy low-level serializer is infallible and **does not validate save
+/// admission**. It cannot reject unsupported/invalid XCLIP through its `String`
+/// return type: inversion is omitted and other invalid clipping has no persistence
+/// guarantee. Use [`write_with`]
+/// (R2000 options for the same encoding) or [`write`] for checked user-facing saves.
+/// Those APIs reject unsupported clipping before producing output.
 pub fn write_dxf(d: &Drawing) -> String {
     dxf_write::write(d)
 }

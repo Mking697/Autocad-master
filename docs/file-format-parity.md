@@ -1,6 +1,24 @@
 # File-format parity
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-22 · **Change:** minor (DIMASSOC objects for angular, diametric and radial dimensions) · **Target:** Autodesk AutoCAD 2027
+## Current safety update — 2026-12-02 (safety subset accepted)
+
+The DWG bridge no longer deletes unsupported custom entities/objects to make a save succeed.
+It propagates native writer validation before destination storage. Initial 3 IO regressions
+and 1 real-engine regression passed; independent review requested stronger payload/ownership,
+pathless-QSAVE and validation-message checks. Revised 3 IO + 1 engine tests (16 save/export
+cases) pass. Final full CI passed all seven stages: 2,906 tests passed, zero failures, one normal
+translation-report test ignored. This accepts rejection safety, not native custom-DWG preservation.
+Existing December 1 MSI/ZIP do not contain this source change.
+
+The current API cannot encode an arbitrary custom class's DXF tags into its unknown binary DWG
+schema. Preserving DWG-origin opaque records also requires retaining source-version, class and
+handle context across the DXF-only bridge. A safe rejection is not preservation. Data omitted
+on initial decode cannot be restored by this fix. Historical loss rows and weighted figures
+below are not a fresh full-format audit; the scoped status here supersedes their old assertion
+that unsupported custom records are intentionally discarded on successful save.
+
+
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-01 · **Change:** moderate (native raster pixel rendering; full seven-step CI and packaged CLI/native smoke checks passed; target-machine acceptance pending) · **Target:** Autodesk AutoCAD 2027
 
 Every format AutoCAD 2027 reads or writes, with CADCraft's support, fidelity and tests. Work
 items are in [gaps.md](gaps.md#file-formats); the weighted score feeds
@@ -112,7 +130,7 @@ on read with a note, so such files no longer exceed the DXF limit (#1482). **DWG
 | DWS standards | open, save, CHECKSTANDARDS | no | 6–10 |
 | PDF output (PLOT, EXPORTPDF) | multi-sheet, layers, searchable text, hyperlinks | vector PDF with lineweights, real text in embedded TrueType subsets, layers (OCG), several sheets per file and hyperlinks (#567, #571); object transparency as PDF alpha when "Plot transparency" is on (the option isn't saved in DXF/DWG: no public plot layout flag) | 1–2 |
 | PDF import (PDFIMPORT) and PDF underlays (PDFATTACH) | yes | no | 15–25 |
-| Raster images attach (PNG, JPEG, TIFF, BMP …) | yes | IMAGEATTACH landed 2026-11-30 (native: a real PNG/JPEG header read gives the entity its correct pixel size); no canvas/plot display of the pixels yet (IMAGE still draws as an outline box) | 4–6 |
+| Raster images attach (PNG, JPEG, TIFF, BMP …) | yes | Native PNG/JPEG attachment and shared pixel rendering in canvas, PNG plots, PDF and SVG exports (2026-11-30); affine placement, IMAGE clipping, XCLIP, viewport clipping, draw order and frame modes. Relative paths resolve beside the drawing. Missing/corrupt/over-limit files retain diagnostic outlines. Limits: 16 MiB encoded, 4 megapixels, 4096 per side, 128 MiB live cached pixels. Other formats and browser image loading remain unsupported | Not re-estimated |
 | PNG / JPEG / BMP / TIFF export | PNGOUT, JPGOUT, BMPOUT, TIFOUT | PNG; SVG too (AutoCAD doesn't export SVG) | 1–2 |
 | DWF/DWFx export, DWF underlay | yes | no | 10–15 |
 | DGN import/export/underlay | yes | no (needs a public spec; owner decision) | 25–40 |

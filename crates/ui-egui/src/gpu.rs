@@ -233,7 +233,7 @@ pub fn build_mesh(list: &DisplayList, origin: Vec2, bg: Rgb, lwdisplay: bool) ->
                 }
             }
             // Drawn on the CPU each frame (clipped to the view).
-            Kind::Infinite { .. } => {}
+            Kind::Infinite { .. } | Kind::Image { .. } => {}
         }
     }
     m
@@ -271,7 +271,7 @@ pub fn build_highlight_mesh(list: &DisplayList, prims: &[usize], origin: Vec2, c
                     }
                 }
             }
-            Kind::Tris | Kind::Mask => {
+            Kind::Tris | Kind::Mask | Kind::Image { .. } => {
                 for line in list.fill_outlines(prim) {
                     let mut run = 0.0;
                     for s in line.windows(2) {
@@ -312,7 +312,7 @@ pub struct CanvasCallback {
     /// Identifies the mesh in `slot`; the GPU buffers are rebuilt when it changes.
     pub key: u64,
     pub slot: MeshSlot,
-    /// (origin − view centre) in world units.
+    /// Model-to-display rotated (origin − view centre), in drawing units.
     pub offset: [f32; 2],
     /// Points per world unit.
     pub scale: f32,

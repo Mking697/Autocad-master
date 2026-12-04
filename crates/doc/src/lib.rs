@@ -84,8 +84,11 @@ impl Space {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Drawing {
+    /// Runtime resource origin, not the current save destination. Never serialized or compared;
+    /// retaining it across SAVEAS keeps undo snapshots independent of non-undoable file names.
+    pub source_path: Option<std::path::PathBuf>,
     pub header: Header,
     /// File data CADCraft does not model, written back on save.
     pub foreign: std::sync::Arc<foreign::Foreign>,
@@ -134,6 +137,38 @@ pub struct Drawing {
     pub skipped_records: BTreeMap<String, usize>,
 }
 
+impl PartialEq for Drawing {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.foreign == other.foreign
+            && self.layers == other.layers
+            && self.linetypes == other.linetypes
+            && self.text_styles == other.text_styles
+            && self.dim_styles == other.dim_styles
+            && self.mleader_styles == other.mleader_styles
+            && self.table_styles == other.table_styles
+            && self.mline_styles == other.mline_styles
+            && self.blocks == other.blocks
+            && self.model == other.model
+            && self.layouts == other.layouts
+            && self.active_layout == other.active_layout
+            && self.views == other.views
+            && self.vports == other.vports
+            && self.ucss == other.ucss
+            && self.layer_states == other.layer_states
+            && self.groups == other.groups
+            && self.plot_style_tables == other.plot_style_tables
+            && self.constraints == other.constraints
+            && self.parametric == other.parametric
+            && self.scales == other.scales
+            && self.handseed == other.handseed
+            && self.hidden_objects == other.hidden_objects
+            && self.read_notes == other.read_notes
+            && self.refedit == other.refedit
+            && self.skipped_records == other.skipped_records
+    }
+}
+
 impl Default for Drawing {
     fn default() -> Self {
         Drawing::new_imperial()
@@ -160,6 +195,7 @@ impl Drawing {
     }
     fn bare() -> Self {
         Drawing {
+            source_path: None,
             header: Header::default(),
             foreign: std::sync::Arc::default(),
             layers: vec![Layer::default(), Layer { name: "Defpoints".into(), plot: false, ..Layer::default() }],

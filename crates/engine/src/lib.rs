@@ -150,10 +150,48 @@ pub struct DocState {
     pub block_edit: Option<blockedit::BlockEdit>,
 }
 
+/// Anchor permitted IMAGE resources before losing their source drawing's directory.
+/// Traverses stores, not INSERT references: cycles cannot recurse and every block is covered.
+/// Refused paths stay refused; this must never turn a stored network URL into user consent.
+pub(crate) fn anchor_image_paths(d: &mut Drawing) {
+    fn store(st: &mut cadcraft_doc::EntityStore, origin: Option<&std::path::Path>) {
+        let changes: Vec<_> = st
+            .iter()
+            .filter_map(|e| {
+                let cadcraft_doc::EntityKind::Image(i) = &e.kind else { return None };
+                if i.path.len() > 32_768 {
+                    return None;
+                }
+                let path = crate::doc_path::resolve(&i.path, origin).ok()?.to_string_lossy().into_owned();
+                (path != i.path).then_some((e.handle, path))
+            })
+            .collect();
+        for (h, path) in changes {
+            st.modify(h, |e| {
+                if let cadcraft_doc::EntityKind::Image(i) = &mut e.kind {
+                    i.path = path;
+                }
+            });
+        }
+    }
+    let origin = d.source_path.clone();
+    store(&mut d.model, origin.as_deref());
+    for l in &mut d.layouts {
+        store(&mut l.entities, origin.as_deref());
+    }
+    for b in d.blocks.values_mut() {
+        if b.entities.iter().any(|e| matches!(e.kind, cadcraft_doc::EntityKind::Image(_))) {
+            store(&mut Arc::make_mut(b).entities, origin.as_deref());
+        }
+    }
+}
+
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl DocState {
-    pub fn new(doc: Drawing, title: &str, path: Option<String>) -> Self {
+    pub fn new(mut doc: Drawing, title: &str, path: Option<String>) -> Self {
+        doc.source_path = path.as_deref().and_then(|p| std::path::absolute(p).ok()).or(doc.source_path);
+        anchor_image_paths(&mut doc);
         let doc = Arc::new(doc);
         DocState {
             saved: doc.clone(),
@@ -219,7 +257,9 @@ impl DocState {
         let h = self.mspace?;
         let e = self.doc.space(&self.space)?.get(h)?;
         match &e.kind {
-            cadcraft_doc::EntityKind::Viewport(v) if v.height > 1e-12 && v.view_height > 1e-12 => Some((h, v.clone())),
+            cadcraft_doc::EntityKind::Viewport(v) if v.height > 1e-12 && v.view_height > 1e-12 && v.paper_to_model().is_some() => {
+                Some((h, v.clone()))
+            }
             _ => None,
         }
     }
@@ -233,7 +273,7 @@ impl DocState {
         match self.active_viewport() {
             Some((_, vp)) => {
                 let k = vp.view_height / vp.height;
-                View { center: vp.view_center + (pv.center - vp.center.xy()) * k, height: pv.height * k }
+                View { center: vp.view_center + (pv.center - vp.center.xy()).rotate(-vp.twist) * k, height: pv.height * k }
             }
             None => pv,
         }
@@ -248,14 +288,14 @@ impl DocState {
             if vp.locked {
                 // A locked viewport keeps its scale: pan/zoom the sheet instead.
                 let k0 = vp.view_height / vp.height;
-                let pc = vp.center.xy() + (v.center - vp.view_center) / k0;
+                let pc = vp.center.xy() + (v.center - vp.view_center).rotate(vp.twist) / k0;
                 let paper = View { center: pc, height: v.height / k0 };
                 if !usable_view(&paper) {
                     return false;
                 }
                 self.put_paper_view(paper);
             } else {
-                let center = v.center - (pv.center - vp.center.xy()) * k;
+                let center = v.center - (pv.center - vp.center.xy()).rotate(-vp.twist) * k;
                 let height = vp.height * k;
                 if !usable_view(&View { center, height }) {
                     return false;
@@ -312,6 +352,16 @@ impl DocState {
             None => self.view(),
         }
     }
+    /// Plan-view rotation of the active paper viewport, never a global/named model view.
+    pub fn view_twist(&self) -> f64 {
+        self.active_viewport().map_or(0.0, |(_, vp)| vp.twist)
+    }
+    /// Fit a WCS box conservatively in the active viewport's display axes.
+    pub(crate) fn fit_height(&self, bounds: Bounds2, aspect: f64) -> f64 {
+        let twist = self.view_twist();
+        let display = Bounds2::from_points(bounds.corners().into_iter().map(|p| p.rotate(twist)));
+        display.height().max(display.width() / aspect.max(1e-6))
+    }
     /// Width / height of the area ZOOM fits into: the active unlocked viewport, else `screen`.
     pub fn zoom_aspect(&self, screen: f64) -> f64 {
         self.zoom_viewport().map_or(screen, |v| v.width / v.height)
@@ -323,7 +373,7 @@ impl DocState {
             Some(vp) => {
                 let pv = self.paper_view();
                 let k = f.height / vp.height;
-                View { center: f.center + (pv.center - vp.center.xy()) * k, height: pv.height * k }
+                View { center: f.center + (pv.center - vp.center.xy()).rotate(-vp.twist) * k, height: pv.height * k }
             }
             None => f,
         };
@@ -1193,8 +1243,9 @@ impl Session {
             Input::Point(p) => {
                 let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
                 if let Some(pw) = self.pending_window.take() {
-                    let crossing = p.x < pw.corner.x;
-                    let hs = select::select_window(self.doc()?, &space, Bounds2::new(pw.corner, p), crossing);
+                    let twist = self.state()?.view_twist();
+                    let crossing = select::window_crossing(pw.corner, p, twist);
+                    let hs = select::select_view_window(self.doc()?, &space, pw.corner, p, crossing, twist);
                     return Ok(Some(Input::Pick(cmd::groups::expand(self, hs))));
                 }
                 match select::pick(self.doc()?, &space, p, ap) {
@@ -1254,14 +1305,14 @@ impl Session {
         match input {
             Input::Point(p) => {
                 if mode.push(p) {
-                    return Ok(mode.select(self.doc()?, &self.space()).map(Input::Pick));
+                    return Ok(mode.select_oriented(self.doc()?, &self.space(), self.state()?.view_twist()).map(Input::Pick));
                 }
             }
             Input::Keyword(k) if k == "Undo" => {
                 mode.pts.pop();
             }
             // Enter ends a fence or polygon; with too few points the mode is dropped.
-            Input::Enter => return Ok(mode.select(self.doc()?, &self.space()).map(Input::Pick)),
+            Input::Enter => return Ok(mode.select_oriented(self.doc()?, &self.space(), self.state()?.view_twist()).map(Input::Pick)),
             Input::Cancel | Input::Pick(_) => return Ok(Some(input)),
             _ => self.echo("Invalid point."),
         }
@@ -1734,8 +1785,9 @@ impl Session {
         let space = self.space();
         let pickadd = self.settings.pickadd;
         if let Some(pw) = self.pending_window.take() {
-            let crossing = p.x < pw.corner.x;
-            let hs = select::select_window(self.doc()?, &space, Bounds2::new(pw.corner, p), crossing);
+            let twist = self.state()?.view_twist();
+            let crossing = select::window_crossing(pw.corner, p, twist);
+            let hs = select::select_view_window(self.doc()?, &space, pw.corner, p, crossing, twist);
             let hs = cmd::groups::expand(self, hs);
             let mut sel = if pickadd || shift { self.selection() } else { Vec::new() };
             if shift && pickadd {
@@ -1858,7 +1910,7 @@ impl Session {
         let ext = if ext.is_empty() { self.zoom_limits()? } else { ext };
         let st = self.state_mut()?;
         let aspect = st.zoom_aspect(w / h.max(1.0));
-        let height = ext.height().max(ext.width() / aspect.max(1e-6)).max(1e-6) * 1.05;
+        let height = st.fit_height(ext, aspect).max(1e-6) * 1.05;
         st.set_zoom_frame(View { center: ext.center(), height });
         Ok(())
     }

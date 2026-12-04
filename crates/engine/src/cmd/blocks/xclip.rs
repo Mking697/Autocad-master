@@ -2,9 +2,9 @@
 //!
 //! Clean-room references: Autodesk's public XCLIP command reference, GUID
 //! 104EDB9F-F025-4F67-B5C9-B3F174CFE2F3, and SPATIAL_FILTER DXF reference,
-//! 34F179D8-2030-47E4-8D49-F87B6538A05A. This is in-session/JSON data, NOT a
-//! substitute DXF encoding: the ACAD_FILTER/SPATIAL extension-dictionary graph,
-//! its matrices, and display/plot clipping remain follow-ups (docs/xclip.md).
+//! 34F179D8-2030-47E4-8D49-F87B6538A05A. The render crate clips display/plot
+//! geometry, and IO persists normal boundaries through ACAD_FILTER/SPATIAL.
+//! Inverted native saves are refused; clip depths remain metadata (docs/xclip.md).
 use cadcraft_doc::{EntityKind, Handle, Insert, InsertClip, LwPolyline};
 use cadcraft_geom::{Mat3, PolyVertex, Vec2};
 use serde_json::{Value, json};
@@ -20,7 +20,7 @@ const LIMIT: f64 = 1e12;
 pub(super) fn spec() -> CommandSpec {
     CommandSpec::new("xclip", "Clip Reference", run)
         .menu(&["Modify", "Clip", "External Reference"])
-        .params("{handle? (one INSERT, otherwise selection), option?: new|on|off|delete|polyline|invert|clipdepth|?, p1?, p2? | points?: [[x,y],…] | object?: polyline handle, invert?: bool, front?, back?, remove?: bool}. Boundary coordinates are drawing coordinates. In-session/JSON/undo only: canvas/plot clipping and DXF/DWG SPATIAL_FILTER persistence are not available yet.")
+        .params("{handle? (one INSERT, otherwise selection), option?: new|on|off|delete|polyline|invert|clipdepth|?, p1?, p2? | points?: [[x,y],…] | object?: polyline handle, invert?: bool, front?, back?, remove?: bool}. Boundary coordinates are drawing coordinates. Canvas/plot clipping and normal DXF/DWG 2000+ persistence are supported. Inverted native saves are refused; depth is metadata only.")
         .interactive(|_| Ok(Box::new(XclipM::default())))
 }
 
@@ -161,7 +161,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let out = json!({"handle":h.hex(), "clip":ins.clip});
     s.doc_mut()?.modify_entity(h, |e| e.kind = EntityKind::Insert(ins))?;
-    s.echo("XCLIP data updated (session/JSON only; canvas/plot clipping and DXF/DWG persistence are not available yet).");
+    s.echo("XCLIP updated. Normal clips persist in DXF/DWG 2000+; inverted native saves are refused. Depth is metadata only.");
     Ok(out)
 }
 

@@ -811,6 +811,7 @@ fn marks(s: &mut Surface<'_>, p: &SheetPage, groups: &Groups, fonts: &mut fonts:
     let white = Rgb(255, 255, 255);
     let mut batch: Option<(StrokeStyle, PathBuilder)> = None;
     let mut layer: Option<OcgId> = None;
+    let mut images = std::collections::HashMap::<u64, kr::image::Image>::new();
     for (i, prim) in list.prims.iter().enumerate() {
         let want = list.prim_layers.get(i).and_then(|l| groups.ids.get(l)).copied();
         if want != layer {
@@ -829,13 +830,31 @@ fn marks(s: &mut Surface<'_>, p: &SheetPage, groups: &Groups, fonts: &mut fonts:
         let w = if w.is_finite() && w > 0.0 { w.min(100.0) } else { 0.0 };
         let m = Mark { rgb, t, w };
         match prim.kind {
+            Kind::Image { instance } => {
+                flush(s, &mut batch);
+                if let Some(image) = list.images.get(instance as usize) {
+                    let pixels = match images.entry(image.pixels.id) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let png = image.pixels.png().ok_or_else(|| Failure::Io(IoError::Format("could not encode image for PDF".into())))?;
+                            // Encoded PNG identity includes dimensions as well as color samples.
+                            let pixels = kr::image::Image::from_png(png.into(), false).map_err(|e| Failure::Io(IoError::Format(e)))?;
+                            entry.insert(pixels).clone()
+                        }
+                    };
+                    raster_image(s, p, raw, image, pixels, t);
+                }
+            }
             Kind::Polyline | Kind::Infinite { .. } => polyline(s, &mut batch, p, prim, raw, m),
             Kind::Tris | Kind::Mask => {
                 flush(s, &mut batch);
                 // A wipeout's mask is paper white.
                 let m = if prim.kind == Kind::Mask { Mark { rgb: white, ..m } } else { m };
-                let text_font =
-                    u32::try_from(i).ok().and_then(|i| texts.get(&i).copied()).and_then(|text| fonts.font(&text.glyph.face).map(|font| (text, font)));
+                let text_font = u32::try_from(i)
+                    .ok()
+                    .and_then(|i| texts.get(&i).copied())
+                    .filter(|text| resolved_glyph_transform(text, &p.map))
+                    .and_then(|text| fonts.font(&text.glyph.face).map(|font| (text, font)));
                 match text_font {
                     Some((text, font)) => glyph(s, font, text, &p.map, m.rgb, m.t),
                     None => fill_tris(s, p, raw, m.rgb, m.t),
@@ -846,6 +865,42 @@ fn marks(s: &mut Surface<'_>, p: &SheetPage, groups: &Groups, fonts: &mut fonts:
     }
     flush(s, &mut batch);
     layer_changed(s, layer, None)
+}
+
+/// A single image XObject under an affine placement and the already-clipped triangle boundary.
+fn raster_image(
+    s: &mut Surface<'_>,
+    p: &SheetPage,
+    raw: &[Vec2],
+    image: &cadcraft_render::image::ImageInstance,
+    pixels: kr::image::Image,
+    transparency: u8,
+) {
+    let origin = p.map.pt(image.origin);
+    let u = p.map.pt(image.origin + image.u) - origin;
+    let v = p.map.pt(image.origin + image.v) - origin;
+    let values = [u.x, u.y, v.x, v.y, origin.x, origin.y];
+    if values.iter().any(|v| !v.is_finite() || v.abs() > 1e9) {
+        return;
+    }
+    let mapped: Vec<Vec2> = raw.iter().map(|q| p.map.pt(*q)).collect();
+    let tris = clip::clip_triangles(&mapped, &p.clip_pt);
+    let mut pb = PathBuilder::new();
+    for [a, b, c] in tris.as_chunks::<3>().0 {
+        let (Some((ax, ay)), Some((bx, by)), Some((cx, cy))) = (coord(*a), coord(*b), coord(*c)) else { continue };
+        pb.move_to(ax, ay);
+        pb.line_to(bx, by);
+        pb.line_to(cx, cy);
+        pb.close();
+    }
+    let (Some(path), Some(size)) = (pb.finish(), kr::geom::Size::from_wh(1.0, 1.0)) else { return };
+    s.push_clip_path(&path, &FillRule::NonZero);
+    s.push_opacity(opacity(transparency));
+    s.push_transform(&Transform::from_row(u.x as f32, u.y as f32, v.x as f32, v.y as f32, origin.x as f32, origin.y as f32));
+    s.draw_image(pixels, size);
+    s.pop();
+    s.pop();
+    s.pop();
 }
 
 /// How a primitive is painted: colour, transparency (percent) and lineweight (points).
@@ -945,6 +1000,21 @@ fn point(s: &mut Surface<'_>, batch: &mut Option<(StrokeStyle, PathBuilder)>, ma
     if let Some(path) = rect_path(c - Vec2::new(half, half), c + Vec2::new(half, half)) {
         fill_path(s, &path, m.rgb, m.t);
     }
+}
+
+/// Keep nearly collapsed glyphs as their existing outline geometry. Low-zoom PDF rendering
+/// can turn extremely small embedded glyph transforms into large filled glyph images.
+/// This is a physical-size admission rule, not a text-height change: both model and viewport
+/// plots retain the same triangles, and ordinary text remains searchable. The conservative
+/// transverse em extent also handles strongly sheared or nonuniformly scaled block text.
+fn resolved_glyph_transform(t: &cadcraft_render::PlotText, map: &Map) -> bool {
+    const MIN_EM_PT: f64 = 0.01;
+    let k = map.s * map.k;
+    let x = t.glyph.x * k;
+    let y = t.glyph.y * k;
+    let major = x.len().max(y.len());
+    let transverse = x.cross(y).abs() / major;
+    transverse.is_finite() && transverse >= MIN_EM_PT
 }
 
 /// Write one glyph as text in its embedded font: font size 1, placed by the glyph's matrix (one

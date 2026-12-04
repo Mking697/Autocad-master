@@ -307,6 +307,13 @@ enum Field {
     Num(&'static str, &'static str, f64),
     Bool(&'static str, &'static str, bool),
     Choice(&'static str, &'static str, String, Vec<String>),
+    /// Readable enum labels with integer command values; unknown stored codes stay untouched.
+    NumericChoice(&'static str, &'static str, u8, &'static [(u8, &'static str)]),
+    /// DIMSTYLE uses DXF hundredths of a millimetre, not layer-command millimetres.
+    DxfLineweight(&'static str, &'static str, i16),
+    Color(&'static str, &'static str, cadcraft_color::Color),
+    /// A name whose empty-string default has field-specific semantics (not MText/null).
+    NameChoice(&'static str, &'static str, String, Vec<String>, &'static str),
     /// A block-or-none choice (MLEADERSTYLE's default content block): `None` shows as
     /// `"(MText)"` and is sent as JSON `null`; `Some(name)` is sent as that block name.
     BlockChoice(&'static str, &'static str, Option<String>, Vec<String>),
@@ -404,10 +411,8 @@ fn mleader_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Acti
 
 /// Numeric (incl. 0/255 small-integer) field, label, DimStyle field accessor.
 type DimField = (&'static str, &'static str, fn(&cadcraft_doc::DimStyle) -> f64);
-/// Fields shown as plain numbers: covers most of DimStyle's variables, but not colours, block/
-/// linetype names or lineweights (those need pickers this dialog doesn't have yet, see F7 in
-/// docs/gaps.md) — so this isn't yet AutoCAD's full 7-tab Lines/Symbols/Text/Fit/Primary/
-/// Alternate/Tolerances layout, just one flat field list reusing the existing style manager.
+/// Fields shown as plain numbers, alongside the colour, arrow/block, linetype and lineweight
+/// pickers below. This remains a flat field list, not the seven-tab dimension-style layout.
 const DIM_NUM_FIELDS: &[DimField] = &[
     ("scale", "Overall scale (DIMSCALE)", |s| s.scale),
     ("arrowSize", "Arrowhead size", |s| s.arrow_size),
@@ -422,12 +427,10 @@ const DIM_NUM_FIELDS: &[DimField] = &[
     ("tickSize", "Tick size (0 = arrowheads)", |s| s.tick_size),
     ("centerMark", "Centre mark size (negative = lines)", |s| s.center_mark),
     ("zeroSuppression", "Zero suppression bits (DIMZIN)", |s| f64::from(s.zero_suppression)),
-    ("linearUnit", "Linear unit format (1 sci…6 Windows)", |s| f64::from(s.linear_unit)),
     ("tolPlus", "Tolerance plus", |s| s.tol_plus),
     ("tolMinus", "Tolerance minus", |s| s.tol_minus),
     ("baselineSpacing", "Baseline spacing", |s| s.baseline_spacing),
     ("dimLineExtend", "Dimension line extension", |s| s.dim_line_extend),
-    ("textJust", "Text justification (DIMJUST)", |s| f64::from(s.text_just)),
     ("round", "Rounding increment (0 = none)", |s| s.round),
     ("fractionFormat", "Fraction format (0 horiz, 1 diag, 2 none)", |s| f64::from(s.fraction_format)),
     ("tolDecimals", "Tolerance decimal places", |s| f64::from(s.tol_decimals)),
@@ -441,7 +444,6 @@ const DIM_NUM_FIELDS: &[DimField] = &[
     ("altUnit", "Alternate unit format", |s| f64::from(s.alt_unit)),
     ("altZeroSuppression", "Alternate units zero suppression", |s| f64::from(s.alt_zero_suppression)),
     ("angularUnit", "Angular unit format (0 dec…3 radians)", |s| f64::from(s.angular_unit)),
-    ("fit", "What moves outside ext lines (DIMATFIT)", |s| f64::from(s.fit)),
     ("textVerticalPos", "Text vertical position (text heights)", |s| s.text_vertical_pos),
     ("tolJust", "Tolerance vertical place (0 bottom…2 top)", |s| f64::from(s.tol_just)),
     ("angularZeroSuppression", "Angular zero suppression bits", |s| f64::from(s.angular_zero_suppression)),
@@ -474,11 +476,103 @@ fn dimstyle(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         return None;
     };
     let text_styles: Vec<String> = d.text_styles.iter().map(|s| s.name.clone()).collect();
+    // Offer only arrowheads the current renderer implements. Existing custom names remain
+    // untouched in the drawing, but their block geometry cannot yet be rendered as an arrow.
+    let arrows: Vec<String> = [
+        "_ClosedFilled",
+        "_ClosedBlank",
+        "_Closed",
+        "_Dot",
+        "_DotSmall",
+        "_DotBlank",
+        "_Oblique",
+        "_ArchTick",
+        "_Open",
+        "_Open90",
+        "_Open30",
+        "_Origin",
+        "_Origin2",
+        "_Small",
+        "_BoxFilled",
+        "_BoxBlank",
+        "_DatumFilled",
+        "_DatumBlank",
+        "_Integral",
+        "_None",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let linetypes: Vec<String> = ["ByLayer", "ByBlock"]
+        .into_iter()
+        .map(str::to_string)
+        .chain(d.linetypes.iter().filter(|l| !["bylayer", "byblock"].contains(&l.name.to_ascii_lowercase().as_str())).map(|l| l.name.clone()))
+        .collect();
     let mut styles: Vec<Style> = d
         .dim_styles
         .iter()
         .map(|s| {
-            let mut fields: Vec<Field> = DIM_NUM_FIELDS.iter().map(|(key, label, get)| Field::Num(key, label, get(s))).collect();
+            let mut fields = vec![
+                Field::DxfLineweight("dimLineweight", "Dimension lineweight", s.dim_lineweight),
+                Field::DxfLineweight("extLineweight", "Extension lineweight", s.ext_lineweight),
+                Field::Color("dimLineColor", "Dimension line color", s.dim_line_color),
+                Field::Color("extLineColor", "Extension line color", s.ext_line_color),
+                Field::Color("textColor", "Dimension text color", s.text_color),
+                Field::Color("textFillColor", "Text fill color", s.text_fill_color),
+                Field::Num("textFill", "Text background (0 none, 1 drawing, 2 fill color)", f64::from(s.text_fill)),
+                Field::NameChoice("arrowBlock", "Main arrow (DIMBLK)", s.arrow_block.clone(), arrows.clone(), "Closed filled (default)"),
+                Field::NameChoice("arrowBlock1", "First arrow (DIMBLK1)", s.arrow_block1.clone(), arrows.clone(), "Use main arrow (DIMBLK)"),
+                Field::NameChoice("arrowBlock2", "Second arrow (DIMBLK2)", s.arrow_block2.clone(), arrows.clone(), "Use main arrow (DIMBLK)"),
+                Field::NameChoice(
+                    "leaderArrowBlock",
+                    "Leader arrow (DIMLDRBLK)",
+                    s.leader_arrow_block.clone(),
+                    arrows.clone(),
+                    "Closed filled (default)",
+                ),
+                Field::NameChoice("dimLinetype", "Dimension linetype", s.dim_linetype.clone(), linetypes.clone(), "ByBlock (default)"),
+                Field::NameChoice("extLinetype1", "First extension linetype", s.ext_linetype1.clone(), linetypes.clone(), "ByBlock (default)"),
+                Field::NameChoice("extLinetype2", "Second extension linetype", s.ext_linetype2.clone(), linetypes.clone(), "ByBlock (default)"),
+            ];
+            fields.extend([
+                Field::NumericChoice(
+                    "linearUnit",
+                    "Linear unit format (DIMLUNIT)",
+                    s.linear_unit,
+                    &[
+                        (1, "Scientific"),
+                        (2, "Decimal"),
+                        (3, "Engineering"),
+                        (4, "Architectural"),
+                        (5, "Fractional"),
+                        (6, "Windows desktop (decimal fallback)"),
+                    ],
+                ),
+                Field::NumericChoice(
+                    "textJust",
+                    "Text justification (DIMJUST)",
+                    s.text_just,
+                    &[
+                        (0, "Centered between extension lines"),
+                        (1, "Next to extension line 1"),
+                        (2, "Next to extension line 2"),
+                        (3, "Above and aligned with extension line 1"),
+                        (4, "Above and aligned with extension line 2"),
+                    ],
+                ),
+                Field::NumericChoice(
+                    "fit",
+                    "Fit priority (DIMATFIT)",
+                    s.fit,
+                    &[
+                        (0, "Both text and arrows outside"),
+                        (1, "Arrows first, then text"),
+                        (2, "Text first, then arrows"),
+                        (3, "Whichever fits best"),
+                    ],
+                ),
+            ]);
+            fields.extend(DIM_NUM_FIELDS.iter().map(|(key, label, get)| Field::Num(key, label, get(s))));
             fields.push(Field::Choice("textStyle", "Text style", s.text_style.clone(), text_styles.clone()));
             fields.extend(DIM_BOOL_FIELDS.iter().map(|(key, label, get)| Field::Bool(key, label, get(s))));
             Style { name: s.name.clone(), fields }
@@ -503,6 +597,9 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
     let mut action = None;
     egui::Window::new(title).open(open).default_size(vec2(520.0, 280.0)).resizable(true).show(ctx, |ui| {
         ui.label(RichText::new(format!("Current style: {current}")).color(t.text_dim));
+        if cmd == "dimstyle" {
+            ui.label("Custom arrow blocks are preserved, but currently render as closed filled.");
+        }
         ui.separator();
         ui.columns(2, |cols| {
             let [left, right] = cols else { return };
@@ -551,16 +648,98 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
                                 ui.checkbox(&mut b, *label).changed().then(|| (*key, json!(b)))
                             }
                             Field::Choice(key, label, v, choices) => {
-                                ui.label(*label);
+                                let field_label = ui.label(*label);
                                 let mut picked = None;
-                                egui::ComboBox::from_id_salt((cmd, *key)).selected_text(v.as_str()).show_ui(ui, |ui| {
-                                    for c in choices {
-                                        if ui.selectable_label(c == v, c).clicked() && c != v {
-                                            picked = Some(c.clone());
+                                egui::ComboBox::from_id_salt((cmd, *key))
+                                    .selected_text(v.as_str())
+                                    .show_ui(ui, |ui| {
+                                        for c in choices {
+                                            if ui.selectable_label(c == v, c).clicked() && c != v {
+                                                picked = Some(c.clone());
+                                            }
                                         }
-                                    }
-                                });
+                                    })
+                                    .response
+                                    .labelled_by(field_label.id);
                                 picked.map(|c| (*key, json!(c)))
+                            }
+                            Field::NumericChoice(key, label, value, choices) => {
+                                let field_label = ui.label(*label);
+                                let shown = choices
+                                    .iter()
+                                    .find(|(code, _)| code == value)
+                                    .map_or_else(|| format!("Unsupported ({value})"), |(_, label)| (*label).to_string());
+                                let mut picked = None;
+                                egui::ComboBox::from_id_salt((cmd, &style.name, *key))
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        for (code, label) in *choices {
+                                            if ui.selectable_label(code == value, *label).clicked() && code != value {
+                                                picked = Some(*code);
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .labelled_by(field_label.id);
+                                picked.map(|code| (*key, json!(code)))
+                            }
+                            Field::Color(key, label, value) => {
+                                let field_label = ui.label(*label);
+                                let id = egui::Id::unique((cmd, &style.name, *key));
+                                let mut picked = None;
+                                egui::ComboBox::from_id_salt(id)
+                                    .selected_text(value.name())
+                                    .height(420.0)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show_ui(ui, |ui| {
+                                        picked = crate::layers::color_palette(ui, id, *value, true);
+                                        if picked.is_some() {
+                                            ui.close();
+                                        }
+                                    })
+                                    .response
+                                    .labelled_by(field_label.id);
+                                picked.map(|color| (*key, json!(color)))
+                            }
+                            Field::NameChoice(key, label, value, choices, default) => {
+                                let field_label = ui.label(*label);
+                                let mut picked = None;
+                                egui::ComboBox::from_id_salt((cmd, &style.name, *key))
+                                    .selected_text(if value.is_empty() { *default } else { value.as_str() })
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(value.is_empty(), *default).clicked() && !value.is_empty() {
+                                            picked = Some(String::new());
+                                        }
+                                        for name in choices {
+                                            if ui.selectable_label(name == value, name).clicked() && name != value {
+                                                picked = Some(name.clone());
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .labelled_by(field_label.id);
+                                picked.map(|name| (*key, json!(name)))
+                            }
+                            Field::DxfLineweight(key, label, value) => {
+                                use cadcraft_doc::Lineweight;
+                                let field_label = ui.label(*label);
+                                let mut picked = None;
+                                egui::ComboBox::from_id_salt((cmd, &style.name, *key))
+                                    .selected_text(Lineweight::from_dxf(*value).name())
+                                    .show_ui(ui, |ui| {
+                                        let options = [Lineweight::ByLayer, Lineweight::ByBlock, Lineweight::Default]
+                                            .into_iter()
+                                            .chain(Lineweight::STANDARD.into_iter().map(Lineweight::Mm100));
+                                        for weight in options {
+                                            let code = weight.to_dxf();
+                                            if ui.selectable_label(code == *value, weight.name()).clicked() && code != *value {
+                                                picked = Some(code);
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .labelled_by(field_label.id);
+                                picked.map(|code| (*key, json!(code)))
                             }
                             Field::BlockChoice(key, label, v, choices) => {
                                 const NONE_LABEL: &str = "(MText)";
@@ -1426,6 +1605,9 @@ mod mleaderstyle_dialog_tests {
         assert!(open);
     }
 }
+
+#[cfg(test)]
+mod dimstyle_tests;
 
 #[cfg(test)]
 mod dimstyle_dialog_tests {

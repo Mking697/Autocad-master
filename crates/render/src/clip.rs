@@ -428,8 +428,19 @@ impl PolyClip {
             if !tb.intersects(&self.bounds) {
                 continue;
             }
-            // Wholly inside: no outline edge crosses it.
-            if t.iter().all(|p| self.contains(*p)) && (0..3).all(|i| self.crossings(t[i], t[(i + 1) % 3]).is_empty()) {
+            // Vertices and edges in the kept region do not rule out an inverted hole
+            // wholly enclosed by the triangle. Check its boundary too before preserving
+            // the original triangle; otherwise use the region's hole-aware triangulation.
+            let whole = t.iter().all(|p| self.contains(*p)) && (0..3).all(|i| self.crossings(t[i], t[(i + 1) % 3]).is_empty());
+            let encloses_hole = whole
+                && self.invert
+                && tb.intersects(&self.poly_bounds)
+                && self.poly.iter().any(|p| {
+                    let [a, b, c] = *t;
+                    let sides = [(b - a).cross(*p - a), (c - b).cross(*p - b), (a - c).cross(*p - c)];
+                    sides.iter().all(|s| *s >= 0.0) || sides.iter().all(|s| *s <= 0.0)
+                });
+            if whole && !encloses_hole {
                 out.extend_from_slice(t);
                 continue;
             }
@@ -569,6 +580,64 @@ mod tests {
         assert!(t.iter().all(|p| !(p.x > 4.0 + 1e-9 && p.x < 6.0 - 1e-9 && p.y > 4.0 + 1e-9 && p.y < 6.0 - 1e-9)));
         // A point wholly outside the outer rectangle is never kept, inverted or not.
         assert!(!c.contains(Vec2::new(20.0, 20.0)));
+    }
+
+    #[test]
+    fn inverted_clip_removes_a_hole_enclosed_by_one_triangle() {
+        let hole = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)];
+        let outer = Bounds2::new(Vec2::new(-20.0, -20.0), Vec2::new(20.0, 20.0));
+        let clip = PolyClip::new_inverted(&hole, outer).unwrap();
+        let triangle = [Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(0.0, 10.0)];
+        // All three vertices and all edges lie in the kept region, but the fill contains
+        // the entire excluded hole. Edge crossings alone cannot certify the fast path.
+        assert!(triangle.iter().all(|p| clip.contains(*p)));
+        assert!((0..3).all(|i| clip.crossings(triangle[i], triangle[(i + 1) % 3]).is_empty()));
+        let kept = clip.clip_triangles(&triangle);
+        let area: f64 = kept.as_chunks::<3>().0.iter().map(|t| cadcraft_geom::shoelace(t).abs()).sum();
+        let expected = cadcraft_geom::shoelace(&triangle).abs() - cadcraft_geom::shoelace(&hole).abs();
+        assert!((area - expected).abs() < 1e-9, "retained area {area}, expected {expected}: excluded hole must not be painted");
+    }
+
+    #[test]
+    fn inverted_enclosure_survives_transform_and_winding_changes() {
+        for scale in [Vec2::new(1.0, 1.0), Vec2::new(2.0, -3.0), Vec2::new(0.001, 0.002), Vec2::new(1000.0, 0.5)] {
+            for reverse_triangle in [false, true] {
+                for reverse_hole in [false, true] {
+                    let transform = |p: Vec2| Vec2::new(p.x * scale.x, p.y * scale.y).rotate(0.37) + Vec2::new(103.0, -57.0);
+                    let mut triangle = [Vec2::new(-10.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(0.0, 10.0)].map(transform);
+                    let mut hole = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)].map(transform);
+                    if reverse_triangle {
+                        triangle.reverse();
+                    }
+                    if reverse_hole {
+                        hole.reverse();
+                    }
+                    let outer = Bounds2::from_points(triangle).expand(scale.x.abs().max(scale.y.abs()));
+                    let clip = PolyClip::new_inverted(&hole, outer).unwrap();
+                    let kept = clip.clip_triangles(&triangle);
+                    let area: f64 = kept.as_chunks::<3>().0.iter().map(|t| cadcraft_geom::shoelace(t).abs()).sum();
+                    let expected = cadcraft_geom::shoelace(&triangle).abs() - cadcraft_geom::shoelace(&hole).abs();
+                    assert!(
+                        (area - expected).abs() <= expected * 1e-7,
+                        "scale {scale:?}, reversed {reverse_triangle}/{reverse_hole}: {area} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_clip_preserves_whole_triangles_when_only_bounds_overlap() {
+        let hole = [Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)];
+        let outer = Bounds2::new(Vec2::new(-20.0, -20.0), Vec2::new(20.0, 20.0));
+        let inverted = PolyClip::new_inverted(&hole, outer).unwrap();
+        let normal = PolyClip::new(&outer.corners()).unwrap();
+        for triangle in
+            [[Vec2::new(0.0, 4.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0)], [Vec2::new(10.0, 10.0), Vec2::new(12.0, 10.0), Vec2::new(11.0, 12.0)]]
+        {
+            assert_eq!(inverted.clip_triangles(&triangle), triangle, "a nearby excluded boundary must not retriangulate unchanged geometry");
+            assert_eq!(normal.clip_triangles(&triangle), triangle, "normal clipping retains its unchanged-triangle fast path");
+        }
     }
 
     #[test]

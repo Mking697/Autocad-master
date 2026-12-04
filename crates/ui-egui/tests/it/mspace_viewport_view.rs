@@ -37,6 +37,7 @@ fn harness(clipped: bool) -> Harness<'static, CadApp> {
             layer_colors: Vec::new(),
             clip,
             on: true,
+            ..Default::default()
         }),
     )
     .unwrap();
@@ -69,6 +70,73 @@ fn harness(clipped: bool) -> Harness<'static, CadApp> {
 /// Where the viewport's contents are on paper, and how many times they were built.
 fn content(h: &Harness<'_, CadApp>) -> (Bounds2, u64) {
     h.state().canvas.viewport_content().expect("the active viewport's contents")
+}
+
+#[test]
+fn rotated_middle_drag_maps_model_axes_and_reuses_the_paper_cache() {
+    let mut h = harness(false);
+    let handle = h.state().session.state().unwrap().active_viewport().unwrap().0;
+    h.state_mut()
+        .session
+        .doc_mut()
+        .unwrap()
+        .modify_entity(handle, |e| {
+            if let EntityKind::Viewport(v) = &mut e.kind {
+                v.twist = std::f64::consts::FRAC_PI_2;
+            }
+        })
+        .unwrap();
+    h.run_steps(3);
+    let before = h.state().session.state().unwrap().active_viewport().unwrap().1;
+    let xf = h.state().canvas.xf.unwrap();
+    let start = xf.to_screen(before.view_center);
+    let delta = egui::vec2(40.0, 25.0);
+    let end = start + delta;
+    let (_, builds) = content(&h);
+    h.event(egui::Event::PointerMoved(start));
+    h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    h.event(egui::Event::PointerMoved(end));
+    h.run_steps(3);
+    h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    let after = h.state().session.state().unwrap().active_viewport().unwrap().1;
+    let expected = before.view_center - xf.world_delta(delta);
+    assert!(after.view_center.near(expected, 1e-8), "{after:?} expected {expected:?}");
+    assert_eq!(after.twist, before.twist);
+    assert_eq!(after.view_height, before.view_height);
+    assert_eq!(content(&h).1, builds);
+}
+
+#[test]
+fn rotated_mspace_input_transform_matches_the_displayed_viewport() {
+    let mut h = harness(false);
+    let handle = h.state().session.state().unwrap().active_viewport().unwrap().0;
+    h.state_mut()
+        .session
+        .doc_mut()
+        .unwrap()
+        .modify_entity(handle, |e| {
+            if let EntityKind::Viewport(v) = &mut e.kind {
+                v.twist = std::f64::consts::FRAC_PI_2;
+            }
+        })
+        .unwrap();
+    h.run_steps(3);
+    let xf = h.state().canvas.xf.unwrap();
+    let center = xf.to_screen(Vec2::new(10.0, 0.0));
+    let endpoint = xf.to_screen(Vec2::new(20.0, 0.0));
+    assert!((endpoint.x - center.x).abs() < 1e-4 && endpoint.y < center.y, "input transform must rotate with the model: {center:?} {endpoint:?}");
+    assert!(xf.to_world(endpoint).near(Vec2::new(20.0, 0.0), 1e-5));
+    let (bounds, builds) = content(&h);
+    assert!((bounds.min.x - 5.0).abs() < 1e-8 && (bounds.max.x - 5.0).abs() < 1e-8, "{bounds:?}");
+    assert!((bounds.min.y - 2.5).abs() < 1e-8 && (bounds.max.y - 5.5).abs() < 1e-8, "{bounds:?}");
+    pan(&mut h, 2.0);
+    h.run_steps(2);
+    let (moved, after_builds) = content(&h);
+    assert_eq!(builds, after_builds, "quiet rotated pan reuses the paper list");
+    assert!((moved.min.x - 5.0).abs() < 1e-8 && (moved.max.x - 5.0).abs() < 1e-8);
+    assert!((moved.min.y - 2.8).abs() < 1e-8 && (moved.max.y - 5.8).abs() < 1e-8, "{moved:?}");
 }
 
 /// The model geometry the layout's own list draws through viewports, on paper.

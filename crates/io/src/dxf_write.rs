@@ -1160,7 +1160,12 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             // Status 68: a positive value is "on" (the stacking order; 1 is the active viewport), 0 off.
             w.i(68, if v.on { i64::from(v.id.clamp(1, 32767)) } else { 0 });
             w.i(69, i64::from(v.id));
-            w.p2(12, v.view_center);
+            let twist = if v.twist.is_finite() { v.twist.rem_euclid(std::f64::consts::TAU) } else { 0.0 };
+            let target = if v.view_target.is_finite() { v.view_target } else { Vec3::ZERO };
+            w.p2(12, (v.view_center - target.xy()).rotate(twist));
+            w.p(16, Vec3::new(0.0, 0.0, 1.0));
+            w.p(17, target);
+            w.f(51, twist.to_degrees());
             w.f(45, v.view_height);
             // Status flags: 16384 = display locked, 32768 = always set, 65536 = clipped by the
             // 340 entity, 131072 = off.
@@ -2071,6 +2076,9 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
         classes.push(("IMAGEDEF_REACTOR", "AcDbRasterImageDefReactor", 1, false));
         classes.push(("RASTERVARIABLES", "AcDbRasterVariables", 0, false));
     }
+    if every.iter().any(|e| matches!(&e.kind, EntityKind::Insert(i) if i.clip.as_ref().is_some_and(|c| !c.inverted))) {
+        classes.push(("SPATIAL_FILTER", "AcDbSpatialFilter", 1, false));
+    }
     classes.push(("SCALE", "AcDbScale", 0, false));
     for (dxf_name, cpp, proxy, is_entity) in classes {
         w.s(0, "CLASS");
@@ -2727,7 +2735,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     if let Some(t) = w.t.get_mut(seed_pos + 1) {
         *t = Tag::s(5, seed);
     }
-    crate::dxf_raw::finish(&mut w.t, d);
+    crate::dxf_xclip::finish(&mut w.t, d);
     crate::dxf_raw::data_store(&mut w.t, d, target >= Version::R2013);
     add_class_instance_counts(&mut w.t);
     mark_xrefs(&mut w.t, d);
