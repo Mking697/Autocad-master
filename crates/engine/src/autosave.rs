@@ -27,6 +27,7 @@ use cadcraft_doc::Drawing;
 use serde::Serialize;
 
 use crate::Session;
+use crate::blockedit::{PendingAction, PendingParam};
 
 /// Key-value storage hooks for platforms without a usable filesystem (the web build's
 /// `window.localStorage`). Installed by the app so the engine stays I/O-agnostic and wasm-safe,
@@ -160,6 +161,10 @@ struct Tracked {
     /// The drawing outside the Block Editor as last autosaved (the same as `written` when the
     /// editor is closed): saving the editor's changes into the block changes only this.
     host: Option<Weak<Drawing>>,
+    /// Pending authoring is outside both Drawing Arcs. Snapshot only when covered by a write or
+    /// adoption; compare by reference on each plan without serializing or cloning the drawing.
+    pending_param: Option<PendingParam>,
+    pending_action: Option<PendingAction>,
     /// Its autosave file, once written (or adopted).
     file: Option<String>,
     /// When a change not yet autosaved was first seen (seconds).
@@ -203,7 +208,10 @@ impl Autosaver {
     pub fn adopt(&mut self, s: &Session, uid: u64, path: &str) {
         let st = s.docs.iter().find(|d| d.uid == uid);
         let (written, host) = (st.map(|d| Arc::downgrade(&d.doc)), st.map(|d| Arc::downgrade(d.drawing())));
-        self.docs.insert(uid, Tracked { written, host, file: Some(path.to_string()), since: None });
+        let be = st.and_then(|d| d.block_edit.as_ref());
+        let pending_param = be.and_then(|b| b.pending_param.clone());
+        let pending_action = be.and_then(|b| b.pending_action.clone());
+        self.docs.insert(uid, Tracked { written, host, pending_param, pending_action, file: Some(path.to_string()), since: None });
     }
 
     /// The autosave files this app has written or adopted.
@@ -247,7 +255,13 @@ impl Autosaver {
                 continue;
             }
             let same = |w: &Option<Weak<Drawing>>, d: &Arc<Drawing>| w.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(d)));
-            let changed = !same(&t.written, &st.doc) || !same(&t.host, st.drawing());
+            let be = st.block_edit.as_ref();
+            let pending_param = be.and_then(|b| b.pending_param.as_ref());
+            let pending_action = be.and_then(|b| b.pending_action.as_ref());
+            let changed = !same(&t.written, &st.doc)
+                || !same(&t.host, st.drawing())
+                || t.pending_param.as_ref() != pending_param
+                || t.pending_action.as_ref() != pending_action;
             if !changed {
                 t.since = None;
                 continue;
@@ -269,6 +283,8 @@ impl Autosaver {
             t.file = Some(path.clone());
             t.written = Some(Arc::downgrade(&st.doc));
             t.host = Some(Arc::downgrade(st.drawing()));
+            t.pending_param = pending_param.cloned();
+            t.pending_action = pending_action.cloned();
             t.since = None;
             let hint = format_hint(st.path.as_deref()).to_string();
             jobs.push(Job::Write { uid: st.uid, path, doc, hint });

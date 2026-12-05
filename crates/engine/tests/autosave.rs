@@ -323,6 +323,83 @@ fn hooks() {
     });
 }
 
+/// Exercise scheduled recovery bytes, not just the pending values in the live editor.
+#[test]
+fn pending_only_authoring_changes_schedule_fresh_recovery_after_write_or_adopt() {
+    use cadcraft_doc::dynblock::{self, ActionKind, ParameterKind};
+    use std::sync::Arc;
+
+    for adopted in [false, true] {
+        let mut s = Session::new();
+        let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap()["handles"][0].clone();
+        s.execute("block", &json!({"name": "Door", "base": [0, 0], "handles": [line]})).unwrap();
+        s.execute("bedit", &json!({"name": "Door"})).unwrap();
+        let selected = s.doc().unwrap().model.iter().next().unwrap().handle;
+        s.execute("bparameter", &json!({"type": "point", "at": [2, 0], "label": "First"})).unwrap();
+        let mut a = Autosaver::new("56-c");
+        assert!(a.plan(&s, 0.0, 1, "/auto").is_empty());
+        let first = a.plan(&s, 60.0, 1, "/auto");
+        let [Job::Write { path, doc, .. }] = first.as_slice() else { panic!("first parameter needs a recovery write: {first:?}") };
+        let reopened = cadcraft_io::read_dxf(cadcraft_io::write_dxf(doc).as_bytes()).unwrap();
+        let graph = dynblock::dynamic_block(&reopened, "Door").unwrap();
+        assert!(matches!(&graph.parameters[0].kind, ParameterKind::Point { label, .. } if label == "First"));
+        assert!(graph.actions.is_empty());
+        if adopted {
+            a = Autosaver::new("56-d");
+            a.adopt(&s, s.state().unwrap().uid, path);
+        }
+        assert!(a.plan(&s, 1000.0, 1, "/auto").is_empty(), "unchanged pending state is covered, adopted={adopted}");
+        assert_eq!(a.next_due(1000.0, 1), None);
+
+        let editor = s.state().unwrap().doc.clone();
+        let host = s.state().unwrap().drawing().clone();
+        let saved = s.state().unwrap().block_edit.as_ref().unwrap().saved.clone();
+        let editor_bytes = cadcraft_io::write_dxf(&editor);
+        let host_bytes = cadcraft_io::write_dxf(&host);
+        for action_only in [false, true] {
+            let now = if action_only { 4000.0 } else { 2000.0 };
+            if action_only {
+                s.execute("bactiontool", &json!({"type": "move", "handles": [selected.hex()], "name": "LatestMove"})).unwrap();
+            } else {
+                s.execute("bparameter", &json!({"type": "point", "at": [3, 1], "label": "Latest"})).unwrap();
+            }
+            let st = s.state().unwrap();
+            assert!(Arc::ptr_eq(&editor, &st.doc));
+            assert!(Arc::ptr_eq(&host, st.drawing()));
+            assert!(st.is_dirty() && st.block_unsaved());
+            let pending = st.block_edit.as_ref().unwrap().clone();
+            assert!(a.plan(&s, now, 0, "/auto").is_empty(), "SAVETIME 0 remains off");
+            assert_eq!(a.next_due(now, 0), None);
+            assert!(a.plan(&s, now + 59.0, 1, "/auto").is_empty(), "wait for the interval");
+            let jobs = a.plan(&s, now + 60.0, 1, "/auto");
+            let [Job::Write { path: next_path, doc, .. }] = jobs.as_slice() else {
+                panic!("pending-only update needs a NEW recovery write, adopted={adopted}, action_only={action_only}: {jobs:?}")
+            };
+            assert_eq!(next_path, path, "overwrite the existing recovery file");
+            let reopened = cadcraft_io::read_dxf(cadcraft_io::write_dxf(doc).as_bytes()).unwrap();
+            let graph = dynblock::dynamic_block(&reopened, "Door").unwrap();
+            assert_eq!(graph.parameters.len(), 1);
+            assert!(matches!(&graph.parameters[0].kind, ParameterKind::Point { at, label, .. }
+                if label == "Latest" && (at.x, at.y) == (3.0, 1.0)));
+            assert_eq!(graph.actions.len(), usize::from(action_only));
+            if action_only {
+                assert_eq!(graph.actions[0].name, "LatestMove");
+                assert!(matches!(&graph.actions[0].kind, ActionKind::Move { .. }));
+                assert_eq!(graph.actions[0].selection, [selected]);
+            }
+            assert!(a.plan(&s, now + 1000.0, 1, "/auto").is_empty(), "the latest pending values now dedupe");
+            let st = s.state().unwrap();
+            let be = st.block_edit.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&editor, &st.doc) && Arc::ptr_eq(&host, st.drawing()) && Arc::ptr_eq(&saved, &be.saved));
+            assert_eq!(cadcraft_io::write_dxf(&st.doc), editor_bytes);
+            assert_eq!(cadcraft_io::write_dxf(st.drawing()), host_bytes);
+            assert_eq!(be.pending_param, pending.pending_param);
+            assert_eq!(be.pending_action, pending.pending_action);
+            assert!(st.is_dirty() && st.block_unsaved(), "recovery must not save the live editor");
+        }
+    }
+}
+
 #[test]
 fn a_block_editor_that_cannot_be_composed_is_not_autosaved_as_the_old_host() {
     use cadcraft_engine::doc::{Entity, EntityKind, Insert};

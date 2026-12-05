@@ -1,0 +1,224 @@
+//! Real Session selection and two-corner Stretch authoring; no UI or native-compatibility claim.
+use cadcraft_doc::dynblock::{self, GripPart};
+use cadcraft_doc::{EntityKind, Handle};
+use cadcraft_engine::{Input, Session};
+use cadcraft_geom::Vec2;
+use serde_json::json;
+
+fn editor() -> Session {
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    let b = s.execute("line", &json!({"points": [[2, 0], [2, 1]]})).unwrap();
+    s.execute("block", &json!({"name": "STRETCH", "base": [0, 0], "handles": [a["handles"][0], b["handles"][0]], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "STRETCH", "at": [100, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "STRETCH"})).unwrap();
+    s.cmdline("bparameter 0,0 2,0").unwrap();
+    s.set_selection(Vec::new());
+    s
+}
+
+fn swing(s: &Session) -> Handle {
+    s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).unwrap().handle
+}
+
+fn select_swing(s: &mut Session) {
+    // Existing Session selection-window machinery, not an injected Pick or JSON handle.
+    s.cmdline("W 1.5,-0.5 2.5,1.5").unwrap();
+    assert_eq!(s.selection(), vec![swing(s)]);
+    s.cmdline("").unwrap();
+    assert!(s.current_prompt().unwrap().accept.point);
+    assert!(!s.current_prompt().unwrap().accept.select);
+}
+
+#[test]
+fn cancellation_at_selection_and_both_frame_stages_preserves_pending_and_save_state() {
+    for saved in [false, true] {
+        for stage in 0..3 {
+            for enter in [false, true] {
+                // Enter confirms a nonempty selection; only empty Enter is a refusal here.
+                if stage == 0 && enter {
+                    continue;
+                }
+                let mut s = editor();
+                let h = swing(&s);
+                s.execute("bactiontool", &json!({"type": "scale", "handles": [h.hex()]})).unwrap();
+                if saved {
+                    s.execute("bsave", &json!({})).unwrap();
+                }
+                let st = s.state().unwrap();
+                let doc = st.doc.clone();
+                let saved_doc = st.saved.clone();
+                let editor_saved = st.block_edit.as_ref().unwrap().saved.clone();
+                let pending = format!("{:?}/{:?}", st.block_edit.as_ref().unwrap().pending_param, st.block_edit.as_ref().unwrap().pending_action);
+                let flags = (st.block_unsaved(), st.is_dirty(), st.revision, st.undo.len(), st.redo.len());
+                s.start("bactiontool").unwrap();
+                if stage > 0 {
+                    select_swing(&mut s);
+                }
+                if stage > 1 {
+                    s.cmdline("1,-1").unwrap();
+                    assert_eq!(s.preview(Vec2::new(3.0, 2.0)).len(), 1);
+                }
+                if enter {
+                    s.cmdline("").unwrap();
+                } else {
+                    s.input(Input::Cancel).unwrap();
+                }
+                assert!(s.running.is_none());
+                assert!(s.preview(Vec2::ZERO).is_empty());
+                let st = s.state().unwrap();
+                assert!(std::sync::Arc::ptr_eq(&doc, &st.doc));
+                assert!(std::sync::Arc::ptr_eq(&saved_doc, &st.saved));
+                assert!(std::sync::Arc::ptr_eq(&editor_saved, &st.block_edit.as_ref().unwrap().saved));
+                assert_eq!(
+                    format!("{:?}/{:?}", st.block_edit.as_ref().unwrap().pending_param, st.block_edit.as_ref().unwrap().pending_action),
+                    pending
+                );
+                assert_eq!((st.block_unsaved(), st.is_dirty(), st.revision, st.undo.len(), st.redo.len()), flags);
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_selection_refuses_and_remains_available_for_real_selection() {
+    let mut s = editor();
+    s.start("bactiontool").unwrap();
+    s.cmdline("").unwrap();
+    assert!(s.current_prompt().unwrap().accept.select);
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+    select_swing(&mut s);
+    s.cmdline("1,-1 3,2").unwrap();
+    assert!(s.running.is_none());
+}
+
+#[test]
+fn outside_editor_and_missing_parameter_refuse_without_starting() {
+    let mut s = Session::new();
+    assert!(matches!(s.start("bactiontool"), Err(cadcraft_engine::EngineError::Disabled(..))));
+    let mut s = editor();
+    s.execute("bclose", &json!({"save": false})).unwrap();
+    s.execute("bedit", &json!({"name": "STRETCH"})).unwrap();
+    let e = s.cmdline("BACTIONTOOL").unwrap_err();
+    assert!(matches!(e, cadcraft_engine::EngineError::Disabled(..)));
+    assert!(e.to_string().contains("parameter first"));
+    assert!(s.running.is_none());
+}
+
+#[test]
+fn hostile_frame_points_and_previews_cannot_advance_or_mutate_authoring() {
+    let mut s = editor();
+    s.set_selection(vec![swing(&s)]);
+    s.start("bactiontool").unwrap();
+    for second in [false, true] {
+        if second {
+            s.cmdline("1,-1").unwrap();
+        }
+        let prompt = s.current_prompt().unwrap();
+        for p in [Vec2::new(f64::NAN, 0.0), Vec2::new(0.0, f64::INFINITY), Vec2::new(f64::MAX, -f64::MAX)] {
+            let r = s.input(Input::Point(p));
+            assert!(!matches!(r, Err(cadcraft_engine::EngineError::Internal(..))));
+            assert_eq!(s.current_prompt(), Some(prompt.clone()));
+            assert!(s.preview(p).is_empty());
+            assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+        }
+    }
+    s.cancel();
+}
+
+#[test]
+fn incompatible_pending_parameters_refuse_interactive_without_changing_json_defaults() {
+    for kind in ["point", "visibility", "rotation", "flip", "xy"] {
+        let mut s = editor();
+        let h = swing(&s).hex();
+        s.execute(
+            "bparameter",
+            &json!({"type": kind, "at": [0, 0], "base": [0, 0], "end": [2, 0],
+            "controlled": [h], "states": [{"name": "On", "visible": [h]}, {"name": "Off", "visible": []}]}),
+        )
+        .unwrap();
+        let before = format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param);
+        let err = s.start("bactiontool").expect_err("only Linear+Stretch interactive is supported");
+        assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
+        assert!(err.to_string().contains("Linear"), "{err}");
+        assert!(s.running.is_none());
+        assert_eq!(format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param), before);
+        if kind != "visibility" {
+            // Adding the Interactive factory must not alter the immediate JSON action defaults.
+            s.execute("bactiontool", &json!({"handles": [h]})).unwrap();
+            assert!(s.running.is_none());
+        }
+    }
+}
+
+#[test]
+fn degenerate_frame_reprompts_without_replacing_saved_action() {
+    let mut s = editor();
+    let h = swing(&s);
+    s.execute("bactiontool", &json!({"type": "scale", "handles": [h.hex()]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    let before = format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_action);
+    s.set_selection(vec![h]);
+    s.start("bactiontool").unwrap();
+    s.cmdline("1,-1").unwrap();
+    for b in ["1,-1", "1,2", "3,-1"] {
+        s.cmdline(b).unwrap();
+        assert!(s.running.is_some(), "zero area must reprompt: {b}");
+        assert!(!s.state().unwrap().block_unsaved());
+        assert_eq!(format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_action), before);
+    }
+    s.cmdline("3,2").unwrap();
+    assert!(s.running.is_none());
+    assert!(s.state().unwrap().block_unsaved());
+}
+
+#[test]
+fn real_window_selection_frame_preview_save_reopen_and_grip_affect_only_selected_line() {
+    let mut s = editor();
+    s.cmdline("BACTIONTOOL").expect("interactive BACTIONTOOL starts without JSON frame");
+    assert!(s.current_prompt().unwrap().accept.select);
+    select_swing(&mut s);
+    assert!(s.preview(Vec2::ZERO).is_empty());
+    s.input(Input::Point(Vec2::new(1.0, -1.0))).unwrap();
+    let p = s.current_prompt().unwrap();
+    assert!(p.corner);
+    assert_eq!(p.base, Some(Vec2::new(1.0, -1.0)));
+    let preview = s.preview(Vec2::new(3.0, 2.0));
+    assert_eq!(preview.len(), 1);
+    let EntityKind::LwPolyline(poly) = &preview[0].kind else { panic!("frame outline") };
+    assert!(poly.closed);
+    assert_eq!(
+        poly.vertices.iter().map(|v| v.p).collect::<Vec<_>>(),
+        vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, -1.0), Vec2::new(3.0, 2.0), Vec2::new(1.0, 2.0)]
+    );
+    s.cmdline("@2,3").unwrap();
+    assert!(s.running.is_none());
+    assert!(s.state().unwrap().block_unsaved());
+    s.cmdline("BSAVE").unwrap();
+    assert!(!s.state().unwrap().block_unsaved());
+    s.cmdline("BCLOSE").unwrap();
+    assert!(s.state().unwrap().block_edit.is_none());
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut d = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "STRETCH").unwrap();
+    assert_eq!((graph.parameters.len(), graph.actions.len()), (1, 1));
+    assert_eq!(graph.actions[0].selection.len(), 1);
+    assert_eq!(graph.actions[0].name, "Stretch1");
+    assert!(matches!(&graph.actions[0].kind, dynblock::ActionKind::Stretch { .. }));
+    let reference = d.model.iter().find(|e| matches!(&e.kind, EntityKind::Insert(_))).unwrap().handle;
+    let end = dynblock::grips(&d, reference).into_iter().find(|g| g.part == GripPart::End).unwrap();
+    dynblock::drag_grip(&mut d, reference, end.node, end.part, Vec2::new(105.0, 0.0)).unwrap();
+    let EntityKind::Insert(ins) = &d.entity(reference).unwrap().kind else { panic!("reference") };
+    let lines = d
+        .block(&ins.block)
+        .unwrap()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some((l.a.x, l.a.y, l.b.x, l.b.y)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(lines.contains(&(5.0, 0.0, 5.0, 1.0)), "selected swing moves");
+    assert!(lines.contains(&(0.0, 0.0, 2.0, 0.0)), "unselected leaf stays");
+}

@@ -152,6 +152,80 @@ fn bparameter_point_bactiontool_move_bsave_round_trips_through_dxf_and_the_grip_
 }
 
 #[test]
+fn bparameter_xy_move_round_trip_moves_only_selected_geometry_on_both_axes() {
+    let (mut s, reference, _) = door_block();
+    s.execute("bedit", &json!({"name": "DOOR2"})).unwrap();
+    let selected = s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap().handle;
+    s.execute("bparameter", &json!({"type": "xy", "base": [0.0, 0.0], "end": [2.0, 1.0], "label": "Position"})).unwrap();
+    // Omitted type must choose the compatible Move action.
+    s.execute("bactiontool", &json!({"handles": [selected.hex()]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&reopened, "DOOR2").unwrap();
+    assert!(matches!(&graph.parameters[0].kind, dynblock::ParameterKind::Xy { label, .. } if label == "Position"));
+    assert!(matches!(graph.actions[0].kind, dynblock::ActionKind::Move { .. }));
+    let (_, properties) = dynblock::custom_properties(&reopened, reference).unwrap();
+    assert_eq!(properties.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Position X", "Position Y"]);
+    let mut by_property = reopened.clone();
+    dynblock::set_property(&mut by_property, reference, "Position X", "5").unwrap();
+    let x_grip = dynblock::grips(&by_property, reference).into_iter().find(|g| g.part == GripPart::End).unwrap();
+    assert_eq!((x_grip.at.x, x_grip.at.y), (105.0, 1.0));
+    dynblock::set_property(&mut by_property, reference, "Position Y", "4").unwrap();
+    let y_grip = dynblock::grips(&by_property, reference).into_iter().find(|g| g.part == GripPart::End).unwrap();
+    assert_eq!((y_grip.at.x, y_grip.at.y), (105.0, 4.0));
+    let EntityKind::Insert(property_ins) = &by_property.entity(reference).unwrap().kind else { panic!("insert") };
+    let moved = swing(&by_property, &property_ins.block);
+    assert_eq!((moved.a.x, moved.a.y, moved.b.x, moved.b.y), (5.0, 3.0, 5.0, 4.0));
+    let grips = dynblock::grips(&reopened, reference);
+    let grip = grips.iter().find(|g| g.part == GripPart::End).unwrap();
+    assert_eq!((grip.at.x, grip.at.y), (102.0, 1.0));
+    dynblock::drag_grip(&mut reopened, reference, grip.node, grip.part, cadcraft_geom::Vec2::new(105.0, 4.0)).unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("insert") };
+    let entities = &reopened.block(&ins.block).unwrap().entities;
+    assert!(entities.iter().any(|e| matches!(&e.kind, EntityKind::Line(l) if
+        (l.a.x, l.a.y, l.b.x, l.b.y) == (5.0, 3.0, 5.0, 4.0))));
+    assert!(entities.iter().any(|e| matches!(&e.kind, EntityKind::Line(l) if
+        (l.a.x, l.a.y, l.b.x, l.b.y) == (0.0, 0.0, 2.0, 0.0))));
+}
+
+#[test]
+fn invalid_xy_parameter_requests_leave_the_editor_drawing_unchanged() {
+    let (mut s, _, _) = door_block();
+    s.execute("bedit", &json!({"name": "DOOR2"})).unwrap();
+    let before = cadcraft_io::write_dxf(s.doc().unwrap());
+    for params in
+        [json!({"type": "xy"}), json!({"type": "xy", "base": [0, 0], "end": [0, 0]}), json!({"type": "xy", "base": ["bad", 0], "end": [2, 1]})]
+    {
+        let error = s.execute("bparameter", &params).unwrap_err();
+        assert!(!matches!(error, cadcraft_engine::EngineError::Internal(..)), "{error}");
+        assert_eq!(cadcraft_io::write_dxf(s.doc().unwrap()), before);
+    }
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert!(dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").is_none());
+}
+
+#[test]
+fn xy_incompatible_action_save_is_atomic_and_can_be_corrected() {
+    let (mut s, _, _) = door_block();
+    s.execute("bedit", &json!({"name": "DOOR2"})).unwrap();
+    let selected = s.doc().unwrap().model.iter().next().unwrap().handle;
+    s.execute("bparameter", &json!({"type": "xy", "base": [0, 0], "end": [2, 1]})).unwrap();
+    s.execute("bactiontool", &json!({"type": "rotate", "handles": [selected.hex()]})).unwrap();
+    let before = cadcraft_io::write_dxf(s.doc().unwrap());
+    let error = s.execute("bsave", &json!({})).unwrap_err();
+    assert!(!matches!(error, cadcraft_engine::EngineError::Internal(..)), "{error}");
+    assert!(error.to_string().contains("doesn't pair"), "{error}");
+    assert_eq!(cadcraft_io::write_dxf(s.doc().unwrap()), before);
+    s.execute("bactiontool", &json!({"handles": [selected.hex()]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert!(dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").is_some());
+}
+
+#[test]
 fn bparameter_visibility_bsave_round_trips_through_dxf_and_set_property_hides_the_line() {
     let (mut s, reference, _swing_in_block) = door_block();
 

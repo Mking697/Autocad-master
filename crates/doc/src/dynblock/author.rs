@@ -99,6 +99,22 @@ pub struct MoveAction {
     pub name: String,
 }
 
+/// An XY parameter to author: horizontal and vertical distances from `base` to `end`
+/// (`AcDbBlock2PtParameter` + `AcDbBlockXYParameter`), shown on a reference as one draggable
+/// point grip rather than Linear's one-axis handle (see [`xy_object`]'s own doc comment). Like
+/// [`super::ParameterKind::Xy`] on the reading side, a shared label prefix supplies the
+/// reference's `<label> X` and `<label> Y` properties. Separate native labels and per-axis
+/// value sets are not modelled. This writer targets CADCraft's own reader; native XY schema
+/// completeness and interoperability with other programs have not been independently verified.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XyParam {
+    pub base: Vec3,
+    pub end: Vec3,
+    /// The property name a reference's Properties palette shows ("Position1").
+    pub label: String,
+    pub description: String,
+}
+
 /// A Rotation parameter to author: an angle about `base`, `end` giving its current angle and
 /// radius (`AcDbBlock2PtParameter` + `AcDbBlockRotationParameter`).
 #[derive(Clone, Debug, PartialEq)]
@@ -312,6 +328,32 @@ fn move_object(handle: Handle, owner: Handle, at: Vec3, a: &MoveAction) -> Forei
     tags.push(tag(140, "1")); // multiplier
     tags.push(tag(141, "0")); // angle offset
     ForeignObject { handle, kind: "BLOCKMOVEACTION".into(), tags }
+}
+
+/// CADCraft-internal XY encoding: base/end points and synthetic grip ids `0`/`20`
+/// match the existing reader and end-position grip consumer. Groups 305/306 carry its
+/// shared property-label prefix and description. Other native fields are not emitted.
+/// A self-roundtrip does not establish that omitted fields are optional or that these
+/// grip ids and connection names are accepted by other programs; native interoperability
+/// remains unverified.
+fn xy_object(handle: Handle, owner: Handle, p: &XyParam) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, "Position1"));
+    tags.push(tag(100, "AcDbBlockParameter"));
+    tags.push(tag(280, "1")); // shown in the Properties palette
+    tags.push(tag(100, "AcDbBlock2PtParameter"));
+    tags.extend(point_tags(1010, p.base));
+    tags.extend(point_tags(1011, p.end));
+    tags.push(tag(170, "2"));
+    tags.push(tag(91, "0")); // no base grip
+    tags.push(tag(91, "20")); // the end/position grip id
+    tags.push(tag(100, "AcDbBlockXYParameter"));
+    tags.push(tag(305, p.label.clone()));
+    tags.push(tag(306, p.description.clone()));
+    ForeignObject { handle, kind: "BLOCKXYPARAMETER".into(), tags }
 }
 
 /// A Rotation parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `40`: a
@@ -589,6 +631,35 @@ pub fn author_point_move(d: &mut Drawing, name: &str, param: &PointParam, action
     if let Some(a) = action {
         let action_h = d.new_handle();
         objects.push(move_object(action_h, graph, param.at, a));
+        members.push(action_h);
+    }
+    finish(d, key, record_handle, graph, objects, members);
+    Ok(())
+}
+
+/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
+/// dynamic-block data, pairing an XY parameter with a Move action the same way
+/// [`author_point_move`] pairs a Point parameter with one. CADCraft's delta consumer
+/// interprets the reused PosXDelta/PosYDelta connections as endpoint displacement; their
+/// native XY meaning has not been independently verified. Returns an error, changing nothing,
+/// when the block already has dynamic-block data, or `action` has an empty selection.
+pub fn author_xy_move(d: &mut Drawing, name: &str, param: &XyParam, action: Option<&MoveAction>) -> Result<(), String> {
+    if let Some(why) = refusal(d, name) {
+        return Err(why);
+    }
+    if let Some(a) = action
+        && a.selection.is_empty()
+    {
+        return Err("The Move action needs at least one selected object.".into());
+    }
+    let (record_handle, key) = record_and_key(d, name);
+    let graph = d.new_handle();
+    let param_h = d.new_handle();
+    let mut members = vec![param_h];
+    let mut objects = vec![xy_object(param_h, graph, param)];
+    if let Some(a) = action {
+        let action_h = d.new_handle();
+        objects.push(move_object(action_h, graph, param.base, a));
         members.push(action_h);
     }
     finish(d, key, record_handle, graph, objects, members);

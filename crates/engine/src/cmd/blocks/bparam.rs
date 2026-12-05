@@ -1,15 +1,15 @@
 //! BPARAMETER and BACTIONTOOL: author one parameter and its paired action into the block being
-//! edited (BEDIT). This build authors four vertical slices (`docs/gaps.md`'s Top-10 #4 / F3): a
-//! Linear parameter with a Stretch action, a Point parameter with a Move action, a Visibility
-//! parameter (no paired action — a reference's Visibility State property drives it directly),
-//! and a Rotation parameter with a Rotate action — JSON-command-only, no draggable block-editor
-//! graphics yet. BSAVE/BSAVEAS regenerate the block's dynamic-block data from what is stored here
-//! (`cadcraft_doc::dynblock::author_*`), since nothing else keeps it between saves.
+//! edited (BEDIT). Linear placement also has an interactive two-point rubber-band preview;
+//! the other parameter types and all paired actions use JSON authoring. No draggable graph
+//! editor is provided. BSAVE/BSAVEAS regenerate the block's dynamic-block data from what is
+//! stored here (`cadcraft_doc::dynblock::author_*`), since nothing else keeps it between saves.
 
+use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
     FlipAction, FlipParam, LinearParam, MoveAction, PointParam, RotateAction, RotationParam, ScaleAction, StretchAction, VisibilityParam,
-    VisibilityStateDef,
+    VisibilityStateDef, XyParam,
 };
+use cadcraft_geom::Vec2;
 use serde_json::{Value, json};
 
 use super::bedit::editing;
@@ -17,7 +17,7 @@ use crate::blockedit::{PendingAction, PendingParam};
 use crate::cmd::curves::handle_value;
 use crate::cmd::helpers::v3;
 use crate::cmd::{CommandSpec, bad, bool_or, point_req, points_param, str_param, targets};
-use crate::{Result, Session};
+use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
 pub(super) fn specs() -> Vec<CommandSpec> {
     vec![
@@ -25,17 +25,155 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Parameter", "Linear"])
             .alias(&["param"])
             .params(
-                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip → {node}",
+                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified) → {node}",
             )
-            .enabled(editing),
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
             .params(
                 "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\")} → {node}",
             )
-            .enabled(has_parameter),
+            .enabled(has_parameter)
+            .interactive(|s| {
+                let be = s.state()?.block_edit.as_ref().ok_or_else(|| bad("bactiontool", "The Block Editor is not open."))?;
+                if !matches!(be.pending_param, Some(PendingParam::Linear(_))) {
+                    return Err(bad("bactiontool", "Interactive Stretch requires a pending Linear parameter; use JSON for other parameter/action pairs."));
+                }
+                Ok(Box::new(StretchActionM::default()))
+            }),
     ]
+}
+
+/// Pick state stays local: neither pending authoring nor drawing changes before completion.
+#[derive(Default)]
+struct LinearParameterM {
+    base: Option<Vec2>,
+}
+
+impl Interactive for LinearParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        match self.base {
+            None => Prompt::new("Specify start point of Linear parameter", Accept::POINT),
+            Some(base) => Prompt::new("Specify endpoint of Linear parameter", Accept::POINT).base(base),
+        }
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                match self.base {
+                    None => {
+                        self.base = Some(point);
+                        Ok(Step::Continue)
+                    }
+                    Some(base) => {
+                        // Use the JSON run's validation and defaults, including same-point
+                        // rejection. An error keeps the endpoint prompt available for retry.
+                        run_bparameter(s, &json!({"base": [base.x, base.y], "end": [point.x, point.y]}))?;
+                        Ok(Step::Done)
+                    }
+                }
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+
+    fn preview(&self, _s: &Session, cursor: Vec2) -> Vec<EntityKind> {
+        match self.base {
+            Some(base) if cursor.is_finite() => vec![crate::cmd::helpers::line(base, cursor)],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Selection uses Session's shared pick/window modes and SelectPhase's add/remove/undo.
+/// Only a completed frame changes pending authoring; previews never clone selected geometry.
+#[derive(Default)]
+struct StretchActionM {
+    sel: crate::cmd::machines::SelectPhase,
+    first: Option<Vec2>,
+}
+
+impl StretchActionM {
+    // Same supported coordinate range as the existing XCLIP frame machine. This keeps
+    // preview/render arithmetic bounded even for finite-but-overflowing hostile inputs.
+    fn valid_point(p: Vec2) -> bool {
+        p.is_finite() && p.x.abs() <= 1e12 && p.y.abs() <= 1e12
+    }
+}
+
+impl Interactive for StretchActionM {
+    fn name(&self) -> &'static str {
+        "BACTIONTOOL"
+    }
+
+    fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        self.sel = crate::cmd::machines::SelectPhase::begin(s);
+        Ok(Step::Continue)
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        if !self.sel.done {
+            return self.sel.prompt();
+        }
+        match self.first {
+            None => Prompt::new("Specify first corner of Stretch frame", Accept::POINT),
+            Some(a) => Prompt::new("Specify opposite corner of Stretch frame", Accept::POINT).corner(a),
+        }
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        if !self.sel.done {
+            return match self.sel.feed(s, &i)? {
+                crate::cmd::machines::SelOutcome::More | crate::cmd::machines::SelOutcome::Done(_) => Ok(Step::Continue),
+                crate::cmd::machines::SelOutcome::Empty => {
+                    self.sel.done = false;
+                    Err(bad("bactiontool", "Select at least one object for the Stretch action."))
+                }
+            };
+        }
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(b) if Self::valid_point(b) => match self.first {
+                None => {
+                    self.first = Some(b);
+                    Ok(Step::Continue)
+                }
+                Some(a) => {
+                    if (b.x - a.x).abs() <= 1e-9 || (b.y - a.y).abs() <= 1e-9 {
+                        return Err(bad("bactiontool", "Stretch frame must have nonzero width and height."));
+                    }
+                    run_bactiontool(
+                        s,
+                        &json!({
+                            "type": "stretch",
+                            "handles": self.sel.picked.iter().map(|h| h.hex()).collect::<Vec<_>>(),
+                            "frame": [[a.x, a.y], [b.x, b.y]],
+                        }),
+                    )?;
+                    Ok(Step::Done)
+                }
+            },
+            _ => Err(bad("bactiontool", "Requires a finite point.")),
+        }
+    }
+
+    fn preview(&self, _s: &Session, cursor: Vec2) -> Vec<EntityKind> {
+        match self.first {
+            Some(a) if Self::valid_point(cursor) => vec![crate::cmd::helpers::lwpoly(crate::cmd::helpers::rect_vertices(a, cursor), true)],
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// BACTIONTOOL needs a parameter added first in this session (BPARAMETER): this slice pairs one
@@ -127,10 +265,22 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
             base_state_label: str_param(p, "baseStateLabel").unwrap_or("Not flipped").trim().to_string(),
             flipped_state_label: str_param(p, "flippedStateLabel").unwrap_or("Flipped").trim().to_string(),
         })
+    } else if kind.eq_ignore_ascii_case("xy") {
+        let base = point_req(cmd, p, "base")?;
+        let end = point_req(cmd, p, "end")?;
+        if base.near(end, 1e-9) {
+            return Err(bad(cmd, "`base` and `end` must not be the same point"));
+        }
+        PendingParam::Xy(XyParam {
+            base: v3(base),
+            end: v3(end),
+            label: str_param(p, "label").unwrap_or("Position1").trim().to_string(),
+            description: str_param(p, "description").unwrap_or("").to_string(),
+        })
     } else {
         return Err(bad(
             cmd,
-            "`type` must be \"linear\", \"point\", \"visibility\", \"rotation\" or \"flip\" (the only types this build can author)",
+            "`type` must be \"linear\", \"point\", \"visibility\", \"rotation\", \"flip\" or \"xy\" (the only types this build can author)",
         ));
     };
     let st = s.state_mut()?;
@@ -148,7 +298,7 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
     // Default the action type to match the pending parameter, as AutoCAD's Action Tool palette
     // only offers compatible actions for the parameter being edited.
     let default_kind = match s.state().ok().and_then(|st| st.block_edit.as_ref()).and_then(|b| b.pending_param.as_ref()) {
-        Some(PendingParam::Point(_)) => "move",
+        Some(PendingParam::Point(_) | PendingParam::Xy(_)) => "move",
         Some(PendingParam::Rotation(_)) => "rotate",
         Some(PendingParam::Flip(_)) => "flip",
         _ => "stretch",

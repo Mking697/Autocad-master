@@ -48,7 +48,7 @@ pub fn has_authoring_elements(d: &Drawing) -> bool {
 /// else keeps them (see `cmd::blocks::bparam`). This build authors exactly one parameter+action
 /// pair per block; a redefined parameter (a fresh BPARAMETER call) clears any pending action,
 /// since graph-id pairing is re-made by a fresh BACTIONTOOL call, not inferred.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PendingParam {
     Linear(cadcraft_doc::dynblock::LinearParam),
     Point(cadcraft_doc::dynblock::PointParam),
@@ -56,12 +56,13 @@ pub enum PendingParam {
     Visibility(cadcraft_doc::dynblock::VisibilityParam),
     Rotation(cadcraft_doc::dynblock::RotationParam),
     Flip(cadcraft_doc::dynblock::FlipParam),
+    Xy(cadcraft_doc::dynblock::XyParam),
 }
 
 /// An action authored in this session (BACTIONTOOL), paired with [`PendingParam`]: a Stretch or
 /// Scale action pairs with a Linear parameter, a Move action with a Point parameter, a Rotate
 /// action with a Rotation parameter, a Flip action with a Flip parameter.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PendingAction {
     Stretch(cadcraft_doc::dynblock::StretchAction),
     Move(cadcraft_doc::dynblock::MoveAction),
@@ -89,6 +90,9 @@ pub struct BlockEdit {
     pub current: bool,
     pub pending_param: Option<PendingParam>,
     pub pending_action: Option<PendingAction>,
+    /// Authoring at the last successful BSAVE; pending options survive graph regeneration.
+    saved_param: Option<PendingParam>,
+    saved_action: Option<PendingAction>,
 }
 
 /// Why a block can't be opened in the Block Editor, if it can't.
@@ -161,6 +165,61 @@ impl BlockEdit {
     /// The drawing with the editor's objects saved into block `name` (the edited block, or a new
     /// name for BSAVEAS), from `editor`, the editor's drawing.
     pub fn compose(&self, editor: &Drawing, name: &str) -> Result<Drawing> {
+        let mut d = self.compose_objects(editor, name)?;
+        // An authored parameter (BPARAMETER) and its paired action (BACTIONTOOL) aren't kept
+        // anywhere else: every save regenerates the block's dynamic-block data from them, under
+        // the saved block's own name (or `*Model_Space` when editing the drawing itself, as the
+        // reader keys a dynamic block's own drawing).
+        if let Some(param) = &self.pending_param {
+            let record =
+                if self.current { "*Model_Space".to_string() } else { d.block(name).map(|b| b.name.clone()).unwrap_or_else(|| name.to_string()) };
+            let outcome = match (param, self.pending_action.as_ref()) {
+                (PendingParam::Linear(p), None) => cadcraft_doc::dynblock::author_linear_stretch(&mut d, &record, p, None),
+                (PendingParam::Linear(p), Some(PendingAction::Stretch(a))) => {
+                    cadcraft_doc::dynblock::author_linear_stretch(&mut d, &record, p, Some(a))
+                }
+                (PendingParam::Linear(p), Some(PendingAction::Scale(a))) => cadcraft_doc::dynblock::author_linear_scale(&mut d, &record, p, Some(a)),
+                (PendingParam::Point(p), None) => cadcraft_doc::dynblock::author_point_move(&mut d, &record, p, None),
+                (PendingParam::Point(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_point_move(&mut d, &record, p, Some(a)),
+                (PendingParam::Visibility(p), None) => cadcraft_doc::dynblock::author_visibility(&mut d, &record, p),
+                (PendingParam::Rotation(p), None) => cadcraft_doc::dynblock::author_rotation_rotate(&mut d, &record, p, None),
+                (PendingParam::Rotation(p), Some(PendingAction::Rotate(a))) => {
+                    cadcraft_doc::dynblock::author_rotation_rotate(&mut d, &record, p, Some(a))
+                }
+                (PendingParam::Flip(p), None) => cadcraft_doc::dynblock::author_flip_flip(&mut d, &record, p, None),
+                (PendingParam::Flip(p), Some(PendingAction::Flip(a))) => cadcraft_doc::dynblock::author_flip_flip(&mut d, &record, p, Some(a)),
+                (PendingParam::Xy(p), None) => cadcraft_doc::dynblock::author_xy_move(&mut d, &record, p, None),
+                (PendingParam::Xy(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_xy_move(&mut d, &record, p, Some(a)),
+                (PendingParam::Linear(_), Some(PendingAction::Move(_)))
+                | (PendingParam::Linear(_), Some(PendingAction::Rotate(_)))
+                | (PendingParam::Linear(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Point(_), Some(PendingAction::Stretch(_)))
+                | (PendingParam::Point(_), Some(PendingAction::Rotate(_)))
+                | (PendingParam::Point(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Point(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Visibility(_), Some(_))
+                | (PendingParam::Rotation(_), Some(PendingAction::Stretch(_)))
+                | (PendingParam::Rotation(_), Some(PendingAction::Move(_)))
+                | (PendingParam::Rotation(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Rotation(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Flip(_), Some(PendingAction::Stretch(_)))
+                | (PendingParam::Flip(_), Some(PendingAction::Move(_)))
+                | (PendingParam::Flip(_), Some(PendingAction::Rotate(_)))
+                | (PendingParam::Flip(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Xy(_), Some(PendingAction::Stretch(_)))
+                | (PendingParam::Xy(_), Some(PendingAction::Rotate(_)))
+                | (PendingParam::Xy(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Xy(_), Some(PendingAction::Scale(_))) => {
+                    Err("That action type doesn't pair with the authored parameter type.".into())
+                }
+            };
+            outcome.map_err(EngineError::Other)?;
+        }
+        Ok(d)
+    }
+
+    /// Compose geometry and tables before regenerating pending authoring on the owned clone.
+    fn compose_objects(&self, editor: &Drawing, name: &str) -> Result<Drawing> {
         // The drawing itself: the editor's drawing is the drawing.
         if self.current {
             if !name.eq_ignore_ascii_case(CURRENT_DRAWING) {
@@ -221,7 +280,9 @@ impl DocState {
     }
     /// The Block Editor has changes not yet saved into the block.
     pub fn block_unsaved(&self) -> bool {
-        self.block_edit.as_ref().is_some_and(|b| !Arc::ptr_eq(&b.saved, &self.doc))
+        self.block_edit
+            .as_ref()
+            .is_some_and(|b| !Arc::ptr_eq(&b.saved, &self.doc) || b.pending_param != b.saved_param || b.pending_action != b.saved_action)
     }
     /// The drawing to keep for recovery (autosave): with the Block Editor's unsaved changes in the
     /// block, so a crash doesn't lose them. An error when the editor's changes can't be put in the
@@ -252,6 +313,8 @@ impl DocState {
                 current: true,
                 pending_param: None,
                 pending_action: None,
+                saved_param: None,
+                saved_action: None,
             });
             return Ok(());
         }
@@ -283,6 +346,8 @@ impl DocState {
             current: false,
             pending_param: None,
             pending_action: None,
+            saved_param: None,
+            saved_action: None,
         });
         Ok(())
     }
@@ -309,49 +374,7 @@ impl DocState {
     pub fn save_block_editor(&mut self, as_name: Option<&str>) -> Result<()> {
         let Some(be) = &self.block_edit else { return Err(EngineError::Other("The Block Editor is not open.".into())) };
         let name = as_name.unwrap_or(&be.name).to_string();
-        let mut d = be.compose(&self.doc, &name)?;
-        // An authored parameter (BPARAMETER) and its paired action (BACTIONTOOL) aren't kept
-        // anywhere else: every save regenerates the block's dynamic-block data from them, under
-        // the saved block's own name (or `*Model_Space` when editing the drawing itself, as the
-        // reader keys a dynamic block's own drawing).
-        if let Some(param) = &be.pending_param {
-            let record = if be.current { "*Model_Space".to_string() } else { d.block(&name).map(|b| b.name.clone()).unwrap_or_else(|| name.clone()) };
-            let outcome = match (param, be.pending_action.as_ref()) {
-                (PendingParam::Linear(p), None) => cadcraft_doc::dynblock::author_linear_stretch(&mut d, &record, p, None),
-                (PendingParam::Linear(p), Some(PendingAction::Stretch(a))) => {
-                    cadcraft_doc::dynblock::author_linear_stretch(&mut d, &record, p, Some(a))
-                }
-                (PendingParam::Linear(p), Some(PendingAction::Scale(a))) => cadcraft_doc::dynblock::author_linear_scale(&mut d, &record, p, Some(a)),
-                (PendingParam::Point(p), None) => cadcraft_doc::dynblock::author_point_move(&mut d, &record, p, None),
-                (PendingParam::Point(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_point_move(&mut d, &record, p, Some(a)),
-                (PendingParam::Visibility(p), None) => cadcraft_doc::dynblock::author_visibility(&mut d, &record, p),
-                (PendingParam::Rotation(p), None) => cadcraft_doc::dynblock::author_rotation_rotate(&mut d, &record, p, None),
-                (PendingParam::Rotation(p), Some(PendingAction::Rotate(a))) => {
-                    cadcraft_doc::dynblock::author_rotation_rotate(&mut d, &record, p, Some(a))
-                }
-                (PendingParam::Flip(p), None) => cadcraft_doc::dynblock::author_flip_flip(&mut d, &record, p, None),
-                (PendingParam::Flip(p), Some(PendingAction::Flip(a))) => cadcraft_doc::dynblock::author_flip_flip(&mut d, &record, p, Some(a)),
-                (PendingParam::Linear(_), Some(PendingAction::Move(_)))
-                | (PendingParam::Linear(_), Some(PendingAction::Rotate(_)))
-                | (PendingParam::Linear(_), Some(PendingAction::Flip(_)))
-                | (PendingParam::Point(_), Some(PendingAction::Stretch(_)))
-                | (PendingParam::Point(_), Some(PendingAction::Rotate(_)))
-                | (PendingParam::Point(_), Some(PendingAction::Flip(_)))
-                | (PendingParam::Point(_), Some(PendingAction::Scale(_)))
-                | (PendingParam::Visibility(_), Some(_))
-                | (PendingParam::Rotation(_), Some(PendingAction::Stretch(_)))
-                | (PendingParam::Rotation(_), Some(PendingAction::Move(_)))
-                | (PendingParam::Rotation(_), Some(PendingAction::Flip(_)))
-                | (PendingParam::Rotation(_), Some(PendingAction::Scale(_)))
-                | (PendingParam::Flip(_), Some(PendingAction::Stretch(_)))
-                | (PendingParam::Flip(_), Some(PendingAction::Move(_)))
-                | (PendingParam::Flip(_), Some(PendingAction::Rotate(_)))
-                | (PendingParam::Flip(_), Some(PendingAction::Scale(_))) => {
-                    Err("That action type doesn't pair with the authored parameter type.".into())
-                }
-            };
-            outcome.map_err(EngineError::Other)?;
-        }
+        let d = be.compose(&self.doc, &name)?;
         let original = d.block(&name).map(|b| b.entities.clone()).unwrap_or_default();
         let name = d.block(&name).map(|b| b.name.clone()).unwrap_or(name);
         let editor = self.doc.clone();
@@ -363,6 +386,8 @@ impl DocState {
         be.host.revision += 1;
         be.original = original;
         be.saved = editor;
+        be.saved_param = be.pending_param.clone();
+        be.saved_action = be.pending_action.clone();
         be.name = name;
         self.revision += 1;
         Ok(())

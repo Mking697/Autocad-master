@@ -13,6 +13,29 @@ are Opus 5.5 agent-hours, calibrated as explained there. "Est." means a judgemen
 evidence. Rows marked **[alpha blocker]** are what fails the [alpha gate](roadmap.md#alpha-gate);
 do them first.
 
+## F3 bounded update — 2026-12-04
+
+This update supersedes the older JSON-only wording below for Linear parameter placement,
+not the remaining graphical Block Editor scope. BPARAMETER now supports interactive Linear
+placement with two canvas point picks, a live rubber-band preview and Enter/Escape cancellation;
+programmatic JSON remains immediate. XY + Move authoring also works internally, with separate
+`<label> X` / `<label> Y` properties; native XY interoperability is not independently verified.
+
+Pending parameter/action changes now participate in Block Editor dirty/save/close detection.
+Recovery composes pending authoring without mutating live state, and autosave scheduling notices
+pending-only changes after a previous write or adoption. Parent reran 43 focused tests across
+four targets and full seven-stage CI; all passed. Independent settled safety review found no
+new actionable defect. Fresh native app acceptance exercised the menu invocation route, real
+egui canvas clicks/preview, Save Block enabled then clean after its button click, and the
+BCLOSE save prompt following another parameter-only edit. Native-saved DXF reopened with the
+same parameter semantics; foreign object handles may be remapped. Private profile verified,
+normal app exit 0. Evidence: local `dist/verification-f3-2026-12-04/`.
+
+Still open: interactive action authoring, persistent/draggable authoring graphics, editing an
+existing graph, multiple parameter/action graphs, remaining type/value-set depth, independent
+AutoCAD compatibility, and a rebuilt installer. This bounded work does not close F3 or change
+whole-product parity.
+
 ## Current owner programme — 2026-12-03
 
 Owner now explicitly requires complex professional drafting followed by full end-to-end
