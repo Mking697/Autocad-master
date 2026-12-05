@@ -231,7 +231,7 @@ fn parameter_object(handle: Handle, owner: Handle, p: &LinearParam) -> ForeignOb
 /// A value set's own groups, after a parameter's label/description: an unused description (307),
 /// flags (96), minimum/maximum/increment (141-143), then the listed values (175 count, 144 each)
 /// — the exact layout `dynblock.rs`'s own reader (`value_set`) expects.
-fn value_set_tags(v: &ValueSet) -> Vec<RawTag> {
+pub(super) fn value_set_tags(v: &ValueSet) -> Vec<RawTag> {
     let mut tags = vec![
         tag(307, String::new()),
         tag(96, v.flags.to_string()),

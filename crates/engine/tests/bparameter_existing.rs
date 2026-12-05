@@ -276,6 +276,95 @@ fn resending_an_unchanged_coordinate_alongside_a_real_edit_keeps_its_original_te
 }
 
 #[test]
+fn a_narrower_value_set_edit_keeps_previously_set_limits_in_the_other_fields() {
+    let mut s = reopened_editor();
+    s.execute("bparameter", &json!({"node": 1, "minimum": 1, "maximum": 10})).unwrap();
+    s.execute("bparameter", &json!({"node": 1, "increment": 5})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+    let ParameterKind::Linear { values, .. } = &graph.parameters[0].kind else { panic!("linear") };
+    assert_eq!((values.minimum, values.maximum, values.increment), (1.0, 10.0, 5.0), "increment-only edit must not drop minimum/maximum");
+}
+
+#[test]
+fn existing_linear_value_set_edit_preserves_raw_graph_and_still_clamps_live() {
+    let mut s = reopened_editor();
+    let before = s.doc().unwrap().foreign.clone();
+    s.execute("bparameter", &json!({"node": 1, "minimum": 1, "maximum": 10, "increment": 2})).unwrap();
+    let mut expected = (*before).clone();
+    let object = &mut expected.objects[0];
+    let start = object.tags.iter().position(|t| t.code == 307).unwrap();
+    let region_end = object.tags.iter().skip(start).position(|t| t.code == 100).map_or(object.tags.len(), |i| start + i);
+    object.tags.splice(
+        start..region_end,
+        [
+            RawTag { code: 307, value: String::new() },
+            RawTag { code: 96, value: "7".into() },
+            RawTag { code: 141, value: "1".into() },
+            RawTag { code: 142, value: "10".into() },
+            RawTag { code: 143, value: "2".into() },
+            RawTag { code: 175, value: "0".into() },
+        ],
+    );
+    assert_eq!(*s.doc().unwrap().foreign, expected, "only the value-set region changes");
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let reference = d.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    dynblock::set_property(&mut d, reference, "Width", "20").unwrap();
+    let EntityKind::Insert(ins) = &d.entity(reference).unwrap().kind else { panic!("insert") };
+    let EntityKind::Line(line) = &d.block(&ins.block).unwrap().entities.iter().next().unwrap().kind else { panic!("line") };
+    assert!((line.b.x - 10.0).abs() < 1e-9, "the new maximum (10) still clamps a typed value (20)");
+}
+
+#[test]
+fn existing_rotation_value_set_edit_is_authored_in_degrees_but_stored_in_radians() {
+    let mut s = editor_for("rotation");
+    s.execute("bparameter", &json!({"node": 1, "minimum": 0, "maximum": 90})).unwrap();
+    s.execute("bparameter", &json!({"node": 1, "increment": 5})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+    let ParameterKind::Rotation { values, .. } = &graph.parameters[0].kind else { panic!("rotation") };
+    assert!((values.maximum - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "90 degrees stored as radians, kept across a later increment-only edit");
+    assert!((values.increment - 5.0_f64.to_radians()).abs() < 1e-9, "increment authored in degrees, stored in radians");
+}
+
+#[test]
+fn value_set_editing_is_scoped_to_linear_and_rotation_and_refuses_a_hand_edited_region() {
+    for kind in ["point", "flip"] {
+        let mut s = editor_for(kind);
+        let before = s.state().unwrap().doc.clone();
+        let error = s.execute("bparameter", &json!({"node": 1, "minimum": 1})).unwrap_err();
+        assert!(!matches!(error, EngineError::Internal(..)), "{error}: {kind}");
+        assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "{kind}");
+    }
+    let mut s = reopened_editor();
+    let foreign = Arc::make_mut(&mut s.doc_mut().unwrap().foreign);
+    // Removing the list-count tag breaks the expected code sequence, not just a value.
+    let at = foreign.objects[0].tags.iter().position(|t| t.code == 175).unwrap();
+    foreign.objects[0].tags.remove(at);
+    let before = s.state().unwrap().doc.clone();
+    let error = s.execute("bparameter", &json!({"node": 1, "minimum": 1})).unwrap_err();
+    assert!(error.to_string().contains("safely rewrite"));
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+#[test]
+fn malformed_value_set_requests_refuse_without_mutation() {
+    let mut s = reopened_editor();
+    for request in [json!({"node": 1, "minimum": 5, "maximum": 1}), json!({"node": 1, "minimum": f64::NAN}), json!({"node": 1, "list": [1, "x"]})] {
+        let before = s.state().unwrap().doc.clone();
+        let error = s.execute("bparameter", &request).expect_err(&request.to_string());
+        assert!(!matches!(error, EngineError::Internal(..)), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+    }
+}
+
+#[test]
 fn rejected_metadata_edits_leave_editor_identity_and_dirty_state_unchanged() {
     let mut s = reopened_editor();
     for request in [

@@ -16,7 +16,7 @@ use super::bedit::editing;
 use crate::blockedit::{PendingAction, PendingParam};
 use crate::cmd::curves::handle_value;
 use crate::cmd::helpers::v3;
-use crate::cmd::{CommandSpec, bad, bool_or, f64_or, point_req, points_param, str_param, targets};
+use crate::cmd::{CommandSpec, bad, bool_or, point_req, points_param, str_param, targets};
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -25,7 +25,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Parameter", "Linear"])
             .alias(&["param"])
             .params(
-                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); existing-graph metadata/geometry edit: {node: integer, label?: string, description?: string, base?: [x,y], end?: [x,y], at?: [x,y]} (Linear/Rotation/Point/Flip only; base/end for two-point kinds, at for Point; no structural changes) → {node}",
+                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); existing-graph metadata/geometry/value-set edit: {node: integer, label?: string, description?: string, base?: [x,y], end?: [x,y], at?: [x,y], minimum?/maximum?/increment?: number, list?: [number,…]} (Linear/Rotation/Point/Flip only; base/end for two-point kinds, at for Point, minimum/maximum/increment/list for Linear/Rotation only — degrees for Rotation, same convention as fresh authoring; value-set editing refuses if the stored data isn't exactly this build's own canonical layout; no other structural changes) → {node}",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
@@ -247,13 +247,15 @@ fn has_parameter(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
-/// A Linear parameter's optional value-set limits: `minimum`/`maximum` (either alone enables that
-/// bound, flags 1/2), `increment` (> 0 enables flags 4), `list` (a nonempty array of numbers
-/// enables flags 8 and overrides the others, matching `ValueSet::is_list`'s own precedence in
-/// `dynblock/apply.rs::allowed`). Absent (the default) means no limits, same as a plain Linear
-/// parameter in AutoCAD.
-fn value_set_param(p: &Value) -> Result<ValueSet> {
-    let mut v = ValueSet::default();
+/// A Linear parameter's optional value-set limits, overlaid onto `base` (the parameter's
+/// current value set when editing, or `ValueSet::default()` for fresh authoring): `minimum`/
+/// `maximum` (either alone enables that bound, flags 1/2), `increment` (> 0 enables flags 4),
+/// `list` (a nonempty array of numbers enables flags 8 and overrides the others, matching
+/// `ValueSet::is_list`'s own precedence in `dynblock/apply.rs::allowed`). A field this request
+/// omits keeps `base`'s own value and flag — editing only `increment` must not silently drop
+/// an already-set `minimum`/`maximum`.
+fn value_set_param(p: &Value, base: ValueSet) -> Result<ValueSet> {
+    let mut v = base;
     if let Some(list) = p.get("list").and_then(Value::as_array) {
         let nums: Vec<f64> = list
             .iter()
@@ -276,12 +278,11 @@ fn value_set_param(p: &Value) -> Result<ValueSet> {
     if v.has_minimum() && v.has_maximum() && v.minimum > v.maximum {
         return Err(bad("bparameter", "`minimum` must not be greater than `maximum`"));
     }
-    let increment = f64_or(p, "increment", 0.0);
-    if increment > 0.0 {
+    if let Some(increment) = p.get("increment") {
+        let increment =
+            increment.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| bad("bparameter", "`increment` must be a positive number"))?;
         v.increment = increment;
         v.flags |= 4;
-    } else if p.get("increment").is_some() {
-        return Err(bad("bparameter", "`increment` must be a positive number"));
     }
     Ok(v)
 }
@@ -296,13 +297,26 @@ fn degrees_to_radians(mut v: ValueSet) -> ValueSet {
     v
 }
 
+/// The inverse of [`degrees_to_radians`]: a Rotation parameter's stored (radians) value set,
+/// converted to the degrees an edit request's `minimum`/`maximum`/`increment`/`list` are in.
+fn radians_to_degrees(mut v: ValueSet) -> ValueSet {
+    v.minimum = v.minimum.to_degrees();
+    v.maximum = v.maximum.to_degrees();
+    v.increment = v.increment.to_degrees();
+    v.list = v.list.iter().map(|x| x.to_degrees()).collect();
+    v
+}
+
 fn edit_existing_parameter(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "bparameter";
     let object = p.as_object().ok_or_else(|| bad(cmd, "Requires an object."))?;
-    if object.keys().any(|key| !matches!(key.as_str(), "node" | "label" | "description" | "base" | "end" | "at")) {
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "node" | "label" | "description" | "base" | "end" | "at" | "minimum" | "maximum" | "increment" | "list"))
+    {
         return Err(bad(
             cmd,
-            "Existing-node edits support only node, label, description, base, end and at; other structural edits are not available yet.",
+            "Existing-node edits support only node, label, description, base, end, at, minimum, maximum, increment and list; other structural edits are not available yet.",
         ));
     }
     let node = p.get("node").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad(cmd, "`node` must be an i32 integer."))?;
@@ -332,10 +346,27 @@ fn edit_existing_parameter(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "Close and reopen the Block Editor before editing a saved graph with pending authoring."));
     }
     let block = if be.current { "*Model_Space" } else { &be.name };
+    let has_value_fields = ["minimum", "maximum", "increment", "list"].iter().any(|k| p.get(*k).is_some());
+    let values = if has_value_fields {
+        let graph =
+            cadcraft_doc::dynblock::dynamic_block(&st.doc, block).ok_or_else(|| bad(cmd, "No readable dynamic-block graph in this block."))?;
+        let parameter = graph.parameters.iter().find(|parameter| parameter.node == node).ok_or_else(|| bad(cmd, "Parameter node not found."))?;
+        Some(match &parameter.kind {
+            cadcraft_doc::dynblock::ParameterKind::Rotation { values, .. } => {
+                degrees_to_radians(value_set_param(p, radians_to_degrees(values.clone()))?)
+            }
+            cadcraft_doc::dynblock::ParameterKind::Linear { values, .. } => value_set_param(p, values.clone())?,
+            _ => return Err(bad(cmd, "Value-set editing is available for Linear and Rotation parameters only.")),
+        })
+    } else {
+        None
+    };
     let mut edited: Option<cadcraft_doc::foreign::ForeignObject> = None;
-    if label.is_some() || description.is_some() || base.is_some() || end.is_some() || at.is_some() {
-        edited =
-            Some(cadcraft_doc::dynblock::edited_parameter_fields(&st.doc, block, node, label, description, base, end, at).map_err(|e| bad(cmd, e))?);
+    if label.is_some() || description.is_some() || base.is_some() || end.is_some() || at.is_some() || values.is_some() {
+        edited = Some(
+            cadcraft_doc::dynblock::edited_parameter_fields(&st.doc, block, node, label, description, base, end, at, values.as_ref())
+                .map_err(|e| bad(cmd, e))?,
+        );
     }
     let edited = edited.ok_or_else(|| bad(cmd, "Specify a field to edit."))?;
     let index = st.doc.foreign.objects.iter().position(|o| o.handle == edited.handle).ok_or_else(|| bad(cmd, "Parameter object not found."))?;
@@ -365,7 +396,7 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
             label: str_param(p, "label").unwrap_or("Distance1").trim().to_string(),
             description: str_param(p, "description").unwrap_or("").to_string(),
             from_midpoint: bool_or(p, "fromMidpoint", false),
-            values: value_set_param(p)?,
+            values: value_set_param(p, ValueSet::default())?,
         })
     } else if kind.eq_ignore_ascii_case("point") {
         let at = point_req(cmd, p, "at")?;
@@ -418,7 +449,7 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
             // angle this command line takes), converted here to radians: `allowed()`
             // (`dynblock/apply.rs`) clamps a typed Properties value against this set only after
             // its own `to_radians()` conversion, so the stored limits must already be radians.
-            values: degrees_to_radians(value_set_param(p)?),
+            values: degrees_to_radians(value_set_param(p, ValueSet::default())?),
         })
     } else if kind.eq_ignore_ascii_case("flip") {
         let base = point_req(cmd, p, "base")?;

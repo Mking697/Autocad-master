@@ -13,6 +13,16 @@ are Opus 5.5 agent-hours, calibrated as explained there. "Est." means a judgemen
 evidence. Rows marked **[alpha blocker]** are what fails the [alpha gate](roadmap.md#alpha-gate);
 do them first.
 
+## F3 active update — 2026-12-05e (existing-graph geometry edits)
+
+BPARAMETER JSON `{node, base?, end?, at?}` (alongside the previous slice's `label?`/
+`description?`) now edits a saved parameter's own definition geometry in place — base/end for
+Linear/Rotation/Flip, at for Point. Only the specific coordinate tags in the parameter's own
+subclass change; a reference's own recorded override value is untouched (a separate XRECORD).
+11 tests, full CI (7/7), independent read-only review with no blockers found. Committed
+`b70f6763`, pushed to main. Still open: parameter value-set editing and action/connection edits
+on a saved graph, other parameter/action types, multi-parameter authoring, draggable canvas UI.
+
 ## F3 active update — 2026-12-05d (existing-graph metadata edits)
 
 BPARAMETER JSON `{node, label?, description?}` now edits a saved Linear, Rotation, Point or

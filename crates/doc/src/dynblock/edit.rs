@@ -227,9 +227,46 @@ fn apply_geometry(
     Ok(())
 }
 
-/// Prepare every requested edit (any subset of label/description/base/end/at) to one saved
-/// parameter, applied to a single cloned object so metadata and geometry edits never clobber
-/// each other. The caller installs the returned object only after this succeeds.
+/// Prepare an edit to a saved Linear/Rotation parameter's own value-set limits (minimum/
+/// maximum/increment/list) — the same "Value Set" fields the Properties palette's parameter
+/// editor would change. The value-set region's length can change (a list growing/shrinking,
+/// or switching into/out of list mode), so unlike every other field here this one *is*
+/// rewritten structurally — but only after confirming the stored region has exactly the group
+/// codes `value_set`'s own reader expects, in order, for `current`'s already-parsed shape (not
+/// a byte-for-byte text match: a plain DXF round trip legitimately reformats `"0"` to `"0.0"`,
+/// so comparing rendered text would refuse the ordinary case). A region with any other or
+/// extra code (hand-edited, or from a form this build doesn't itself write) refuses rather
+/// than guessing where a replacement should start and end.
+fn apply_value_set(parameter: &super::Parameter, object: &mut ForeignObject, values: &super::ValueSet) -> Result<(), String> {
+    if !values.minimum.is_finite() || !values.maximum.is_finite() || !values.increment.is_finite() || values.list.iter().any(|v| !v.is_finite()) {
+        return Err("Value-set limits must be finite.".into());
+    }
+    if values.has_minimum() && values.has_maximum() && values.minimum > values.maximum {
+        return Err("`minimum` must not be greater than `maximum`.".into());
+    }
+    let (subclass, current) = match &parameter.kind {
+        ParameterKind::Linear { values, .. } => ("AcDbBlockLinearParameter", values),
+        ParameterKind::Rotation { values, .. } => ("AcDbBlockRotationParameter", values),
+        _ => return Err("Value-set editing is available for Linear and Rotation parameters only.".into()),
+    };
+    let (start, end) = subclass_bounds(object, subclass)?;
+    let mut markers = object.tags.iter().enumerate().take(end).skip(start).filter(|(_, t)| t.code == 307);
+    let value_set_start = markers.next().map(|(i, _)| i).ok_or("Missing value-set region.")?;
+    if markers.next().is_some() {
+        return Err("Ambiguous value-set region.".into());
+    }
+    let expected_codes: Vec<i32> = [307, 96, 141, 142, 143, 175].into_iter().chain(std::iter::repeat_n(144, current.list.len())).collect();
+    let actual_codes: Vec<i32> = object.tags.get(value_set_start..end).into_iter().flatten().map(|t| t.code).collect();
+    if actual_codes != expected_codes {
+        return Err("The stored value-set data isn't in a form this editor can safely rewrite.".into());
+    }
+    object.tags.splice(value_set_start..end, super::author::value_set_tags(values));
+    Ok(())
+}
+
+/// Prepare every requested edit (any subset of label/description/base/end/at/values) to one
+/// saved parameter, applied to a single cloned object so edits never clobber each other. The
+/// caller installs the returned object only after this succeeds.
 pub fn edited_parameter_fields(
     d: &Drawing,
     block: &str,
@@ -239,8 +276,9 @@ pub fn edited_parameter_fields(
     base: Option<Vec3>,
     end: Option<Vec3>,
     at: Option<Vec3>,
+    values: Option<&super::ValueSet>,
 ) -> Result<ForeignObject, String> {
-    if label.is_none() && description.is_none() && base.is_none() && end.is_none() && at.is_none() {
+    if label.is_none() && description.is_none() && base.is_none() && end.is_none() && at.is_none() && values.is_none() {
         return Err("Specify a field to edit.".into());
     }
     let (parameter, mut object) = located_parameter(d, block, node)?;
@@ -249,6 +287,9 @@ pub fn edited_parameter_fields(
     }
     if base.is_some() || end.is_some() || at.is_some() {
         apply_geometry(&parameter, &mut object, base, end, at)?;
+    }
+    if let Some(values) = values {
+        apply_value_set(&parameter, &mut object, values)?;
     }
     Ok(object)
 }
