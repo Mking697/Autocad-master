@@ -21,7 +21,9 @@ use crate::{Drawing, Handle, RawTag};
 
 mod apply;
 mod author;
+mod edit;
 mod grips;
+pub use edit::edited_parameter_metadata;
 mod reference;
 pub use apply::{drag_grip, set_property};
 pub use author::{

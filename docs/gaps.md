@@ -13,6 +13,29 @@ are Opus 5.5 agent-hours, calibrated as explained there. "Est." means a judgemen
 evidence. Rows marked **[alpha blocker]** are what fails the [alpha gate](roadmap.md#alpha-gate);
 do them first.
 
+## F3 active update — 2026-12-05d (existing-graph metadata edits)
+
+BPARAMETER JSON `{node, label?, description?}` now edits a saved Linear, Rotation, Point or
+Flip parameter in place after reopening BEDIT. Only the requested metadata fields in the
+correct subclass change; graph objects, handles, connections, dictionaries and opaque tags
+are not regenerated. Structural requests and malformed/ambiguous metadata refuse atomically.
+Identical edits are no-ops. Pending authoring must be closed/reopened before using this path.
+
+Executed focused acceptance: seven tests in `bparameter_existing.rs` cover raw-data preservation,
+DXF save/reopen, working Scale behavior after rename, all four metadata types, undo/redo,
+discard, recovery composition, no-op identity and malformed/ambiguous input. Full CI is
+pending. Follow-up independent read-only review found both raw-identity blockers resolved
+and no new concrete blocker. Parent reproduced both (RED), then validated all raw member identities
+including grips/opaque members (GREEN). Duplicate object handles anywhere in the drawing
+conservatively refuse editing. No native UI or AutoCAD-reference acceptance claimed.
+
+This is metadata editing only, not full graph editing. Still open: parameter geometry/limits
+and action/connection edits on saved graphs, additional parameter/action types (including
+Lookup/Array/Polar Stretch), multi-parameter authoring, persistent/draggable authoring graphics,
+independent native compatibility and a rebuilt installer. Earlier claims that implementing
+Linear/Rotation value sets closed all remaining type/value-set depth were too broad: they only
+cover the two currently modelled ValueSet-bearing types, not the full AutoCAD target.
+
 ## F3 bounded update — 2026-12-04
 
 This update supersedes the older JSON-only wording below for Linear parameter placement,

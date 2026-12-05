@@ -25,7 +25,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Parameter", "Linear"])
             .alias(&["param"])
             .params(
-                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified) → {node}",
+                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); existing-graph metadata edit: {node: integer, label?: string, description?: string} (Linear/Rotation/Point/Flip only; no structural changes) → {node}",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
@@ -296,7 +296,41 @@ fn degrees_to_radians(mut v: ValueSet) -> ValueSet {
     v
 }
 
+fn edit_existing_parameter(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "bparameter";
+    let object = p.as_object().ok_or_else(|| bad(cmd, "Requires an object."))?;
+    if object.keys().any(|key| !matches!(key.as_str(), "node" | "label" | "description")) {
+        return Err(bad(cmd, "Existing-node edits support only node, label and description; structural edits are not available yet."));
+    }
+    let node = p.get("node").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad(cmd, "`node` must be an i32 integer."))?;
+    let text = |key| -> Result<Option<&str>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(value) => value.as_str().map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be a string."))),
+        }
+    };
+    let label = text("label")?.map(str::trim);
+    let description = text("description")?;
+    let st = s.state()?;
+    let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    if be.pending_param.is_some() || be.pending_action.is_some() {
+        return Err(bad(cmd, "Close and reopen the Block Editor before editing a saved graph with pending authoring."));
+    }
+    let block = if be.current { "*Model_Space" } else { &be.name };
+    let edited = cadcraft_doc::dynblock::edited_parameter_metadata(&st.doc, block, node, label, description).map_err(|e| bad(cmd, e))?;
+    let index = st.doc.foreign.objects.iter().position(|o| o.handle == edited.handle).ok_or_else(|| bad(cmd, "Parameter object not found."))?;
+    if st.doc.foreign.objects.get(index) != Some(&edited) {
+        let foreign = std::sync::Arc::make_mut(&mut s.doc_mut()?.foreign);
+        let destination = foreign.objects.get_mut(index).ok_or_else(|| bad(cmd, "Parameter object not found."))?;
+        *destination = edited;
+    }
+    Ok(json!({"node": node}))
+}
+
 fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("node").is_some() {
+        return edit_existing_parameter(s, p);
+    }
     let cmd = "bparameter";
     let kind = str_param(p, "type").unwrap_or("linear");
     let pending = if kind.eq_ignore_ascii_case("linear") {
