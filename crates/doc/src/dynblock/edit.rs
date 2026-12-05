@@ -1,5 +1,10 @@
-//! Lossless, targeted edits to existing parameter metadata. Never regenerate an imported graph.
+//! Lossless, targeted edits to existing parameter metadata and definition geometry. Never
+//! regenerate an imported graph: every edit changes only the specific tags it was asked to
+//! change, inside the one subclass that owns them, leaving every other tag, handle, connection
+//! and dictionary byte-identical.
 use std::collections::{HashMap, HashSet};
+
+use cadcraft_geom::Vec3;
 
 use crate::foreign::ForeignObject;
 use crate::{Drawing, Handle, RawTag};
@@ -63,35 +68,95 @@ fn validate_graph_identity(d: &Drawing, block: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The one parameter object node `node` names, re-validated against the whole raw graph (not
+/// just the reader's parameter/action projection). A clone, ready for in-place tag edits.
+fn located_parameter(d: &Drawing, block: &str, node: i32) -> Result<(super::Parameter, ForeignObject), String> {
+    validate_graph_identity(d, block)?;
+    let graph = super::dynamic_block(d, block).ok_or("No readable dynamic-block graph in this block.")?;
+    let mut parameters = graph.parameters.iter().filter(|p| p.node == node);
+    let parameter = parameters.next().ok_or("Parameter node not found.")?.clone();
+    if parameters.next().is_some() || graph.actions.iter().any(|a| a.node == node) {
+        return Err("Ambiguous parameter node.".into());
+    }
+    let mut objects = d.foreign.objects.iter().filter(|o| o.handle == parameter.handle);
+    let object = objects.next().ok_or("Parameter object not found.")?.clone();
+    if objects.next().is_some() {
+        return Err("Ambiguous parameter object handle.".into());
+    }
+    Ok((parameter, object))
+}
+
+/// The tags of `object`'s own `subclass` (exclusive bounds `[start, end)` into `object.tags`).
+fn subclass_bounds(object: &ForeignObject, subclass: &str) -> Result<(usize, usize), String> {
+    let mut sections = object.tags.iter().enumerate().filter(|(_, t)| t.code == 100 && t.value.eq_ignore_ascii_case(subclass));
+    let start = sections.next().map(|(i, _)| i + 1).ok_or("Missing subclass.")?;
+    if sections.next().is_some() {
+        return Err("Ambiguous subclass.".into());
+    }
+    let end = object.tags.iter().enumerate().skip(start).find(|(_, t)| t.code == 100).map_or(object.tags.len(), |(i, _)| i);
+    Ok((start, end))
+}
+
+/// Overwrite one existing tag's value within `[start, end)`, never adding or removing a tag —
+/// a missing field refuses rather than silently restructuring the raw tag list.
+fn overwrite_one(object: &mut ForeignObject, start: usize, end: usize, code: i32, value: String) -> Result<(), String> {
+    let mut matches = object.tags.iter().enumerate().take(end).skip(start).filter(|(_, t)| t.code == code);
+    let at = matches.next().map(|(i, _)| i).ok_or("Missing field; refusing a structural rewrite.")?;
+    if matches.next().is_some() {
+        return Err("Ambiguous field.".into());
+    }
+    object.tags[at].value = value;
+    Ok(())
+}
+
+/// Overwrite `code`'s existing tag with `value` unless it already stores that exact number —
+/// then its original text (e.g. `"0.0"`) is left alone rather than reformatted (as `"0"`).
+fn overwrite_coordinate(object: &mut ForeignObject, start: usize, end: usize, code: i32, value: f64) -> Result<(), String> {
+    let mut matches = object.tags.iter().enumerate().take(end).skip(start).filter(|(_, t)| t.code == code);
+    let at = matches.next().map(|(i, _)| i).ok_or("Missing field; refusing a structural rewrite.")?;
+    if matches.next().is_some() {
+        return Err("Ambiguous field.".into());
+    }
+    if object.tags[at].value.trim().parse::<f64>() != Ok(value) {
+        object.tags[at].value = value.to_string();
+    }
+    Ok(())
+}
+
+/// A point written as `code`/`code+10`/`code+20` (matching `author.rs`'s own point layout): Z
+/// is only overwritten when the file already has that tag (never added), so a point with no
+/// stored Z and a requested Z of exactly 0 is a silent no-op, not a refusal.
+fn overwrite_point(object: &mut ForeignObject, start: usize, end: usize, code: i32, p: Vec3) -> Result<(), String> {
+    overwrite_coordinate(object, start, end, code, p.x)?;
+    overwrite_coordinate(object, start, end, code + 10, p.y)?;
+    let has_z = object.tags.iter().take(end).skip(start).any(|t| t.code == code + 20);
+    if has_z || p.z != 0.0 {
+        overwrite_coordinate(object, start, end, code + 20, p.z)?;
+    }
+    Ok(())
+}
+
 /// Prepare a label/description edit without mutating the drawing. The caller installs the
 /// returned object only after all validation succeeds. Unknown subclasses, connections,
 /// dictionaries, node ids and object handles remain unchanged.
-pub fn edited_parameter_metadata(
+fn apply_metadata(
     d: &Drawing,
     block: &str,
-    node: i32,
+    parameter: &super::Parameter,
+    object: &mut ForeignObject,
     label: Option<&str>,
     description: Option<&str>,
-) -> Result<ForeignObject, String> {
-    if label.is_none() && description.is_none() {
-        return Err("Specify a label or description to edit.".into());
-    }
+) -> Result<(), String> {
     if label.is_some_and(|s| s.trim().is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
         || description.is_some_and(|s| s.len() > 4096 || s.chars().any(char::is_control))
     {
         return Err("Invalid parameter label or description.".into());
     }
-    validate_graph_identity(d, block)?;
-    let graph = super::dynamic_block(d, block).ok_or("No readable dynamic-block graph in this block.")?;
-    let mut parameters = graph.parameters.iter().filter(|p| p.node == node);
-    let parameter = parameters.next().ok_or("Parameter node not found.")?;
-    if parameters.next().is_some() || graph.actions.iter().any(|a| a.node == node) {
-        return Err("Ambiguous parameter node.".into());
-    }
-    if let Some(label) = label
-        && graph.parameters.iter().any(|p| p.handle != parameter.handle && p.kind.label().is_some_and(|s| s.eq_ignore_ascii_case(label)))
-    {
-        return Err("Another parameter already uses that label.".into());
+    if let Some(label) = label {
+        let graph = super::dynamic_block(d, block).ok_or("No readable dynamic-block graph in this block.")?;
+        if graph.parameters.iter().any(|p| p.handle != parameter.handle && p.kind.label().is_some_and(|s| s.eq_ignore_ascii_case(label))) {
+            return Err("Another parameter already uses that label.".into());
+        }
     }
     let (subclass, label_code, description_code) = match &parameter.kind {
         ParameterKind::Linear { .. } => ("AcDbBlockLinearParameter", 305, 306),
@@ -100,27 +165,90 @@ pub fn edited_parameter_metadata(
         ParameterKind::Flip { .. } => ("AcDbBlockFlipParameter", 305, 306),
         _ => return Err("Metadata editing is available for Linear, Rotation, Point and Flip parameters only.".into()),
     };
-    let mut objects = d.foreign.objects.iter().filter(|o| o.handle == parameter.handle);
-    let mut object = objects.next().ok_or("Parameter object not found.")?.clone();
-    if objects.next().is_some() {
-        return Err("Ambiguous parameter object handle.".into());
+    let (start, end) = subclass_bounds(object, subclass)?;
+    if let Some(label) = label {
+        overwrite_one(object, start, end, label_code, label.to_string())?;
     }
-    let mut sections = object.tags.iter().enumerate().filter(|(_, t)| t.code == 100 && t.value.eq_ignore_ascii_case(subclass));
-    let start = sections.next().map(|(i, _)| i + 1).ok_or("Missing parameter subclass.")?;
-    if sections.next().is_some() {
-        return Err("Ambiguous parameter subclass.".into());
+    if let Some(description) = description {
+        overwrite_one(object, start, end, description_code, description.to_string())?;
     }
-    let end = object.tags.iter().enumerate().skip(start).find(|(_, t)| t.code == 100).map_or(object.tags.len(), |(i, _)| i);
-    for (code, value) in [(label_code, label), (description_code, description)] {
-        if let Some(value) = value {
-            let mut matches = object.tags.iter().enumerate().take(end).skip(start).filter(|(_, t)| t.code == code);
-            let at = matches.next().map(|(i, _)| i).ok_or("Missing metadata field; refusing a structural rewrite.")?;
-            if matches.next().is_some() {
-                return Err("Ambiguous metadata field.".into());
+    Ok(())
+}
+
+/// Prepare an edit to a saved parameter's own definition geometry (`base`/`end` for Linear,
+/// Rotation and Flip; `at` for Point) — the same change dragging the parameter's grip inside a
+/// real Block Editor makes, not a reference's own recorded override value (a separate XRECORD
+/// elsewhere, untouched here). Same no-regeneration guarantee as [`apply_metadata`].
+fn apply_geometry(
+    parameter: &super::Parameter,
+    object: &mut ForeignObject,
+    base: Option<Vec3>,
+    end: Option<Vec3>,
+    at: Option<Vec3>,
+) -> Result<(), String> {
+    if [base, end, at].into_iter().flatten().any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()) {
+        return Err("Geometry must be finite.".into());
+    }
+    let two_point = matches!(parameter.kind, ParameterKind::Linear { .. } | ParameterKind::Rotation { .. } | ParameterKind::Flip { .. });
+    let one_point = matches!(parameter.kind, ParameterKind::Point { .. });
+    if !two_point && !one_point {
+        return Err("Geometry editing is available for Linear, Rotation, Point and Flip parameters only.".into());
+    }
+    if at.is_some() && !one_point {
+        return Err("`at` only applies to a Point parameter.".into());
+    }
+    if (base.is_some() || end.is_some()) && !two_point {
+        return Err("`base`/`end` only apply to a two-point parameter.".into());
+    }
+    let subclass = if two_point { "AcDbBlock2PtParameter" } else { "AcDbBlock1PtParameter" };
+    let (start, end_idx) = subclass_bounds(object, subclass)?;
+    if let Some(base) = base {
+        overwrite_point(object, start, end_idx, 1010, base)?;
+    }
+    if let Some(end) = end {
+        overwrite_point(object, start, end_idx, 1011, end)?;
+    }
+    if let Some(at) = at {
+        overwrite_point(object, start, end_idx, 1010, at)?;
+    }
+    if two_point {
+        let (existing_base, existing_end) = match &parameter.kind {
+            ParameterKind::Linear { base, end, .. } | ParameterKind::Rotation { base, end, .. } | ParameterKind::Flip { base, end, .. } => {
+                (*base, *end)
             }
-            let tag = object.tags.get_mut(at).ok_or("Metadata field not found.")?;
-            tag.value = value.to_string();
+            _ => (Vec3::ZERO, Vec3::ZERO),
+        };
+        let b = base.unwrap_or(existing_base);
+        let e = end.unwrap_or(existing_end);
+        if b.xy().near(e.xy(), 1e-9) {
+            return Err("`base` and `end` must not be the same point.".into());
         }
+    }
+    Ok(())
+}
+
+/// Prepare every requested edit (any subset of label/description/base/end/at) to one saved
+/// parameter, applied to a single cloned object so metadata and geometry edits never clobber
+/// each other. The caller installs the returned object only after this succeeds.
+pub fn edited_parameter_fields(
+    d: &Drawing,
+    block: &str,
+    node: i32,
+    label: Option<&str>,
+    description: Option<&str>,
+    base: Option<Vec3>,
+    end: Option<Vec3>,
+    at: Option<Vec3>,
+) -> Result<ForeignObject, String> {
+    if label.is_none() && description.is_none() && base.is_none() && end.is_none() && at.is_none() {
+        return Err("Specify a field to edit.".into());
+    }
+    let (parameter, mut object) = located_parameter(d, block, node)?;
+    if label.is_some() || description.is_some() {
+        apply_metadata(d, block, &parameter, &mut object, label, description)?;
+    }
+    if base.is_some() || end.is_some() || at.is_some() {
+        apply_geometry(&parameter, &mut object, base, end, at)?;
     }
     Ok(object)
 }

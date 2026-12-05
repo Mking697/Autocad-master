@@ -142,7 +142,7 @@ fn identical_metadata_is_a_noop_and_subclass_ambiguity_refuses_without_mutation(
     parameter.tags.extend([RawTag { code: 100, value: "AcDbBlockLinearParameter".into() }, RawTag { code: 305, value: "Duplicate".into() }]);
     let before = s.state().unwrap().doc.clone();
     let error = s.execute("bparameter", &json!({"node": 1, "label": "Unsafe"})).unwrap_err();
-    assert!(error.to_string().contains("Ambiguous parameter subclass"));
+    assert!(error.to_string().contains("Ambiguous subclass"));
     assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
 }
 
@@ -192,6 +192,90 @@ fn node_collisions_with_grips_and_opaque_members_refuse_without_editing() {
 }
 
 #[test]
+fn existing_parameter_geometry_edit_preserves_raw_graph_and_moves_the_live_action() {
+    let mut s = reopened_editor();
+    let graph = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap();
+    let p = &graph.parameters[0];
+    let before = s.doc().unwrap().foreign.clone();
+    s.execute("bparameter", &json!({"node": p.node, "base": [0, 0], "end": [5, 0]})).unwrap();
+    let mut expected = (*before).clone();
+    let object = expected.objects.iter_mut().find(|o| o.handle == p.handle).unwrap();
+    for tag in &mut object.tags {
+        if tag.code == 1011 {
+            tag.value = "5".into();
+        }
+    }
+    assert_eq!(*s.doc().unwrap().foreign, expected, "only the end-point tag changes");
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+    let ParameterKind::Linear { base, end, .. } = &graph.parameters[0].kind else { panic!("linear") };
+    assert_eq!((base.x, end.x), (0.0, 5.0), "the parameter's own definition geometry moved");
+    let reference = d.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    let EntityKind::Insert(ins) = &d.entity(reference).unwrap().kind else { panic!("insert") };
+    let EntityKind::Line(line) = &d.block(&ins.block).unwrap().entities.iter().next().unwrap().kind else { panic!("line") };
+    assert!((line.b.x - 2.0).abs() < 1e-9, "a reference's own recorded value is untouched by a definition edit");
+}
+
+#[test]
+fn geometry_edit_on_all_supported_kinds_and_combined_metadata_edit_round_trips() {
+    for kind in ["linear", "rotation", "point", "flip"] {
+        let mut s = editor_for(kind);
+        let request = if kind == "point" {
+            json!({"node": 1, "at": [1, 1], "label": "Moved"})
+        } else {
+            json!({"node": 1, "base": [0, 0], "end": [0, 3], "label": "Moved"})
+        };
+        s.execute("bparameter", &request).unwrap();
+        s.execute("bclose", &json!({"save": true})).unwrap();
+        let text = cadcraft_io::write_dxf(s.doc().unwrap());
+        let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+        let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+        let (label, point) = match &graph.parameters[0].kind {
+            ParameterKind::Linear { label, end, .. } | ParameterKind::Rotation { label, end, .. } | ParameterKind::Flip { label, end, .. } => {
+                (label, *end)
+            }
+            ParameterKind::Point { label, at, .. } => (label, *at),
+            _ => panic!("fixture kind"),
+        };
+        assert_eq!(label, "Moved", "{kind}");
+        let expected = if kind == "point" { (1.0, 1.0) } else { (0.0, 3.0) };
+        assert_eq!((point.x, point.y), expected, "{kind}");
+    }
+}
+
+#[test]
+fn malformed_geometry_requests_refuse_without_mutation() {
+    let mut s = reopened_editor();
+    for request in [
+        json!({"node": 1, "base": [0, 0], "end": [0, 0]}),
+        json!({"node": 1, "at": [1, 1]}),
+        json!({"node": 1, "base": [f64::NAN, 0.0]}),
+        json!({"node": 1}),
+        json!({"node": 1, "frame": [[0, 0]]}),
+    ] {
+        let before = s.state().unwrap().doc.clone();
+        let error = s.execute("bparameter", &request).expect_err(&request.to_string());
+        assert!(!matches!(error, EngineError::Internal(..)), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+    }
+}
+
+#[test]
+fn resending_an_unchanged_coordinate_alongside_a_real_edit_keeps_its_original_text() {
+    let mut s = reopened_editor();
+    // The fixture authors base/end at [0,0]/[2,0]; DXF round-tripping stores "0.0" for the
+    // untouched coordinates. Resending base unchanged must not reformat it to "0".
+    let before = s.doc().unwrap().foreign.clone();
+    s.execute("bparameter", &json!({"node": 1, "base": [0, 0], "end": [5, 0]})).unwrap();
+    let base_tags: Vec<&str> = before.objects[0].tags.iter().filter(|t| matches!(t.code, 1010 | 1020 | 1030)).map(|t| t.value.as_str()).collect();
+    let after_tags: Vec<&str> =
+        s.doc().unwrap().foreign.objects[0].tags.iter().filter(|t| matches!(t.code, 1010 | 1020 | 1030)).map(|t| t.value.as_str()).collect();
+    assert_eq!(base_tags, after_tags, "base's original text survives an unchanged resend");
+}
+
+#[test]
 fn rejected_metadata_edits_leave_editor_identity_and_dirty_state_unchanged() {
     let mut s = reopened_editor();
     for request in [
@@ -199,7 +283,6 @@ fn rejected_metadata_edits_leave_editor_identity_and_dirty_state_unchanged() {
         json!({"node": "1", "label": "Wrong node type"}),
         json!({"node": 1, "label": " "}),
         json!({"node": 1, "description": 3}),
-        json!({"node": 1, "label": "Opening", "end": [8, 0]}),
         json!({"node": 1}),
     ] {
         let before = s.state().unwrap().doc.clone();
