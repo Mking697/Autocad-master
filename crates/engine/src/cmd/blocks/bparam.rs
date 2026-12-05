@@ -25,7 +25,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Parameter", "Linear"])
             .alias(&["param"])
             .params(
-                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified) → {node}",
+                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified) → {node}",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
@@ -286,6 +286,16 @@ fn value_set_param(p: &Value) -> Result<ValueSet> {
     Ok(v)
 }
 
+/// `v`'s minimum/maximum/increment/list converted from degrees to radians (for Rotation's own
+/// value set — see its call site's doc comment).
+fn degrees_to_radians(mut v: ValueSet) -> ValueSet {
+    v.minimum = v.minimum.to_radians();
+    v.maximum = v.maximum.to_radians();
+    v.increment = v.increment.to_radians();
+    v.list = v.list.iter().map(|x| x.to_radians()).collect();
+    v
+}
+
 fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "bparameter";
     let kind = str_param(p, "type").unwrap_or("linear");
@@ -350,6 +360,11 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
             end: v3(end),
             label: str_param(p, "label").unwrap_or("Angle1").trim().to_string(),
             description: str_param(p, "description").unwrap_or("").to_string(),
+            // `minimum`/`maximum`/`increment`/`list` are given in degrees (matching every other
+            // angle this command line takes), converted here to radians: `allowed()`
+            // (`dynblock/apply.rs`) clamps a typed Properties value against this set only after
+            // its own `to_radians()` conversion, so the stored limits must already be radians.
+            values: degrees_to_radians(value_set_param(p)?),
         })
     } else if kind.eq_ignore_ascii_case("flip") {
         let base = point_req(cmd, p, "base")?;

@@ -536,3 +536,53 @@ fn hostile_value_set_params_refuse_bparameter_without_changing_pending_authoring
     s.execute("bparameter", &json!({ "type": "linear", "base": [0, 0], "end": [2, 0], "list": [1.0, 3.0, 5.0] })).unwrap();
     assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_param.is_some());
 }
+
+/// BPARAMETER's Rotation type also now authors real value-set limits (the same follow-up as
+/// Linear's own, `docs/gaps.md`'s F3 entry), given in degrees like every other angle this
+/// command line takes, converted to radians before storage since `allowed()`'s own clamping
+/// (`dynblock/apply.rs`) converts a typed degrees Properties value to radians before comparing.
+#[test]
+fn bparameter_rotation_value_set_round_trips_through_dxf_in_radians_and_clamps_a_typed_angle() {
+    let (mut s, reference, _swing_in_block) = door_block();
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    s.execute(
+        "bparameter",
+        &json!({ "type": "rotation", "base": [0.0, 0.0], "end": [1.0, 0.0], "label": "Angle1", "minimum": 0.0, "maximum": 180.0, "increment": 90.0 }),
+    )
+    .unwrap();
+    s.execute("bactiontool", &json!({ "type": "rotate", "handles": [swing_in_editor.hex()] })).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    let p = &m.parameters[0];
+    let dynblock::ParameterKind::Rotation { values, .. } = &p.kind else { panic!("{p:?}") };
+    assert_eq!((values.has_minimum(), values.has_maximum(), values.has_increment()), (true, true, true));
+    // Stored in radians, not the 0/180/90 degrees given: 0 and PI, increment PI/2.
+    assert!((values.minimum - 0.0).abs() < 1e-9, "{values:?}");
+    assert!((values.maximum - std::f64::consts::PI).abs() < 1e-9, "{values:?}");
+    assert!((values.increment - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{values:?}");
+
+    // Typing 100 degrees snaps to the nearest 90-degree increment from 0, i.e. 90: the swing
+    // line, (2,0)-(2,1) in block coordinates, rotates 90 degrees about the base point (0,0) to
+    // (0,2)-(-1,2) (not the full 100 degrees the Properties palette was asked for).
+    dynblock::set_property(&mut reopened, reference, "Angle1", "100").unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let b = reopened.block(&ins.block).unwrap();
+    let lines: Vec<Line> = b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { Some(l.clone()) } else { None }).collect();
+    // The un-selected width line stays at (0,0)-(2,0); whichever copy isn't that is the rotated
+    // swing line (both happen to end up horizontal after a 90-degree turn, so `a.y != b.y` can't
+    // tell them apart here the way other tests in this file use it).
+    let still = lines.iter().find(|l| (l.a.x, l.a.y, l.b.x, l.b.y) == (0.0, 0.0, 2.0, 0.0)).expect("the un-rotated width line's copy");
+    let _ = still;
+    let swing = lines.iter().find(|l| (l.a.x, l.a.y, l.b.x, l.b.y) != (0.0, 0.0, 2.0, 0.0)).expect("the rotated swing line's copy");
+    assert!((swing.a.x - 0.0).abs() < 1e-9 && (swing.a.y - 2.0).abs() < 1e-9, "{swing:?}");
+    assert!((swing.b.x - -1.0).abs() < 1e-9 && (swing.b.y - 2.0).abs() < 1e-9, "{swing:?}");
+}

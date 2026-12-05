@@ -83,6 +83,27 @@ existing graph, multiple parameter/action graphs per block, independent AutoCAD 
 rebuilt installer. Rotation's own value set is still always written as "none" too (not touched
 this slice — same shape of gap, smaller scope, a reasonable next pick).
 
+## F3 further bounded update — 2026-12-05c (Rotation value-set depth)
+
+BPARAMETER's Rotation type now authors real value-set limits too (the same follow-up as Linear's
+own, just above): `minimum`/`maximum`/`increment`/`list` are given in degrees — matching every
+other angle this command line takes — and converted to radians before being stored
+(`crates/engine/src/cmd/blocks/bparam.rs`'s new `degrees_to_radians` helper), since `allowed()`
+(`dynblock/apply.rs`) clamps a typed Properties value against the stored set only after its own
+`to_radians()` conversion of that typed value. `RotationParam` gained a `values: ValueSet` field
+(`crates/doc/src/dynblock/author.rs`), with a doc comment on the unit convention so a future
+reader doesn't assume degrees. New test: a real DXF byte round trip confirming the stored radians
+(not the degrees given), then a typed Properties angle snapping to the nearest increment and
+actually rotating the selection by only that clamped amount (checked via the moved line's real
+coordinates). Verified: `cargo test -p cadcraft-doc -p cadcraft-engine` all green (1000+ tests),
+`cargo fmt --check`/`cargo clippy --all-targets -D warnings` clean, full `cargo xtask ci` (7/7
+stages) passed.
+
+Remaining F3 scope unchanged: persistent/draggable authoring graphics, editing an existing graph,
+multiple parameter/action graphs per block, independent AutoCAD compatibility, a rebuilt
+installer. No other parameter type's value set remains to extend (only Linear and Rotation ever
+carry one in this build's model — Point/Xy/Flip/Visibility don't).
+
 ## Current owner programme — 2026-12-03
 
 Owner now explicitly requires complex professional drafting followed by full end-to-end

@@ -131,6 +131,10 @@ pub struct RotationParam {
     /// The property name a reference's Properties palette shows ("Angle1").
     pub label: String,
     pub description: String,
+    /// Limits on the angle, in radians (`allowed()` in `dynblock/apply.rs` converts a typed
+    /// degrees value with `to_radians()` before clamping against this, so minimum/maximum/
+    /// increment here are already radians, not degrees). Defaults to no limits (a full turn).
+    pub values: ValueSet,
 }
 
 /// A Rotate action paired with the Rotation parameter: dragging the angle grip turns
@@ -375,9 +379,9 @@ fn xy_object(handle: Handle, owner: Handle, p: &XyParam) -> ForeignObject {
 }
 
 /// A Rotation parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `40`: a
-/// rotation parameter has only the one grip that turns the angle, no base grip), label and
-/// description in `AcDbBlockRotationParameter`, with no value-set limits (a full turn, as
-/// AutoCAD defaults it) — matching [`parameter_object`]'s own layout for the Linear case.
+/// rotation parameter has only the one grip that turns the angle, no base grip), label,
+/// description and value-set limits in `AcDbBlockRotationParameter` — matching
+/// [`parameter_object`]'s own layout for the Linear case.
 fn rotation_object(handle: Handle, owner: Handle, p: &RotationParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
@@ -395,12 +399,7 @@ fn rotation_object(handle: Handle, owner: Handle, p: &RotationParam) -> ForeignO
     tags.push(tag(100, "AcDbBlockRotationParameter"));
     tags.push(tag(305, p.label.clone()));
     tags.push(tag(306, p.description.clone()));
-    tags.push(tag(307, String::new())); // the value set's own unused description
-    tags.push(tag(96, "0")); // no minimum/maximum/increment/list
-    tags.push(tag(141, "0"));
-    tags.push(tag(142, "0"));
-    tags.push(tag(143, "0"));
-    tags.push(tag(175, "0"));
+    tags.extend(value_set_tags(&p.values));
     ForeignObject { handle, kind: "BLOCKROTATIONPARAMETER".into(), tags }
 }
 
@@ -1013,7 +1012,13 @@ mod tests {
         use super::super::GripPart;
         let (mut d, h1, h2, r) = fixture();
         // Base at the origin, end at (2,0): radius 2, starting angle 0.
-        let param = RotationParam { base: Vec3::ZERO, end: Vec3::new(2.0, 0.0, 0.0), label: "Angle1".into(), description: "Swing".into() };
+        let param = RotationParam {
+            base: Vec3::ZERO,
+            end: Vec3::new(2.0, 0.0, 0.0),
+            label: "Angle1".into(),
+            description: "Swing".into(),
+            values: ValueSet::default(),
+        };
         let action = RotateAction { selection: vec![h2], name: "Rotate1".into() };
         author_rotation_rotate(&mut d, "B", &param, Some(&action)).unwrap();
 
