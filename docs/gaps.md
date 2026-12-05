@@ -31,10 +31,33 @@ BCLOSE save prompt following another parameter-only edit. Native-saved DXF reope
 same parameter semantics; foreign object handles may be remapped. Private profile verified,
 normal app exit 0. Evidence: local `dist/verification-f3-2026-12-04/`.
 
-Still open: interactive action authoring, persistent/draggable authoring graphics, editing an
-existing graph, multiple parameter/action graphs, remaining type/value-set depth, independent
-AutoCAD compatibility, and a rebuilt installer. This bounded work does not close F3 or change
-whole-product parity.
+Still open: persistent/draggable authoring graphics, editing an existing graph, multiple
+parameter/action graphs, remaining type/value-set depth, independent AutoCAD compatibility, and a
+rebuilt installer. This bounded work does not close F3 or change whole-product parity.
+
+## F3 further bounded update — 2026-12-05
+
+Interactive action authoring extended past Stretch: BACTIONTOOL's canvas-driven machine now
+picks the right kind from the pending parameter — Move for Point/Xy, Rotate for Rotation, Flip
+for Flip (Linear keeps its own two-point Stretch frame; Linear+Scale and Visibility, which pairs
+with no action, remain JSON-only) — each a plain "Select objects", Enter-to-finish machine
+(`crates/engine/src/cmd/blocks/bparam.rs`'s new `SelectOnlyActionM`, mirroring `cmd::machines`'
+own `SelectRun` shape but authoring rather than running a registered command). A pickfirst
+selection finishes it at once, same as `SelectRun` already does. 4 new/rewritten tests in
+`crates/engine/tests/bactiontool_interactive.rs` (one per newly-interactive type, plus pickfirst
+and empty-selection refusal cases), each a real `Session`/`cmdline` drive, not a JSON shortcut,
+ending in an actual DXF byte round trip and (for the pre-existing Stretch case) a grip drag.
+Verified: `cargo test -p cadcraft-doc -p cadcraft-engine` all green (1000+ tests), `cargo fmt
+--check` and `cargo clippy -p cadcraft-doc -p cadcraft-engine --all-targets -- -D warnings` clean.
+
+Still open, unchanged in kind: persistent/draggable authoring graphics (the canvas still shows no
+parameter/action icons — authoring is still command-line/menu-tool driven, just with better
+canvas feedback for placement/selection than before), editing an existing graph, multiple
+parameter/action graphs per block, remaining type/value-set depth (min/max/increment/list),
+independent AutoCAD compatibility, a rebuilt installer. **Owner-set expectation**: this whole
+remaining scope was estimated at ~50-85h for the draggable-UI piece alone in earlier sessions
+(see the 2026-11-24/-27c/-28 entries below) — it is not closable in one further session; pick the
+next bounded slice from this list rather than re-attempting "close F3" as a single unit.
 
 ## Current owner programme — 2026-12-03
 

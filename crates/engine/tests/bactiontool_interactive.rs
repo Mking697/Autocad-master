@@ -127,28 +127,90 @@ fn hostile_frame_points_and_previews_cannot_advance_or_mutate_authoring() {
 }
 
 #[test]
-fn incompatible_pending_parameters_refuse_interactive_without_changing_json_defaults() {
-    for kind in ["point", "visibility", "rotation", "flip", "xy"] {
+fn visibility_has_no_paired_action_and_refuses_interactive_without_changing_json_defaults() {
+    let mut s = editor();
+    let h = swing(&s).hex();
+    s.execute(
+        "bparameter",
+        &json!({"type": "visibility", "at": [0, 0],
+        "controlled": [h], "states": [{"name": "On", "visible": [h]}, {"name": "Off", "visible": []}]}),
+    )
+    .unwrap();
+    let before = format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param);
+    let err = s.start("bactiontool").expect_err("Visibility pairs with no action");
+    assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
+    assert!(err.to_string().contains("Visibility"), "{err}");
+    assert!(s.running.is_none());
+    assert_eq!(format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param), before);
+}
+
+/// Window-select the swing line and confirm it with Enter, for a select-only action tool (no
+/// frame stage follows, unlike Stretch's own `select_swing` above).
+fn select_swing_only(s: &mut Session) {
+    s.cmdline("W 1.5,-0.5 2.5,1.5").unwrap();
+    assert_eq!(s.selection(), vec![swing(s)]);
+    s.cmdline("").unwrap();
+}
+
+/// Point/Xy/Rotation/Flip's action tools need only a selection (their own base point/reflection
+/// line already comes from the paired parameter): interactive BACTIONTOOL picks the right type
+/// from the pending parameter, prompts "Select objects", and Enter finishes at once — no frame.
+#[test]
+fn select_only_action_tools_pick_the_right_type_select_enter_and_save_round_trip() {
+    for (kind, expect_default) in [("point", "move"), ("xy", "move"), ("rotation", "rotate"), ("flip", "flip")] {
         let mut s = editor();
         let h = swing(&s).hex();
-        s.execute(
-            "bparameter",
-            &json!({"type": kind, "at": [0, 0], "base": [0, 0], "end": [2, 0],
-            "controlled": [h], "states": [{"name": "On", "visible": [h]}, {"name": "Off", "visible": []}]}),
-        )
-        .unwrap();
-        let before = format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param);
-        let err = s.start("bactiontool").expect_err("only Linear+Stretch interactive is supported");
-        assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
-        assert!(err.to_string().contains("Linear"), "{err}");
-        assert!(s.running.is_none());
-        assert_eq!(format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param), before);
-        if kind != "visibility" {
-            // Adding the Interactive factory must not alter the immediate JSON action defaults.
-            s.execute("bactiontool", &json!({"handles": [h]})).unwrap();
-            assert!(s.running.is_none());
-        }
+        s.execute("bparameter", &json!({"type": kind, "at": [0, 0], "base": [0, 0], "end": [2, 0]})).unwrap();
+        s.set_selection(Vec::new());
+        s.cmdline("BACTIONTOOL").expect("interactive select-only action tool starts");
+        assert!(s.current_prompt().unwrap().accept.select);
+        select_swing_only(&mut s);
+        assert!(s.running.is_none(), "Enter after a nonempty pick finishes at once (no frame stage)");
+        let be = s.state().unwrap().block_edit.clone().unwrap();
+        assert!(be.pending_action.is_some());
+        assert!(format!("{:?}", be.pending_action).to_ascii_lowercase().contains(expect_default));
+        assert!(s.selection().is_empty(), "picked objects don't stay selected after the action tool finishes");
+        assert!(s.state().unwrap().block_unsaved());
+        s.execute("bsave", &json!({})).unwrap();
+        s.execute("bclose", &json!({"save": false})).unwrap();
+        let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+        let d = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+        let graph = dynblock::dynamic_block(&d, "STRETCH").unwrap();
+        assert_eq!((graph.parameters.len(), graph.actions.len()), (1, 1), "{kind}");
+        assert_eq!(graph.actions[0].selection.len(), 1, "{kind}: only the picked object");
+        let _ = h; // kept for readability/clarity that `h` named the picked swing line's handle
     }
+}
+
+/// A pickfirst selection present before the action tool starts finishes it at once, the same way
+/// `SelectRun` (`cmd::machines`) already does for registered commands.
+#[test]
+fn pickfirst_selection_finishes_the_select_only_action_tool_without_a_prompt() {
+    let mut s = editor();
+    let h = swing(&s);
+    s.execute("bparameter", &json!({"type": "rotation", "base": [0, 0], "end": [2, 0]})).unwrap();
+    s.set_selection(vec![h]);
+    s.cmdline("BACTIONTOOL").unwrap();
+    assert!(s.running.is_none(), "pickfirst alone completes BACTIONTOOL (SelectPhase::begin's own behaviour)");
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_some());
+}
+
+#[test]
+fn empty_selection_on_a_select_only_action_tool_refuses_and_stays_available() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "flip", "base": [0, 0], "end": [0, 2]})).unwrap();
+    s.set_selection(Vec::new());
+    s.cmdline("BACTIONTOOL").unwrap();
+    // The engine echoes the interactive refusal rather than bubbling it out of cmdline (same
+    // shape StretchActionM's own `empty_selection_refuses_and_remains_available_for_real_selection`
+    // test above already relies on): the prompt stays up instead.
+    s.cmdline("").unwrap();
+    assert!(s.running.is_some(), "the prompt stays up for a real selection");
+    assert!(s.current_prompt().unwrap().accept.select);
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+    select_swing_only(&mut s);
+    assert!(s.running.is_none());
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_some());
 }
 
 #[test]

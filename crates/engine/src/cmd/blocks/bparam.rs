@@ -38,10 +38,16 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .enabled(has_parameter)
             .interactive(|s| {
                 let be = s.state()?.block_edit.as_ref().ok_or_else(|| bad("bactiontool", "The Block Editor is not open."))?;
-                if !matches!(be.pending_param, Some(PendingParam::Linear(_))) {
-                    return Err(bad("bactiontool", "Interactive Stretch requires a pending Linear parameter; use JSON for other parameter/action pairs."));
+                match be.pending_param {
+                    // Linear's only interactive action tool is Stretch (its own rubber-band
+                    // frame); pair it with Scale via JSON (`bactiontool {"type": "scale"}`).
+                    Some(PendingParam::Linear(_)) => Ok(Box::new(StretchActionM::default()) as Box<dyn Interactive>),
+                    Some(PendingParam::Point(_) | PendingParam::Xy(_)) => Ok(Box::new(SelectOnlyActionM::new("move"))),
+                    Some(PendingParam::Rotation(_)) => Ok(Box::new(SelectOnlyActionM::new("rotate"))),
+                    Some(PendingParam::Flip(_)) => Ok(Box::new(SelectOnlyActionM::new("flip"))),
+                    Some(PendingParam::Visibility(_)) => Err(bad("bactiontool", "A Visibility parameter pairs with no action.")),
+                    None => Err(bad("bactiontool", "Add a parameter first (BPARAMETER).")),
                 }
-                Ok(Box::new(StretchActionM::default()))
             }),
     ]
 }
@@ -172,6 +178,60 @@ impl Interactive for StretchActionM {
         match self.first {
             Some(a) if Self::valid_point(cursor) => vec![crate::cmd::helpers::lwpoly(crate::cmd::helpers::rect_vertices(a, cursor), true)],
             _ => Vec::new(),
+        }
+    }
+}
+
+/// Move/Rotate/Flip need only a selection (their base point/reflection line already comes from
+/// the paired parameter): "Select objects", Enter runs BACTIONTOOL on the picked set at once,
+/// mirroring `SelectRun`'s own shape (`cmd::machines`) but for a type this crate authors rather
+/// than a registered command id.
+struct SelectOnlyActionM {
+    kind: &'static str,
+    sel: crate::cmd::machines::SelectPhase,
+}
+
+impl SelectOnlyActionM {
+    fn new(kind: &'static str) -> Self {
+        SelectOnlyActionM { kind, sel: crate::cmd::machines::SelectPhase::default() }
+    }
+
+    fn finish(&self, s: &mut Session) -> Result<()> {
+        run_bactiontool(s, &json!({ "type": self.kind, "handles": self.sel.picked.iter().map(|h| h.hex()).collect::<Vec<_>>() }))?;
+        s.set_selection(Vec::new());
+        Ok(())
+    }
+}
+
+impl Interactive for SelectOnlyActionM {
+    fn name(&self) -> &'static str {
+        "BACTIONTOOL"
+    }
+
+    fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        self.sel = crate::cmd::machines::SelectPhase::begin(s);
+        if self.sel.done {
+            self.finish(s)?;
+            return Ok(Step::Done);
+        }
+        Ok(Step::Continue)
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        self.sel.prompt()
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match self.sel.feed(s, &i)? {
+            crate::cmd::machines::SelOutcome::More => Ok(Step::Continue),
+            crate::cmd::machines::SelOutcome::Empty => {
+                self.sel.done = false;
+                Err(bad("bactiontool", "Select at least one object for the action."))
+            }
+            crate::cmd::machines::SelOutcome::Done(_) => {
+                self.finish(s)?;
+                Ok(Step::Done)
+            }
         }
     }
 }
