@@ -6,7 +6,7 @@
 
 use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
-    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, RotateAction, RotationParam, ScaleAction, StretchAction, VisibilityParam,
+    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, RotateAction, RotationParam, ScaleAction, StretchAction, ValueSet, VisibilityParam,
     VisibilityStateDef, XyParam,
 };
 use cadcraft_geom::Vec2;
@@ -16,7 +16,7 @@ use super::bedit::editing;
 use crate::blockedit::{PendingAction, PendingParam};
 use crate::cmd::curves::handle_value;
 use crate::cmd::helpers::v3;
-use crate::cmd::{CommandSpec, bad, bool_or, point_req, points_param, str_param, targets};
+use crate::cmd::{CommandSpec, bad, bool_or, f64_or, point_req, points_param, str_param, targets};
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -25,7 +25,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Parameter", "Linear"])
             .alias(&["param"])
             .params(
-                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified) → {node}",
+                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified) → {node}",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
@@ -247,6 +247,45 @@ fn has_parameter(s: &Session) -> std::result::Result<(), String> {
     }
 }
 
+/// A Linear parameter's optional value-set limits: `minimum`/`maximum` (either alone enables that
+/// bound, flags 1/2), `increment` (> 0 enables flags 4), `list` (a nonempty array of numbers
+/// enables flags 8 and overrides the others, matching `ValueSet::is_list`'s own precedence in
+/// `dynblock/apply.rs::allowed`). Absent (the default) means no limits, same as a plain Linear
+/// parameter in AutoCAD.
+fn value_set_param(p: &Value) -> Result<ValueSet> {
+    let mut v = ValueSet::default();
+    if let Some(list) = p.get("list").and_then(Value::as_array) {
+        let nums: Vec<f64> = list
+            .iter()
+            .map(|x| x.as_f64().filter(|n| n.is_finite()))
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("bparameter", "`list` must be an array of finite numbers"))?;
+        if !nums.is_empty() {
+            v.flags |= 8;
+            v.list = nums;
+        }
+    }
+    if let Some(min) = p.get("minimum") {
+        v.minimum = min.as_f64().filter(|n| n.is_finite()).ok_or_else(|| bad("bparameter", "`minimum` must be a finite number"))?;
+        v.flags |= 1;
+    }
+    if let Some(max) = p.get("maximum") {
+        v.maximum = max.as_f64().filter(|n| n.is_finite()).ok_or_else(|| bad("bparameter", "`maximum` must be a finite number"))?;
+        v.flags |= 2;
+    }
+    if v.has_minimum() && v.has_maximum() && v.minimum > v.maximum {
+        return Err(bad("bparameter", "`minimum` must not be greater than `maximum`"));
+    }
+    let increment = f64_or(p, "increment", 0.0);
+    if increment > 0.0 {
+        v.increment = increment;
+        v.flags |= 4;
+    } else if p.get("increment").is_some() {
+        return Err(bad("bparameter", "`increment` must be a positive number"));
+    }
+    Ok(v)
+}
+
 fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "bparameter";
     let kind = str_param(p, "type").unwrap_or("linear");
@@ -262,6 +301,7 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
             label: str_param(p, "label").unwrap_or("Distance1").trim().to_string(),
             description: str_param(p, "description").unwrap_or("").to_string(),
             from_midpoint: bool_or(p, "fromMidpoint", false),
+            values: value_set_param(p)?,
         })
     } else if kind.eq_ignore_ascii_case("point") {
         let at = point_req(cmd, p, "at")?;

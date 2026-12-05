@@ -27,6 +27,8 @@ use cadcraft_geom::{Vec2, Vec3};
 use crate::foreign::ForeignObject;
 use crate::{Drawing, Handle, RawTag};
 
+use super::ValueSet;
+
 /// The parameter's graph id (this slice authors exactly one).
 const PARAM_NODE: i32 = 1;
 /// The action's graph id.
@@ -52,6 +54,11 @@ pub struct LinearParam {
     pub description: String,
     /// The value moves both points apart from their midpoint (`true`) or just the end point.
     pub from_midpoint: bool,
+    /// Limits on the distance (minimum/maximum/increment/an allowed-values list); `allowed()`
+    /// (`dynblock/apply.rs`) already clamps both a typed Properties value and a dragged grip to
+    /// this set when reading a parameter authored by another program, so authoring it here is
+    /// the only missing piece. Defaults to no limits, matching a plain AutoCAD Linear parameter.
+    pub values: ValueSet,
 }
 
 /// A Stretch action paired with the Linear parameter: dragging its end point moves `selection`'s
@@ -213,13 +220,24 @@ fn parameter_object(handle: Handle, owner: Handle, p: &LinearParam) -> ForeignOb
     tags.push(tag(100, "AcDbBlockLinearParameter"));
     tags.push(tag(305, p.label.clone()));
     tags.push(tag(306, p.description.clone()));
-    tags.push(tag(307, String::new())); // the value set's own unused description
-    tags.push(tag(96, "0")); // no minimum/maximum/increment/list
-    tags.push(tag(141, "0"));
-    tags.push(tag(142, "0"));
-    tags.push(tag(143, "0"));
-    tags.push(tag(175, "0"));
+    tags.extend(value_set_tags(&p.values));
     ForeignObject { handle, kind: "BLOCKLINEARPARAMETER".into(), tags }
+}
+
+/// A value set's own groups, after a parameter's label/description: an unused description (307),
+/// flags (96), minimum/maximum/increment (141-143), then the listed values (175 count, 144 each)
+/// — the exact layout `dynblock.rs`'s own reader (`value_set`) expects.
+fn value_set_tags(v: &ValueSet) -> Vec<RawTag> {
+    let mut tags = vec![
+        tag(307, String::new()),
+        tag(96, v.flags.to_string()),
+        tag(141, v.minimum.to_string()),
+        tag(142, v.maximum.to_string()),
+        tag(143, v.increment.to_string()),
+        tag(175, v.list.len().to_string()),
+    ];
+    tags.extend(v.list.iter().map(|x| tag(144, x.to_string())));
+    tags
 }
 
 fn stretch_object(handle: Handle, owner: Handle, a: &StretchAction) -> ForeignObject {
@@ -790,6 +808,7 @@ mod tests {
             label: "Distance1".into(),
             description: "Width".into(),
             from_midpoint: false,
+            values: ValueSet::default(),
         };
         let action = StretchAction { selection: vec![h2], frame: vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, 2.0)], name: "Stretch1".into() };
         author_linear_stretch(&mut d, "B", &param, Some(&action)).unwrap();
@@ -824,6 +843,7 @@ mod tests {
             label: "Distance1".into(),
             description: String::new(),
             from_midpoint: false,
+            values: ValueSet::default(),
         };
         let action = StretchAction { selection: vec![h2], frame: vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, 2.0)], name: "Stretch1".into() };
         author_linear_stretch(&mut d, "B", &param, Some(&action)).unwrap();
@@ -896,6 +916,7 @@ mod tests {
             label: "Distance1".into(),
             description: "Width".into(),
             from_midpoint: false,
+            values: ValueSet::default(),
         };
         let action = ScaleAction { selection: vec![h2], name: "Scale1".into() };
         author_linear_scale(&mut d, "B", &param, Some(&action)).unwrap();
@@ -935,6 +956,7 @@ mod tests {
             label: "Distance1".into(),
             description: String::new(),
             from_midpoint: false,
+            values: ValueSet::default(),
         };
         author_linear_stretch(&mut d, "B", &param, None).unwrap();
         let point = PointParam { at: Vec3::new(2.0, 0.0, 0.0), label: "Position1".into(), description: String::new() };

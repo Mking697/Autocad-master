@@ -463,3 +463,76 @@ fn bparameter_linear_bactiontool_scale_bsave_round_trips_through_dxf_and_setting
     assert!((scaled.a.x - 4.0).abs() < 1e-9 && (scaled.a.y - 0.0).abs() < 1e-9, "{scaled:?}");
     assert!((scaled.b.x - 4.0).abs() < 1e-9 && (scaled.b.y - 2.0).abs() < 1e-9, "{scaled:?}");
 }
+
+/// BPARAMETER's Linear value-set limits (`docs/gaps.md`'s F3 follow-up): `minimum`/`maximum`/
+/// `increment` round-trip through DXF and actually clamp a typed Properties value, via the
+/// `allowed()` helper (`dynblock/apply.rs`) this slice's reader/apply code already had wired up
+/// for a parameter authored by another program — only authoring a nonzero value set was missing.
+#[test]
+fn bparameter_linear_value_set_round_trips_through_dxf_and_clamps_a_typed_distance() {
+    let (mut s, reference, swing_in_block) = door_block();
+    let _ = swing_in_block;
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    s.execute(
+        "bparameter",
+        &json!({ "type": "linear", "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width", "minimum": 1.0, "maximum": 10.0, "increment": 2.0 }),
+    )
+    .unwrap();
+    s.execute("bactiontool", &json!({ "type": "stretch", "handles": [swing_in_editor.hex()], "frame": [[1.0, -1.0], [3.0, 2.0]] })).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    let p = &m.parameters[0];
+    let dynblock::ParameterKind::Linear { values, .. } = &p.kind else { panic!("{p:?}") };
+    assert_eq!((values.has_minimum(), values.has_maximum(), values.has_increment(), values.is_list()), (true, true, true, false));
+    assert_eq!((values.minimum, values.maximum, values.increment), (1.0, 10.0, 2.0));
+
+    // 7 isn't a multiple of 2 from the minimum (1, 3, 5, 7, 9 actually are — pick 7.9, which
+    // isn't): `allowed()` snaps it to the nearest increment from 1, i.e. 7.
+    dynblock::set_property(&mut reopened, reference, "Width", "7.9").unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let b = reopened.block(&ins.block).unwrap();
+    let lines: Vec<Line> = b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { Some(l.clone()) } else { None }).collect();
+    let swing = lines.iter().find(|l| l.a.y != l.b.y).expect("the stretched swing line's copy");
+    assert_eq!((swing.a.x, swing.b.x), (7.0, 7.0), "{swing:?}");
+
+    // Above the maximum clamps into range (`allowed()`'s own behaviour), rather than refusing.
+    dynblock::set_property(&mut reopened, reference, "Width", "20").unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let b = reopened.block(&ins.block).unwrap();
+    let lines: Vec<Line> = b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { Some(l.clone()) } else { None }).collect();
+    let swing = lines.iter().find(|l| l.a.y != l.b.y).expect("the stretched swing line's copy");
+    assert_eq!((swing.a.x, swing.b.x), (10.0, 10.0), "clamped to the maximum of 10: {swing:?}");
+}
+
+/// A malformed value set (`minimum` above `maximum`, a non-finite bound, a non-positive
+/// increment, or a non-numeric list entry) refuses BPARAMETER outright, changing nothing — the
+/// same defensive shape every other `bparameter`/`bactiontool` input validation already has.
+#[test]
+fn hostile_value_set_params_refuse_bparameter_without_changing_pending_authoring() {
+    let mut s = Session::new();
+    let h = s.execute("line", &json!({ "points": [[0.0, 0.0], [2.0, 0.0]] })).unwrap()["handles"][0].as_str().unwrap().to_string();
+    s.execute("block", &json!({ "name": "V", "base": [0.0, 0.0], "handles": [h], "keep": "retain" })).unwrap();
+    s.execute("bedit", &json!({ "name": "V" })).unwrap();
+    for bad in [
+        json!({ "type": "linear", "base": [0, 0], "end": [2, 0], "minimum": 5, "maximum": 1 }),
+        json!({ "type": "linear", "base": [0, 0], "end": [2, 0], "minimum": f64::NAN }),
+        json!({ "type": "linear", "base": [0, 0], "end": [2, 0], "increment": -1 }),
+        json!({ "type": "linear", "base": [0, 0], "end": [2, 0], "list": [1, "x", 3] }),
+    ] {
+        let err = s.execute("bparameter", &bad).expect_err("malformed value set");
+        assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)), "{err}");
+        assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_param.is_none());
+    }
+    // A valid list still works afterwards: the earlier refusals didn't corrupt any shared state.
+    s.execute("bparameter", &json!({ "type": "linear", "base": [0, 0], "end": [2, 0], "list": [1.0, 3.0, 5.0] })).unwrap();
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_param.is_some());
+}

@@ -59,6 +59,30 @@ remaining scope was estimated at ~50-85h for the draggable-UI piece alone in ear
 (see the 2026-11-24/-27c/-28 entries below) — it is not closable in one further session; pick the
 next bounded slice from this list rather than re-attempting "close F3" as a single unit.
 
+## F3 further bounded update — 2026-12-05b (Linear value-set depth)
+
+BPARAMETER's Linear type now authors real value-set limits instead of always writing "none":
+`minimum`/`maximum` (either alone, or both), `increment` (> 0), and `list` (a nonempty array,
+which takes precedence, matching `ValueSet::is_list`'s own precedence in `dynblock/apply.rs`'s
+pre-existing `allowed()` helper). The reader and apply code (`set_property`/`drag_grip`'s clamping
+via `allowed()`) already fully supported this for a parameter authored by another program —
+authoring a nonzero value set here was the only missing piece
+(`crates/doc/src/dynblock/author.rs`'s new `LinearParam::values` field and `value_set_tags`
+writer; `crates/engine/src/cmd/blocks/bparam.rs`'s new `value_set_param` parser, with validation:
+minimum ≤ maximum, finite bounds, a positive increment, a numeric list). 2 new tests in
+`crates/engine/tests/bparameter_bactiontool.rs`: a real DXF byte round trip proving the limits
+read back correctly and a typed Properties value actually clamps/snaps to them (confirmed via
+the moved swing line's real coordinates, not just the stored number), and a hostile-input test
+(malformed minimum/maximum/increment/list each refuse BPARAMETER without touching pending
+authoring, then a valid call afterwards still works). Verified: `cargo test -p cadcraft-doc -p
+cadcraft-engine` all green (1000+ tests), `cargo fmt --check`/`cargo clippy --all-targets -D
+warnings` clean, full `cargo xtask ci` (7/7 stages) passed.
+
+Still open, unchanged from the note above: persistent/draggable authoring graphics, editing an
+existing graph, multiple parameter/action graphs per block, independent AutoCAD compatibility, a
+rebuilt installer. Rotation's own value set is still always written as "none" too (not touched
+this slice — same shape of gap, smaller scope, a reasonable next pick).
+
 ## Current owner programme — 2026-12-03
 
 Owner now explicitly requires complex professional drafting followed by full end-to-end
