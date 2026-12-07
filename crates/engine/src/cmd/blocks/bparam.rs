@@ -1,8 +1,8 @@
 //! BPARAMETER and BACTIONTOOL: author one parameter and its paired action into the block being
-//! edited (BEDIT). Linear placement also has an interactive two-point rubber-band preview;
-//! the other parameter types and all paired actions use JSON authoring. No draggable graph
-//! editor is provided. BSAVE/BSAVEAS regenerate the block's dynamic-block data from what is
-//! stored here (`cadcraft_doc::dynblock::author_*`), since nothing else keeps it between saves.
+//! edited (BEDIT). Linear placement and paired-action selection have interactive prompt
+//! machines; JSON calls run immediately. Saved-graph parameter and action fields
+//! are edited in place without graph regeneration. Fresh pending authoring is written on
+//! BSAVE/BSAVEAS (`cadcraft_doc::dynblock::author_*`). No draggable graph editor is provided.
 
 use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
@@ -33,14 +33,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
             .params(
-                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\")} → {node}",
+                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\")}; saved-action edit: {node: integer, base?: [x,y,z?], handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, frames or vertex restrictions; native base-point modes are not modeled) → {node}",
             )
             .enabled(has_parameter)
             .interactive(|s| {
                 let be = s.state()?.block_edit.as_ref().ok_or_else(|| bad("bactiontool", "The Block Editor is not open."))?;
                 match be.pending_param {
-                    // Linear's only interactive action tool is Stretch (its own rubber-band
-                    // frame); pair it with Scale via JSON (`bactiontool {"type": "scale"}`).
+                    // Linear defaults to Stretch; its first-frame prompt also offers Scale.
                     Some(PendingParam::Linear(_)) => Ok(Box::new(StretchActionM::default()) as Box<dyn Interactive>),
                     Some(PendingParam::Point(_) | PendingParam::Xy(_)) => Ok(Box::new(SelectOnlyActionM::new("move"))),
                     Some(PendingParam::Rotation(_)) => Ok(Box::new(SelectOnlyActionM::new("rotate"))),
@@ -133,7 +132,7 @@ impl Interactive for StretchActionM {
             return self.sel.prompt();
         }
         match self.first {
-            None => Prompt::new("Specify first corner of Stretch frame", Accept::POINT),
+            None => Prompt::new("Specify first corner of Stretch frame", Accept::POINT).kw(&["Scale"]),
             Some(a) => Prompt::new("Specify opposite corner of Stretch frame", Accept::POINT).corner(a),
         }
     }
@@ -149,6 +148,11 @@ impl Interactive for StretchActionM {
             };
         }
         match i {
+            Input::Keyword(keyword) if self.first.is_none() && keyword.eq_ignore_ascii_case("Scale") => {
+                run_bactiontool(s, &json!({"type":"scale", "handles":self.sel.picked.iter().map(|h| h.hex()).collect::<Vec<_>>()}))?;
+                s.set_selection(Vec::new());
+                Ok(Step::Done)
+            }
             Input::Enter | Input::Cancel => Ok(Step::Cancel),
             Input::Point(b) if Self::valid_point(b) => match self.first {
                 None => {
@@ -236,13 +240,20 @@ impl Interactive for SelectOnlyActionM {
     }
 }
 
-/// BACTIONTOOL needs a parameter added first in this session (BPARAMETER): this slice pairs one
-/// action with the one parameter it authors.
+/// BACTIONTOOL needs either pending parameter authoring or saved actions to edit. The
+/// interactive factory still requires a pending parameter; saved-action edits use JSON nodes.
 fn has_parameter(s: &Session) -> std::result::Result<(), String> {
     editing(s)?;
     match s.state() {
-        Ok(st) if st.block_edit.as_ref().is_some_and(|b| b.pending_param.is_some()) => Ok(()),
-        Ok(_) => Err("Add a parameter first (BPARAMETER).".into()),
+        Ok(st) => {
+            let be = st.block_edit.as_ref().ok_or("The Block Editor is not open.")?;
+            let block = if be.current { "*Model_Space" } else { &be.name };
+            if be.pending_param.is_some() || cadcraft_doc::dynblock::dynamic_block(&st.doc, block).is_some_and(|g| !g.actions.is_empty()) {
+                Ok(())
+            } else {
+                Err("Add a parameter first (BPARAMETER).".into())
+            }
+        }
         Err(e) => Err(e.to_string()),
     }
 }
@@ -493,8 +504,56 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "node": 1 }))
 }
 
-fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
+fn edit_existing_action(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "bactiontool";
+    let fields = p.as_object().ok_or_else(|| bad(cmd, "Requires an object."))?;
+    if fields.keys().any(|key| !matches!(key.as_str(), "node" | "handles" | "handle" | "base")) {
+        return Err(bad(cmd, "Saved-action edits support only node, handles/handle and base; other structural edits are not available yet."));
+    }
+    let node = p.get("node").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad(cmd, "`node` must be an i32 integer."))?;
+    let base = p
+        .get("base")
+        .map(|value| -> Result<cadcraft_geom::Vec3> {
+            let invalid = || bad(cmd, "`base` must be [x,y] or [x,y,z] with finite coordinates.");
+            let coordinates = value.as_array().filter(|a| matches!(a.len(), 2 | 3)).ok_or_else(invalid)?;
+            let number = |i: usize| coordinates.get(i).and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(invalid);
+            Ok(cadcraft_geom::Vec3::new(number(0)?, number(1)?, if coordinates.len() == 3 { number(2)? } else { 0.0 }))
+        })
+        .transpose()?;
+    // A base-only request must never adopt the UI selection, including an empty one.
+    let selection = if base.is_none() || p.get("handles").is_some() || p.get("handle").is_some() {
+        if p.get("handles").and_then(Value::as_array).is_some_and(|a| a.len() > 10_000) {
+            return Err(bad(cmd, "Select between 1 and 10000 block entities."));
+        }
+        Some(targets(s, p)?)
+    } else {
+        None
+    };
+    let st = s.state()?;
+    let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    if be.pending_param.is_some() || be.pending_action.is_some() {
+        return Err(bad(cmd, "Close and reopen the Block Editor before editing a saved graph with pending authoring."));
+    }
+    let block = if be.current { "*Model_Space" } else { &be.name };
+    let edited =
+        cadcraft_doc::dynblock::edited_action_fields(&st.doc, block, node, selection.as_deref(), base, &st.doc.model).map_err(|e| bad(cmd, e))?;
+    let index = st.doc.foreign.objects.iter().position(|o| o.handle == edited.handle).ok_or_else(|| bad(cmd, "Action object not found."))?;
+    if st.doc.foreign.objects.get(index) != Some(&edited) {
+        let foreign = std::sync::Arc::make_mut(&mut s.doc_mut()?.foreign);
+        let destination = foreign.objects.get_mut(index).ok_or_else(|| bad(cmd, "Action object not found."))?;
+        *destination = edited;
+    }
+    Ok(json!({"node":node}))
+}
+
+fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("node").is_some() {
+        return edit_existing_action(s, p);
+    }
+    let cmd = "bactiontool";
+    if !s.state()?.block_edit.as_ref().is_some_and(|be| be.pending_param.is_some()) {
+        return Err(bad(cmd, "Add a parameter first (BPARAMETER); use node to edit a saved action."));
+    }
     // Default the action type to match the pending parameter, as AutoCAD's Action Tool palette
     // only offers compatible actions for the parameter being edited.
     let default_kind = match s.state().ok().and_then(|st| st.block_edit.as_ref()).and_then(|b| b.pending_param.as_ref()) {

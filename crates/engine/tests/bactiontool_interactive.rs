@@ -235,6 +235,75 @@ fn degenerate_frame_reprompts_without_replacing_saved_action() {
 }
 
 #[test]
+fn interactive_scale_choice_saves_and_regenerates_only_the_selected_geometry() {
+    let mut s = editor();
+    s.cmdline("BACTIONTOOL").unwrap();
+    select_swing(&mut s);
+    s.cmdline("Scale").unwrap();
+    assert!(s.running.is_none(), "Scale should finish after selection, without Stretch frame picks");
+    assert!(s.selection().is_empty());
+    s.cmdline("BSAVE").unwrap();
+    s.cmdline("BCLOSE").unwrap();
+    let mut d = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc().unwrap()).as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "STRETCH").unwrap();
+    assert_eq!(graph.actions[0].name, "Scale1");
+    assert!(matches!(graph.actions[0].kind, dynblock::ActionKind::Scale { .. }));
+    let reference = d.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    dynblock::set_property(&mut d, reference, "Distance1", "4").unwrap();
+    let EntityKind::Insert(ins) = &d.entity(reference).unwrap().kind else { panic!("insert") };
+    let lines: Vec<_> = d
+        .block(&ins.block)
+        .unwrap()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some((l.a.x, l.a.y, l.b.x, l.b.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.contains(&(0.0, 0.0, 2.0, 0.0)), "unselected line stays still: {lines:?}");
+    assert!(lines.contains(&(4.0, 0.0, 4.0, 2.0)), "selected line scales about the parameter base: {lines:?}");
+}
+
+#[test]
+fn interactive_scale_keyword_accepts_case_and_shortcut_with_pickfirst() {
+    for keyword in ["Scale", "scale", "s", "S"] {
+        let mut s = editor();
+        s.set_selection(vec![swing(&s)]);
+        s.start("bactiontool").unwrap();
+        assert_eq!(s.current_prompt().unwrap().match_keyword(keyword).as_deref(), Some("Scale"));
+        assert!(s.preview(Vec2::new(3.0, 2.0)).is_empty());
+        s.cmdline(keyword).unwrap();
+        assert!(s.running.is_none(), "{keyword}");
+        assert!(s.selection().is_empty());
+        s.execute("bsave", &json!({})).unwrap();
+        s.execute("bclose", &json!({"save":false})).unwrap();
+        let reopened = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc().unwrap()).as_bytes()).unwrap();
+        let graph = dynblock::dynamic_block(&reopened, "STRETCH").unwrap();
+        assert!(matches!(graph.actions[0].kind, dynblock::ActionKind::Scale { .. }));
+        assert_eq!(graph.actions[0].selection.len(), 1);
+    }
+}
+
+#[test]
+fn scale_choice_is_unavailable_after_the_first_stretch_corner() {
+    let mut s = editor();
+    s.execute("bactiontool", &json!({"type":"scale", "handle":swing(&s).hex()})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    let before = format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_action);
+    s.set_selection(vec![swing(&s)]);
+    s.start("bactiontool").unwrap();
+    s.cmdline("1,-1").unwrap();
+    let prompt = s.current_prompt().unwrap();
+    assert!(prompt.match_keyword("Scale").is_none());
+    s.cmdline("Scale").unwrap();
+    assert_eq!(s.current_prompt(), Some(prompt));
+    assert_eq!(format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_action), before);
+    assert!(!s.state().unwrap().block_unsaved());
+    s.cancel();
+}
+
+#[test]
 fn real_window_selection_frame_preview_save_reopen_and_grip_affect_only_selected_line() {
     let mut s = editor();
     s.cmdline("BACTIONTOOL").expect("interactive BACTIONTOOL starts without JSON frame");

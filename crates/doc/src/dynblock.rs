@@ -23,7 +23,7 @@ mod apply;
 mod author;
 mod edit;
 mod grips;
-pub use edit::edited_parameter_fields;
+pub use edit::{edited_action_fields, edited_action_selection, edited_parameter_fields};
 mod reference;
 pub use apply::{drag_grip, set_property};
 pub use author::{

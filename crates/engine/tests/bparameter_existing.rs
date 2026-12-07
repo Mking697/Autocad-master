@@ -43,6 +43,39 @@ fn editor_for(kind: &str) -> Session {
 }
 
 #[test]
+fn saved_parameter_geometry_refuses_unreadable_coordinate_order() {
+    for kind in ["linear", "rotation", "point", "flip"] {
+        for damage in ["reordered XY", "nonadjacent Z", "end before base"] {
+            if kind == "point" && damage == "end before base" {
+                continue;
+            }
+            let mut s = editor_for(kind);
+            let parameter = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap().parameters[0].handle;
+            let foreign = Arc::make_mut(&mut s.doc_mut().unwrap().foreign);
+            let object = foreign.objects.iter_mut().find(|o| o.handle == parameter).unwrap();
+            let x = object.tags.iter().position(|t| t.code == 1010).unwrap();
+            let y = object.tags.iter().position(|t| t.code == 1020).unwrap();
+            let z = object.tags.iter().position(|t| t.code == 1030).unwrap();
+            match damage {
+                "reordered XY" => object.tags.swap(x, y),
+                "nonadjacent Z" => object.tags.insert(z, RawTag { code: 999, value: "opaque gap".into() }),
+                "end before base" => {
+                    let end = object.tags.iter().position(|t| t.code == 1011).unwrap();
+                    let end_tags: Vec<_> = object.tags.drain(end..end + 3).collect();
+                    object.tags.splice(x..x, end_tags);
+                }
+                _ => panic!("fixture"),
+            }
+            let before = s.state().unwrap().doc.clone();
+            let request = if kind == "point" { json!({"node":1,"at":[8,9,6]}) } else { json!({"node":1,"base":[8,9,6],"end":[12,13,6]}) };
+            let error = s.execute("bparameter", &request).unwrap_err();
+            assert!(!matches!(error, EngineError::Internal(..)), "{kind}, {damage}: {error}");
+            assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "{kind}, {damage}");
+        }
+    }
+}
+
+#[test]
 fn existing_parameter_metadata_edit_preserves_raw_graph_and_round_trips() {
     let mut s = reopened_editor();
     let graph = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap();

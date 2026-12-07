@@ -1,4 +1,4 @@
-//! Lossless, targeted edits to existing parameter metadata and definition geometry. Never
+//! Lossless, targeted edits to existing parameter and action fields. Never
 //! regenerate an imported graph: every edit changes only the specific tags it was asked to
 //! change, inside the one subclass that owns them, leaving every other tag, handle, connection
 //! and dictionary byte-identical.
@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use cadcraft_geom::Vec3;
 
 use crate::foreign::ForeignObject;
-use crate::{Drawing, Handle, RawTag};
+use crate::{Drawing, EntityStore, Handle, RawTag};
 
 use super::ParameterKind;
 
@@ -123,10 +123,32 @@ fn overwrite_coordinate(object: &mut ForeignObject, start: usize, end: usize, co
     Ok(())
 }
 
+/// Validate the layout consumed by the forward-only point reader without reordering tags.
+/// X must precede Y; when Z exists it must immediately follow Y. Return the point's bounds
+/// so a two-point subclass can also require base-before-end ordering.
+fn point_layout(object: &ForeignObject, start: usize, end: usize, code: i32) -> Result<(usize, usize), String> {
+    let locate = |wanted| -> Result<Option<usize>, String> {
+        let mut fields = object.tags.iter().enumerate().take(end).skip(start).filter(|(_, t)| t.code == wanted);
+        let first = fields.next().map(|(at, _)| at);
+        if fields.next().is_some() {
+            return Err("Ambiguous field.".into());
+        }
+        Ok(first)
+    };
+    let x = locate(code)?.ok_or("Missing field; refusing a structural rewrite.")?;
+    let y = locate(code + 10)?.ok_or("Missing field; refusing a structural rewrite.")?;
+    let z = locate(code + 20)?;
+    if x >= y || z.is_some_and(|at| Some(at) != y.checked_add(1)) {
+        return Err("Stored point ordering cannot be read faithfully; refusing a structural rewrite.".into());
+    }
+    Ok((x, z.unwrap_or(y)))
+}
+
 /// A point written as `code`/`code+10`/`code+20` (matching `author.rs`'s own point layout): Z
 /// is only overwritten when the file already has that tag (never added), so a point with no
 /// stored Z and a requested Z of exactly 0 is a silent no-op, not a refusal.
 fn overwrite_point(object: &mut ForeignObject, start: usize, end: usize, code: i32, p: Vec3) -> Result<(), String> {
+    point_layout(object, start, end, code)?;
     overwrite_coordinate(object, start, end, code, p.x)?;
     overwrite_coordinate(object, start, end, code + 10, p.y)?;
     let has_z = object.tags.iter().take(end).skip(start).any(|t| t.code == code + 20);
@@ -202,6 +224,13 @@ fn apply_geometry(
     }
     let subclass = if two_point { "AcDbBlock2PtParameter" } else { "AcDbBlock1PtParameter" };
     let (start, end_idx) = subclass_bounds(object, subclass)?;
+    if two_point {
+        let (_, base_end) = point_layout(object, start, end_idx, 1010)?;
+        let (end_start, _) = point_layout(object, start, end_idx, 1011)?;
+        if base_end >= end_start {
+            return Err("Stored base/end ordering cannot be read faithfully; refusing a structural rewrite.".into());
+        }
+    }
     if let Some(base) = base {
         overwrite_point(object, start, end_idx, 1010, base)?;
     }
@@ -292,4 +321,105 @@ pub fn edited_parameter_fields(
         apply_value_set(&parameter, &mut object, values)?;
     }
     Ok(object)
+}
+
+/// Replace only a saved action's count-prefixed selection. `entities` is the owning block's
+/// live entity store (the Block Editor's model while editing), never the host drawing's
+/// selection. Parameters, connection data, action geometry and opaque subclasses stay exact.
+/// Only the common AcDbBlockAction layout written by this build is admitted.
+pub fn edited_action_selection(d: &Drawing, block: &str, node: i32, selection: &[Handle], entities: &EntityStore) -> Result<ForeignObject, String> {
+    edited_action_fields(d, block, node, Some(selection), None, entities)
+}
+
+/// Prepare optional selection and CURRENT fixed-pivot edits on one owned clone. Base edits
+/// admit only Rotate/Scale and touch only 1011/1021/1031 in AcDbBlockActionWithBasePt;
+/// 1012/1022/1032, 280, connections and all opaque data have no inferred semantics here.
+/// An omitted selection stays untouched, independent of the editor's current selection.
+pub fn edited_action_fields(
+    d: &Drawing,
+    block: &str,
+    node: i32,
+    selection: Option<&[Handle]>,
+    base: Option<Vec3>,
+    entities: &EntityStore,
+) -> Result<ForeignObject, String> {
+    if selection.is_none() && base.is_none() {
+        return Err("Specify a field to edit.".into());
+    }
+    validate_graph_identity(d, block)?;
+    let graph = super::dynamic_block(d, block).ok_or("No readable dynamic-block graph in this block.")?;
+    let action = graph.actions.iter().find(|a| a.node == node).ok_or("Action node not found.")?;
+    let mut object = d.foreign.objects.iter().find(|o| o.handle == action.handle).ok_or("Action object not found.")?.clone();
+    if let Some(selection) = selection {
+        apply_action_selection(action, &mut object, selection, entities)?;
+    }
+    if let Some(base) = base {
+        if !matches!(action.kind, super::ActionKind::Rotate { .. } | super::ActionKind::Scale { .. }) {
+            return Err("Base-point editing is available for Rotate and Scale actions only.".into());
+        }
+        if !base.x.is_finite() || !base.y.is_finite() || !base.z.is_finite() {
+            return Err("Base point must be finite.".into());
+        }
+        let (start, end) = subclass_bounds(&object, "AcDbBlockActionWithBasePt")?;
+        // Unlike tolerant reading, admission requires all three unique, finite stored fields.
+        for code in [1011, 1021, 1031] {
+            let mut fields = object.tags.iter().take(end).skip(start).filter(|t| t.code == code);
+            let field = fields.next().ok_or("Missing base-point field.")?;
+            if fields.next().is_some() {
+                return Err("Ambiguous base-point field.".into());
+            }
+            if !field.value.trim().parse::<f64>().is_ok_and(f64::is_finite) {
+                return Err("Invalid base-point field.".into());
+            }
+        }
+        point_layout(&object, start, end, 1011)?;
+        overwrite_coordinate(&mut object, start, end, 1011, base.x)?;
+        overwrite_coordinate(&mut object, start, end, 1021, base.y)?;
+        overwrite_coordinate(&mut object, start, end, 1031, base.z)?;
+    }
+    Ok(object)
+}
+
+fn apply_action_selection(action: &super::Action, object: &mut ForeignObject, selection: &[Handle], entities: &EntityStore) -> Result<(), String> {
+    if selection.is_empty() || selection.len() > super::MAX_NODES {
+        return Err("Select between 1 and 10000 block entities.".into());
+    }
+    let mut seen = HashSet::new();
+    for handle in selection {
+        if !seen.insert(*handle) || entities.get(*handle).is_none() {
+            return Err("Selection must contain distinct entities in the edited block.".into());
+        }
+    }
+    if !matches!(
+        action.kind,
+        super::ActionKind::Stretch { .. }
+            | super::ActionKind::Move { .. }
+            | super::ActionKind::Rotate { .. }
+            | super::ActionKind::Scale { .. }
+            | super::ActionKind::Flip
+    ) {
+        return Err("Selection editing is available for Stretch, Move, Rotate, Scale and Flip actions only.".into());
+    }
+    let (start, end) = subclass_bounds(object, "AcDbBlockAction")?;
+    let tags = object.tags.get(start..end).ok_or("Missing action fields.")?;
+    // Validate the raw count independently of the tolerant reader's capped/default count.
+    let count = tags.get(1).filter(|t| t.code == 71).and_then(|t| t.value.trim().parse::<usize>().ok()).ok_or("Invalid action selection count.")?;
+    if count > super::MAX_NODES {
+        return Err("Action selection exceeds the edit limit.".into());
+    }
+    let expected = [70, 71].into_iter().chain(std::iter::repeat_n(330, count)).chain([1010, 1020, 1030]);
+    if !tags.iter().map(|t| t.code).eq(expected) || action.selection.len() != count {
+        return Err("The stored action selection isn't in a form this editor can safely rewrite.".into());
+    }
+    if action.selection == selection {
+        return Ok(());
+    }
+    // Preserve the count's original spelling too when only the selected handles change.
+    let mut count_tag = tags.get(1).ok_or("Missing action selection count.")?.clone();
+    if count != selection.len() {
+        count_tag.value = selection.len().to_string();
+    }
+    let replacement = std::iter::once(count_tag).chain(selection.iter().map(|h| RawTag { code: 330, value: h.hex() }));
+    object.tags.splice(start + 1..start + 2 + count, replacement);
+    Ok(())
 }
