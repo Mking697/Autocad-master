@@ -360,6 +360,13 @@ fn edit_loops(h: &mut Hatch, added: &[HatchLoop], removed: &[usize]) -> Result<(
     Ok(())
 }
 
+/// What to recreate a hatch's boundary loops as.
+#[derive(Clone, Copy, PartialEq)]
+enum RecreateKind {
+    Polyline,
+    Region,
+}
+
 pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p)?;
     let hs = hatches(s, p)?;
@@ -373,14 +380,12 @@ pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(t) => Some(OriginMode::parse(t).ok_or_else(|| bad("hatchedit", "unknown `originMode`"))?),
         None => None,
     };
-    let recreate = match p.get("recreate") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) => true,
-        Some(Value::String(t)) if t.eq_ignore_ascii_case("polyline") => true,
-        Some(Value::String(t)) if t.eq_ignore_ascii_case("region") => {
-            return Err(bad("hatchedit", "region boundaries are not available yet; use \"polyline\""));
-        }
-        Some(_) => return Err(bad("hatchedit", "`recreate` is \"polyline\"")),
+    let recreate: Option<RecreateKind> = match p.get("recreate") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(RecreateKind::Polyline),
+        Some(Value::String(t)) if t.eq_ignore_ascii_case("polyline") => Some(RecreateKind::Polyline),
+        Some(Value::String(t)) if t.eq_ignore_ascii_case("region") => Some(RecreateKind::Region),
+        Some(_) => return Err(bad("hatchedit", "`recreate` is \"polyline\" or \"region\"")),
     };
     let grad = gradient_edit(p)?;
     if grad.is_some() && str_param(p, "pattern").map(|v| v.trim().to_ascii_uppercase()).is_some_and(|v| !v.is_empty() && v != "SOLID") {
@@ -442,10 +447,14 @@ pub(super) fn run_hatchedit(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => {}
         }
-        if recreate {
+        if let Some(kind) = recreate {
             let mut new = Vec::new();
             for l in &h.loops {
-                new.push(s.add_entity(lwpoly(l.vertices.clone(), true))?);
+                let ent = match kind {
+                    RecreateKind::Polyline => lwpoly(l.vertices.clone(), true),
+                    RecreateKind::Region => EntityKind::Region(cadcraft_doc::Region::from_loop(l.vertices.clone())),
+                };
+                new.push(s.add_entity(ent)?);
             }
             if associate {
                 for (l, n) in h.loops.iter_mut().zip(&new) {

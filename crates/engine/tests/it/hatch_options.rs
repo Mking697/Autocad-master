@@ -310,7 +310,7 @@ fn dash_hatchedit_adds_and_removes_boundaries() {
 }
 
 #[test]
-fn hatchedit_refuses_unknown_patterns_and_region_boundaries() {
+fn hatchedit_refuses_unknown_patterns_and_recreates_region_boundaries() {
     let mut s = Session::new();
     let r = rect(&mut s, [0.0, 0.0], [4.0, 2.0]);
     let h = handle(&s.execute("hatch", &json!({ "handles": [r] })).unwrap());
@@ -321,8 +321,16 @@ fn hatchedit_refuses_unknown_patterns_and_region_boundaries() {
     s.execute("hatchedit", &json!({ "handles": [h.clone()], "pattern": before.to_lowercase() })).unwrap();
     s.execute("hatchedit", &json!({ "handles": [h.clone()], "pattern": "solid" })).unwrap();
     assert!(hatch(&s, &h).solid);
-    // Region boundaries need REGION objects; the hatch is left as it was.
-    assert!(s.execute("hatchedit", &json!({ "handles": [h], "recreate": "region" })).is_err());
+    // An unknown `recreate` value is still refused.
+    assert!(s.execute("hatchedit", &json!({ "handles": [h.clone()], "recreate": "triangle" })).is_err());
+    // Region boundaries: recreates each loop as a real REGION object (not a polyline), and
+    // associating links the hatch to it.
+    let v = s.execute("hatchedit", &json!({ "handles": [h.clone()], "recreate": "region", "associate": true })).unwrap();
+    let region = v["handles"][0].as_str().unwrap().to_string();
+    let rh = Handle::parse_hex(&region).unwrap();
+    assert!(matches!(s.doc().unwrap().entity(rh).unwrap().kind, EntityKind::Region(_)), "expected a REGION object");
+    assert!(hatch(&s, &h).associative);
+    assert_eq!(hatch(&s, &h).loops[0].sources, vec![rh]);
 }
 
 #[test]

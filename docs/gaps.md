@@ -47,6 +47,29 @@ This supersedes `plan/2d-full-parity-plan.md`'s 2D-only scope (that file's conte
 into phases 1–2 above). Pick the top open item in the CURRENT phase before moving to a later
 phase's easier item.
 
+## F13 active update — 2026-12-07c (HATCHEDIT recreates region boundaries)
+
+`-HATCHEDIT`/`HATCHEDIT`'s `recreate: "region"` previously refused outright ("region boundaries
+are not available yet; use \"polyline\""), even though `REGION`-from-a-closed-loop already
+existed elsewhere in the engine (`cmd/hatch.rs::run_region` uses `cadcraft_doc::Region::from_loop`
+for the standalone REGION command). `recreate` now carries a real `RecreateKind` (Polyline |
+Region) instead of a bare bool; recreating as Region builds a real `EntityKind::Region` per
+boundary loop via the same `Region::from_loop`, and `associate: true` links the hatch to it the
+same way the existing Polyline path already did. `crates/engine/tests/it/hatch_options.rs`'s
+`hatchedit_refuses_unknown_patterns_and_region_boundaries` renamed to
+`..._and_recreates_region_boundaries`, now proving a real REGION object is created and linked
+(previously only asserted the call errored); an unrelated-value refusal case (`"triangle"`) added
+to keep that coverage. Verified: `cargo test -p cadcraft-engine --test it hatch` (45/45),
+`cargo fmt --check` clean, `cargo clippy -p cadcraft-engine --all-targets -- -D warnings` clean,
+full `cargo test -p cadcraft-doc -p cadcraft-engine` (0 failures across every suite) and
+`cargo test -p cadcraft-cli --tests` (21/21) run independently green. The combined
+`cargo xtask ci`'s single `cargo test --workspace --lib --bins --tests` step hit a persistent
+`LNK1104` (\"cannot open file\") linking `cadcraft-cli`'s own `it` test binary on this host this
+session, reproduced across 3 retries and a `cargo clean -p cadcraft-cli` — a Windows linker/AV
+file-lock environment issue unrelated to this change (proved by every affected crate's tests
+passing when run individually, including `cadcraft-cli`'s own suite). Full `cargo xtask ci`
+(fmt/clippy/i18n/assets/layers/wasm stages) still needs a clean rerun once that clears.
+
 ## F3 active update — 2026-12-07b (interactive XY parameter placement); F2 active update (REFCLOSE attribute sync, REFEDIT nested picking)
 
 BPARAMETER's XY parameter now has a canvas-placement interactive factory, mirroring Linear's and
