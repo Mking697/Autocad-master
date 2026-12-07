@@ -13,6 +13,40 @@ are Opus 5.5 agent-hours, calibrated as explained there. "Est." means a judgemen
 evidence. Rows marked **[alpha blocker]** are what fails the [alpha gate](roadmap.md#alpha-gate);
 do them first.
 
+## Phase plan to full (100%) parity — owner-set 2026-12-07
+
+Owner's target is every metric in [target-app-parity.md](target-app-parity.md) at 100%, not just
+the 2D-relevant rows — 3D, ecosystem, localization and AI are no longer deferred. The full
+phase-by-phase order (with hour estimates and which rows each phase closes) lives in
+`plan/execution-plan.md` (gitignored, local-only — `AGENTS.md`'s "start every session here" file).
+Summary:
+
+1. **Close the alpha gate** (≈95–150 h): F3 remainder (Alignment/Lookup parameters, remaining
+   actions, a real draggable Block Editor canvas UI), FF1 remainder, precision input (U1/U3/U4/
+   F1), F14 remainder (Plot dialog/Preview/PUBLISH).
+2. **2D full depth / beta** (≈600–930 h cumulative): exact ellipse/ellipse and spline
+   intersection, annotation depth (F8–F11), file-format depth (FF7–FF11, FF14), UI/UX leftovers
+   (U5–U7, U12–U13), hatch/attrs/arrays (F5, F17), ecosystem part 1 (E1, E3, E5), full command
+   smoke sweep (S5), DWG/DXF beta bar, precision input at full AutoCAD level.
+3. **3D kernel and modelling** (≈300–450 h): UCS/navigation, solids/booleans, surfaces/meshes,
+   sectioning, visual styles/rendering. Largest single remaining gap (2% depth today).
+4. **Ecosystem and automation full depth** (≈100–170 h): Visual LISP/DCL/reactors, a
+   .NET/ObjectARX-equivalent API, CUI customization UI, APPLOAD, Express Tools.
+5. **Localization full catalog** (≈60–100 h + owner-dependent native-speaker review): the
+   remaining 6 of AutoCAD for Mac's 8 shipped languages.
+6. **AI features** (≈40–80 h): Assistant/Smart Blocks/Markup Assist equivalents on openly
+   licensed local models.
+7. **File-format and stability 100%, then owner-dependent verification**: custom-class DWG
+   entities, R12 binary, remaining exchange formats; full stability gate; then the real licensed
+   DWG/DXF corpus + AutoCAD black-box check (FF5) and real target-hardware acceptance — these two
+   need the owner, not just agent hours, and can't be marked done without the owner's evidence.
+8. **1.0 polish and release**: preferences/workspaces, accessibility, signed packages per
+   platform, docs, final full `cargo xtask ci` + packaged acceptance pass.
+
+This supersedes `plan/2d-full-parity-plan.md`'s 2D-only scope (that file's content is absorbed
+into phases 1–2 above). Pick the top open item in the CURRENT phase before moving to a later
+phase's easier item.
+
 ## F3 active update — 2026-12-07b (interactive XY parameter placement); F2 active update (REFCLOSE attribute sync, REFEDIT nested picking)
 
 BPARAMETER's XY parameter now has a canvas-placement interactive factory, mirroring Linear's and
