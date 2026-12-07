@@ -210,6 +210,26 @@ pub(super) fn sync(s: &mut Session, name: &str) -> Result<(String, usize)> {
     Ok((blk.name.clone(), n))
 }
 
+/// Like [`sync`], but every reference's attributes are reconciled (including `except`, so it
+/// never ends up with a stale attribute set of its own) while the returned count excludes
+/// `except` — REFCLOSE's own just-edited reference, which isn't an "other" reference for
+/// ATTSYNC-equivalent reporting purposes even though it still needs reconciling.
+pub(super) fn sync_except(s: &mut Session, name: &str, except: Handle) -> Result<(String, usize)> {
+    let blk = s.doc()?.block(name).cloned().ok_or_else(|| EngineError::Other(format!("Block \"{name}\" not found.")))?;
+    let defs = attdefs(&blk);
+    let d = s.doc_mut()?;
+    let mut n = 0usize;
+    update_reference_entities(d, &blk.name, |e| {
+        if let EntityKind::Insert(ins) = &mut e.kind {
+            ins.attribs = synced(&blk, &defs, ins);
+            if e.handle != except {
+                n += 1;
+            }
+        }
+    });
+    Ok((blk.name.clone(), n))
+}
+
 /// Whether block `name` has attribute definitions.
 pub(super) fn has_attdefs(s: &Session, name: &str) -> bool {
     s.doc().ok().and_then(|d| d.block(name)).is_some_and(|b| b.entities.iter().any(|e| matches!(&e.kind, EntityKind::AttDef(a) if !a.constant)))

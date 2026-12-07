@@ -467,6 +467,119 @@ fn nesting_deeper_than_max_block_depth_is_bounded_not_hung() {
     let _ = a;
 }
 
+// ---------------- ATTSYNC-on-save (#F2) ----------------
+
+/// Block `B` (a line) with two references: `a` at (100,0) and `c` at (0,50), scaled 2, rotated
+/// 90 degrees — the "other" reference every test below checks gets (or doesn't get) reconciled.
+fn setup_attr() -> (Session, String, String) {
+    let mut s = Session::new();
+    let l = h(&s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap());
+    s.execute("block", &json!({ "name": "B", "base": [0, 0], "handles": [l], "keep": "delete" })).unwrap();
+    let a = h(&s.execute("insert", &json!({ "name": "B", "at": [100, 0] })).unwrap());
+    let c = h(&s.execute("insert", &json!({ "name": "B", "at": [0, 50], "scale": 2, "rotation": 90 })).unwrap());
+    (s, a, c)
+}
+
+fn insert_attribs(d: &Drawing, h: &str) -> Vec<cadcraft_engine::doc::Attrib> {
+    match &d.entity(Handle::parse_hex(h).unwrap()).unwrap().kind {
+        EntityKind::Insert(i) => i.attribs.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn saving_a_new_attdef_syncs_every_other_reference_without_attsync() {
+    let (mut s, a, c) = setup_attr();
+    s.execute("refedit", &json!({ "handle": a })).unwrap();
+    // A new attribute definition, drawn like any other object while editing: joins the
+    // working set and, on save, both the edited block and `c` (not touched by hand) get it.
+    s.execute("attdef", &json!({ "tag": "NEW", "default": "dflt", "at": [5, 2] })).unwrap();
+    let out = s.execute("refclose", &json!({})).unwrap();
+    assert_eq!(out["synced"], 1, "one OTHER reference (c) reconciled, {out}");
+    let d = s.doc().unwrap();
+    let ca = insert_attribs(d, &c);
+    assert_eq!(ca.len(), 1, "{ca:?}");
+    assert_eq!(ca[0].tag, "NEW");
+    assert_eq!(ca[0].text.value, "dflt");
+    // Round-trips through DXF: find the reference by its block and position (not its handle,
+    // which a reader need not preserve), and confirm it kept the synced attribute.
+    let dxf = cadcraft_io::write_dxf(d);
+    let back = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let back_c = back
+        .model
+        .iter()
+        .find_map(|e| match &e.kind {
+            EntityKind::Insert(i) if i.block.eq_ignore_ascii_case("B") && (i.insert.y - 50.0).abs() < 1e-6 => Some(i.attribs.clone()),
+            _ => None,
+        })
+        .expect("the other reference round-trips");
+    assert_eq!(back_c.len(), 1, "{back_c:?}");
+    assert_eq!(back_c[0].tag, "NEW");
+    assert_eq!(back_c[0].text.value, "dflt");
+}
+
+#[test]
+fn saving_a_removed_attdef_syncs_every_other_reference_keeping_remaining_tags() {
+    let mut s = Session::new();
+    s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+    s.execute("attdef", &json!({ "tag": "KEEP", "default": "k", "at": [0, 1] })).unwrap();
+    s.execute("attdef", &json!({ "tag": "GONE", "default": "g", "at": [0, 2] })).unwrap();
+    let hs: Vec<String> = s.doc().unwrap().model.iter().map(|e| e.handle.hex()).collect();
+    s.execute("block", &json!({ "name": "B", "base": [0, 0], "handles": hs, "keep": "delete" })).unwrap();
+    let a = h(&s.execute("insert", &json!({ "name": "B", "at": [100, 0], "attribs": { "KEEP": "a-keep", "GONE": "a-gone" } })).unwrap());
+    let c = h(&s.execute("insert", &json!({ "name": "B", "at": [0, 50], "attribs": { "KEEP": "c-keep", "GONE": "c-gone" } })).unwrap());
+    let r = s.execute("refedit", &json!({ "handle": a })).unwrap();
+    // Erase the GONE attribute definition's working copy; KEEP's stays.
+    let d = s.doc().unwrap();
+    let gone = handles(&r)
+        .into_iter()
+        .find(|hh| matches!(&d.entity(Handle::parse_hex(hh).unwrap()).unwrap().kind, EntityKind::AttDef(a) if a.tag == "GONE"))
+        .unwrap();
+    s.execute("erase", &json!({ "handles": [gone] })).unwrap();
+    let out = s.execute("refclose", &json!({})).unwrap();
+    assert_eq!(out["synced"], 1, "{out}");
+    let d = s.doc().unwrap();
+    let ca = insert_attribs(d, &c);
+    assert_eq!(ca.iter().map(|a| a.tag.as_str()).collect::<Vec<_>>(), ["KEEP"], "{ca:?}");
+    assert_eq!(ca[0].text.value, "c-keep", "the surviving tag's value is untouched");
+}
+
+#[test]
+fn geometry_only_edits_never_touch_other_references_attributes() {
+    let mut s = Session::new();
+    s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+    s.execute("attdef", &json!({ "tag": "T", "default": "v", "at": [0, 1] })).unwrap();
+    let hs: Vec<String> = s.doc().unwrap().model.iter().map(|e| e.handle.hex()).collect();
+    s.execute("block", &json!({ "name": "B", "base": [0, 0], "handles": hs, "keep": "delete" })).unwrap();
+    let a = h(&s.execute("insert", &json!({ "name": "B", "at": [100, 0] })).unwrap());
+    let c = h(&s.execute("insert", &json!({ "name": "B", "at": [0, 50], "attribs": { "T": "untouched" } })).unwrap());
+    let before = insert_attribs(&s.doc().unwrap().clone(), &c);
+    let r = s.execute("refedit", &json!({ "handle": a })).unwrap();
+    // Move the working line; the attribute definition is untouched.
+    let line_copy = handles(&r)
+        .into_iter()
+        .find(|hh| matches!(&s.doc().unwrap().entity(Handle::parse_hex(hh).unwrap()).unwrap().kind, EntityKind::Line(_)))
+        .unwrap();
+    s.execute("move", &json!({ "handles": [line_copy], "delta": [0, 7] })).unwrap();
+    let out = s.execute("refclose", &json!({})).unwrap();
+    assert!(out.get("synced").is_none(), "no attribute-set change: nothing extra runs, {out}");
+    let after = insert_attribs(&s.doc().unwrap().clone(), &c);
+    assert_eq!(before, after, "byte-identical: no spurious touch");
+}
+
+#[test]
+fn discarding_an_added_attdef_propagates_nothing() {
+    let (mut s, a, c) = setup_attr();
+    s.execute("refedit", &json!({ "handle": a })).unwrap();
+    s.execute("attdef", &json!({ "tag": "NEW", "default": "dflt", "at": [5, 2] })).unwrap();
+    let out = s.execute("refclose", &json!({ "option": "discard" })).unwrap();
+    assert!(out.get("synced").is_none(), "{out}");
+    let d = s.doc().unwrap();
+    assert!(insert_attribs(d, &c).is_empty());
+    assert!(insert_attribs(d, &a).is_empty());
+    assert!(d.block("B").unwrap().entities.iter().all(|e| !matches!(&e.kind, EntityKind::AttDef(_))), "the new definition never landed");
+}
+
 #[test]
 fn a_self_referencing_nested_block_does_not_hang() {
     let mut s = Session::new();

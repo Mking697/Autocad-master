@@ -21,12 +21,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use cadcraft_doc::{Block, Drawing, Entity, EntityStore, Handle, MAX_BLOCK_DEPTH, RefEdit, Space, Transparency, WorkItem};
+use cadcraft_doc::{Block, Drawing, Entity, EntityKind, EntityStore, Handle, MAX_BLOCK_DEPTH, RefEdit, Space, Transparency, WorkItem};
 use cadcraft_geom::{Mat3, Vec2};
 use serde_json::{Value, json};
 
 use super::super::curves::{handle_value, pick_aperture};
 use super::super::machines::{SelOutcome, SelectPhase};
+use super::attribs::{attdefs, sync_except};
 use super::references_block;
 use crate::cmd::{CommandSpec, bad, bool_or, has_doc, str_param, targets};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
@@ -433,20 +434,41 @@ fn close(s: &mut Session, save: bool) -> Result<Value> {
     // Work on a copy: the drawing changes only when everything went through.
     let mut nd: Drawing = s.doc()?.clone();
     let mut objects = 0;
+    let mut attrs_changed = false;
     if save {
-        objects = commit_block(&mut nd, &r)?;
+        let (n, changed) = commit_block(&mut nd, &r)?;
+        objects = n;
+        attrs_changed = changed;
     }
     nd.end_refedit_discard(&r);
     *s.doc_mut()? = nd;
     s.set_selection(Vec::new());
-    Ok(json!({ "block": r.block, "saved": save, "objects": objects }))
+    let mut synced = None;
+    // AutoCAD's REFCLOSE Save brings every OTHER reference of the block in line with its
+    // attribute definitions whenever the edit added or removed any (the same effect as running
+    // ATTSYNC afterward), as one step with the save itself. Geometry-only edits never touch
+    // other references: the attribute set is unchanged, so this does nothing extra.
+    if attrs_changed {
+        let (_, n) = sync_except(s, &r.block, r.insert)?;
+        synced = Some(n);
+    }
+    let mut out = json!({ "block": r.block, "saved": save, "objects": objects });
+    if let Some(n) = synced
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("synced".into(), json!(n));
+    }
+    Ok(out)
 }
 
 /// Replace the block's objects by the working set (and move the drawing objects added to it
-/// into the block). Returns the number of objects the block has now.
-fn commit_block(nd: &mut Drawing, r: &RefEdit) -> Result<usize> {
+/// into the block). Returns the number of objects the block has now, and whether the set of
+/// attribute definitions (by tag, any case) changed — added and/or removed — so the caller
+/// knows whether every OTHER reference of the block needs reconciling (ATTSYNC's effect).
+fn commit_block(nd: &mut Drawing, r: &RefEdit) -> Result<(usize, bool)> {
     let blk = nd.block(&r.block).cloned().ok_or_else(|| bad("refclose", format!("block \"{}\" is gone; use REFCLOSE Discard", r.block)))?;
     let inv = r.to_world.inverse().ok_or_else(|| bad("refclose", "the reference can't be inverted; use REFCLOSE Discard"))?;
+    let before_tags: HashSet<String> = attdefs(&blk).iter().map(|a| a.tag.to_ascii_uppercase()).collect();
     let mut ents: Vec<Entity> = Vec::new();
     for e in blk.entities.iter() {
         match r.items.iter().find(|i| i.source == Some(e.handle)) {
@@ -473,6 +495,14 @@ fn commit_block(nd: &mut Drawing, r: &RefEdit) -> Result<usize> {
     if references_block(nd, &ents, &r.block) {
         return Err(bad("refclose", format!("Block \"{}\" would reference itself; remove that reference or use REFCLOSE Discard.", r.block)));
     }
+    let after_tags: HashSet<String> = ents
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::AttDef(a) if !a.constant => Some(a.tag.to_ascii_uppercase()),
+            _ => None,
+        })
+        .collect();
+    let changed = before_tags != after_tags;
     let n = ents.len();
     let mut store = EntityStore::new();
     for e in ents {
@@ -485,7 +515,7 @@ fn commit_block(nd: &mut Drawing, r: &RefEdit) -> Result<usize> {
     for h in moved {
         nd.remove_entity(h);
     }
-    Ok(n)
+    Ok((n, changed))
 }
 
 // ---------------- while editing ----------------
