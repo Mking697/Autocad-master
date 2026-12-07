@@ -293,3 +293,206 @@ fn xrefs_are_refused_with_a_message() {
     let e = s.execute("refedit", &json!({ "handle": x })).unwrap_err();
     assert!(e.to_string().contains("external reference"), "{e}");
 }
+
+// ---------------- nested reference picking ----------------
+
+/// Three levels of nesting: block "Outer" (its own circle at world (100,-10) r2, plus a
+/// reference to "Mid" at Outer-local (30,0)) is inserted into the model at (100,0); "Mid" (its
+/// own vertical line, plus a reference to "Leaf" at Mid-local (20,0)) therefore shows at world
+/// (130,0)-(130,10); "Leaf" (one horizontal line) therefore shows at world (150,0)-(160,0).
+/// Returns the session and the outermost reference's handle.
+fn nested_setup() -> (Session, String) {
+    let mut s = Session::new();
+    let leaf_line = h(&s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap());
+    s.execute("block", &json!({ "name": "Leaf", "base": [0, 0], "handles": [leaf_line], "keep": "delete" })).unwrap();
+
+    let mid_line = h(&s.execute("line", &json!({ "points": [[0, 0], [0, 10]] })).unwrap());
+    let leaf_ref = insert(&mut s, "Leaf", (20.0, 0.0), 1.0, 0.0);
+    s.execute("block", &json!({ "name": "Mid", "base": [0, 0], "handles": [mid_line, leaf_ref], "keep": "delete" })).unwrap();
+
+    let outer_circle = h(&s.execute("circle", &json!({ "center": [0, -10], "radius": 2 })).unwrap());
+    let mid_ref = insert(&mut s, "Mid", (30.0, 0.0), 1.0, 0.0);
+    s.execute("block", &json!({ "name": "Outer", "base": [0, 0], "handles": [outer_circle, mid_ref], "keep": "delete" })).unwrap();
+
+    let a = insert(&mut s, "Outer", (100.0, 0.0), 1.0, 0.0);
+    (s, a)
+}
+
+/// The world point exactly on the leaf line, on Mid's own line, and on Outer's own circle.
+const LEAF_PT: (f64, f64) = (155.0, 0.0);
+const MID_PT: (f64, f64) = (130.0, 5.0);
+const OUTER_PT: (f64, f64) = (102.0, -10.0);
+
+#[test]
+fn a_point_pick_with_no_nesting_behaves_exactly_as_a_single_level_pick() {
+    let (mut s, _a) = nested_setup();
+    let r = s.execute("refedit", &json!({ "point": [OUTER_PT.0, OUTER_PT.1] })).unwrap();
+    // Picking Outer's own circle finds no reference nested under it: no `level`/`levels`
+    // fields, and the block edited is Outer, exactly as a single-level pick always has been.
+    assert!(r.get("level").is_none() && r.get("levels").is_none(), "{r}");
+    assert_eq!(r["block"], "Outer");
+    assert_eq!(handles(&r).len(), 2, "Outer's own circle and its reference to Mid");
+    assert!(s.doc().unwrap().refedit.as_ref().unwrap().chain_ghosts.is_empty());
+}
+
+#[test]
+fn a_point_on_nested_geometry_lists_every_level_outermost_first() {
+    let (mut s, _a) = nested_setup();
+    let r = s.execute("refedit", &json!({ "point": [LEAF_PT.0, LEAF_PT.1] })).unwrap();
+    assert_eq!(r["levels"], 3, "Outer, Mid, Leaf");
+    // With no `level` given, the JSON form keeps the old default: the outermost reference.
+    assert_eq!(r["level"], 1);
+    assert_eq!(r["block"], "Outer");
+    s.execute("refclose", &json!({ "option": "discard" })).unwrap();
+
+    let r = s.execute("refedit", &json!({ "point": [MID_PT.0, MID_PT.1] })).unwrap();
+    assert_eq!(r["levels"], 2, "Outer, Mid (the pick point doesn't land on Leaf's geometry)");
+    s.execute("refclose", &json!({ "option": "discard" })).unwrap();
+}
+
+#[test]
+fn choosing_a_nested_level_edits_only_that_block_working_set_and_save() {
+    let (mut s, a) = nested_setup();
+    let r = s.execute("refedit", &json!({ "point": [LEAF_PT.0, LEAF_PT.1], "level": 3 })).unwrap();
+    assert_eq!(r["block"], "Leaf");
+    assert_eq!(r["levels"], 3);
+    assert_eq!(r["level"], 3);
+    let work = handles(&r);
+    assert_eq!(work.len(), 1, "Leaf has a single line");
+    // The top-level reference is hidden, like a single-level edit.
+    let d = s.doc().unwrap();
+    assert!(!d.entity(Handle::parse_hex(&a).unwrap()).unwrap().common.visible);
+    // Everything between the hidden top reference and Leaf (Outer's circle, Mid's own line)
+    // stands as permanent background, not part of any working set.
+    let re = d.refedit.as_ref().unwrap();
+    assert_eq!(re.chain_ghosts.len(), 2, "Outer's circle and Mid's own line");
+    assert!(re.items.iter().all(|i| !re.chain_ghosts.contains(&i.copy)));
+    // The working line is where the composed transform puts it: world (150,0)-(160,0).
+    let line = match &d.entity(Handle::parse_hex(&work[0]).unwrap()).unwrap().kind {
+        EntityKind::Line(l) => l.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!((line.a.x - 150.0).abs() < 1e-9 && (line.b.x - 160.0).abs() < 1e-9, "{line:?}");
+
+    // Edit it, then save: only the Leaf block changes.
+    s.execute("move", &json!({ "handles": [work[0]], "delta": [0, 5] })).unwrap();
+    s.execute("refclose", &json!({})).unwrap();
+    let d = s.doc().unwrap();
+    assert!(d.refedit.is_none());
+    assert!(d.entity(Handle::parse_hex(&a).unwrap()).unwrap().common.visible);
+    let leaf_line = block_lines(d, "Leaf")[0];
+    assert!((leaf_line.0.y - 5.0).abs() < 1e-9 && (leaf_line.1.y - 5.0).abs() < 1e-9, "{leaf_line:?}");
+    assert_eq!(d.block("Mid").unwrap().entities.len(), 2, "Mid is untouched");
+    assert_eq!(d.block("Outer").unwrap().entities.len(), 2, "Outer is untouched");
+    assert!(matches!(&d.block("Outer").unwrap().entities.iter().next().unwrap().kind, EntityKind::Circle(_) | EntityKind::Insert(_)));
+
+    // The change round-trips through DXF, and only Leaf's geometry moved.
+    let dxf = cadcraft_io::write_dxf(d);
+    let back = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let back_leaf = block_lines(&back, "Leaf")[0];
+    assert!((back_leaf.0.y - 5.0).abs() < 1e-6, "{back_leaf:?}");
+}
+
+#[test]
+fn choosing_the_middle_level_edits_mid_not_leaf_or_outer() {
+    let (mut s, a) = nested_setup();
+    let r = s.execute("refedit", &json!({ "point": [MID_PT.0, MID_PT.1], "level": 2 })).unwrap();
+    assert_eq!(r["block"], "Mid");
+    let work = handles(&r);
+    assert_eq!(work.len(), 2, "Mid's own line and its reference to Leaf");
+    assert_eq!(s.doc().unwrap().refedit.as_ref().unwrap().chain_ghosts.len(), 1, "Outer's own circle");
+    // Move Mid's own line (not the Leaf reference) and save.
+    let mid_line_copy =
+        work.iter().find(|w| matches!(&s.doc().unwrap().entity(Handle::parse_hex(w).unwrap()).unwrap().kind, EntityKind::Line(_))).unwrap().clone();
+    s.execute("move", &json!({ "handles": [mid_line_copy], "delta": [1, 0] })).unwrap();
+    s.execute("refclose", &json!({})).unwrap();
+    let d = s.doc().unwrap();
+    assert!(d.entity(Handle::parse_hex(&a).unwrap()).unwrap().common.visible);
+    let mid_line = block_lines(d, "Mid")[0];
+    assert!((mid_line.0.x - 1.0).abs() < 1e-9, "{mid_line:?}");
+    assert_eq!(d.block("Leaf").unwrap().entities.len(), 1, "Leaf is untouched");
+    assert_eq!(d.block("Outer").unwrap().entities.len(), 2, "Outer is untouched");
+}
+
+#[test]
+fn interactive_refedit_offers_nested_levels_and_a_number_picks_one() {
+    use cadcraft_engine::Input;
+    use cadcraft_geom::Vec2;
+    let (mut s, a) = nested_setup();
+    s.start("refedit").unwrap();
+    s.input(Input::Point(Vec2::new(LEAF_PT.0, LEAF_PT.1))).unwrap();
+    // The command is still running, waiting for a level choice; the top reference isn't hidden yet.
+    assert!(s.running.is_some());
+    assert!(s.doc().unwrap().entity(Handle::parse_hex(&a).unwrap()).unwrap().common.visible);
+    s.input(Input::Text("3".into())).unwrap();
+    assert!(s.running.is_none());
+    let d = s.doc().unwrap();
+    assert_eq!(d.refedit.as_ref().unwrap().block, "Leaf");
+    assert!(!d.entity(Handle::parse_hex(&a).unwrap()).unwrap().common.visible);
+    s.execute("refclose", &json!({ "option": "discard" })).unwrap();
+}
+
+#[test]
+fn interactive_refedit_point_with_no_nesting_finishes_at_once() {
+    use cadcraft_engine::Input;
+    use cadcraft_geom::Vec2;
+    let (mut s, _a) = nested_setup();
+    s.start("refedit").unwrap();
+    s.input(Input::Point(Vec2::new(OUTER_PT.0, OUTER_PT.1))).unwrap();
+    assert!(s.running.is_none(), "a single-level pick never asks for a level");
+    assert_eq!(s.doc().unwrap().refedit.as_ref().unwrap().block, "Outer");
+}
+
+#[test]
+fn nesting_deeper_than_max_block_depth_is_bounded_not_hung() {
+    use cadcraft_engine::doc::MAX_BLOCK_DEPTH;
+    let mut s = Session::new();
+    let leaf_line = h(&s.execute("line", &json!({ "points": [[0, 0], [1, 0]] })).unwrap());
+    s.execute("block", &json!({ "name": "D0", "base": [0, 0], "handles": [leaf_line], "keep": "delete" })).unwrap();
+    let n = MAX_BLOCK_DEPTH + 4;
+    for i in 0..n {
+        let r = insert(&mut s, &format!("D{i}"), (1.0, 0.0), 1.0, 0.0);
+        s.execute("block", &json!({ "name": format!("D{}", i + 1), "base": [0, 0], "handles": [r], "keep": "delete" })).unwrap();
+    }
+    let top = format!("D{n}");
+    let a = insert(&mut s, &top, (1000.0, 0.0), 1.0, 0.0);
+    // The chain nests deeper than MAX_BLOCK_DEPTH, so none of it is ever rendered in the first
+    // place (the same bound the renderer and every other nested-block walk use), and so none of
+    // it can be picked either: the command returns a clean error, never a hang or a panic, for
+    // a point anywhere near where the (unreachable) deepest geometry would be.
+    let pick_x = 1000.0 + n as f64 + 0.5;
+    let e = s.execute("refedit", &json!({ "point": [pick_x, 0.0] })).unwrap_err();
+    assert!(e.to_string().contains("no reference found"), "{e}");
+    s.execute("refclose", &json!({ "option": "discard" })).unwrap_err();
+    let _ = a;
+}
+
+#[test]
+fn a_self_referencing_nested_block_does_not_hang() {
+    let mut s = Session::new();
+    // Hostile drawing: "S" contains a reference to itself.
+    let line = h(&s.execute("line", &json!({ "points": [[0, 0], [1, 0]] })).unwrap());
+    s.execute("block", &json!({ "name": "S", "base": [0, 0], "handles": [line], "keep": "delete" })).unwrap();
+    let kind = EntityKind::Insert(Insert {
+        block: "S".into(),
+        insert: Vec3::ZERO,
+        scale: Vec3::new(1.0, 1.0, 1.0),
+        rotation: 0.0,
+        attribs: vec![],
+        cols: 1,
+        rows: 1,
+        col_spacing: 0.0,
+        row_spacing: 0.0,
+        clip: None,
+    });
+    let d = s.doc_mut().unwrap();
+    let hh = d.new_handle();
+    let mut b = (**d.block("S").unwrap()).clone();
+    b.entities.push(cadcraft_engine::doc::Entity::new(hh, kind));
+    d.blocks.insert("S".into(), std::sync::Arc::new(b));
+    let a = insert(&mut s, "S", (100.0, 0.0), 1.0, 0.0);
+    let r = s.execute("refedit", &json!({ "point": [100.5, 0.0] })).unwrap();
+    assert_eq!(r.get("levels").and_then(Value::as_u64).unwrap_or(1), 1, "the chain never revisits a block already on the path");
+    s.execute("refclose", &json!({ "option": "discard" })).unwrap();
+    let _ = a;
+}

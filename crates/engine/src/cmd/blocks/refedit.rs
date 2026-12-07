@@ -11,21 +11,25 @@
 //! The state is [`Drawing::refedit`]: it travels with undo, is never written to a file (files
 //! are written from [`Drawing::committed`]) and ends with the drawing it belongs to.
 //!
-//! Not yet: external references (their source drawing would have to be written back), nested
-//! references picked at a depth, annotative scale contexts and attribute synchronisation.
+//! Not yet: external references (their source drawing would have to be written back),
+//! annotative scale contexts and attribute synchronisation. Picking a reference nested inside
+//! another one is handled: the interactive command lists every nesting level under the pick
+//! point (outermost first, as AutoCAD's Reference Edit dialog's Reference Name box does) and
+//! lets the user choose one; the JSON form takes a world `point` and an optional 1-based
+//! `level` (default 1, the outermost — unchanged from before nested picking existed).
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use cadcraft_doc::{Drawing, Entity, EntityStore, Handle, RefEdit, Transparency, WorkItem};
-use cadcraft_geom::Mat3;
+use cadcraft_doc::{Block, Drawing, Entity, EntityStore, Handle, MAX_BLOCK_DEPTH, RefEdit, Space, Transparency, WorkItem};
+use cadcraft_geom::{Mat3, Vec2};
 use serde_json::{Value, json};
 
-use super::super::curves::handle_value;
-use super::super::machines::{SelOutcome, SelectPhase, SelectRun};
+use super::super::curves::{handle_value, pick_aperture};
+use super::super::machines::{SelOutcome, SelectPhase};
 use super::references_block;
 use crate::cmd::{CommandSpec, bad, bool_or, has_doc, str_param, targets};
-use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
+use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 
 /// Transparency of the faded copies of the block's other objects.
 const GHOST_FADE: u8 = 70;
@@ -34,9 +38,11 @@ pub(super) fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("refedit", "Edit Reference In-Place", run_refedit)
             .menu(&["Tools", "Xref and Block In-place Editing", "Edit Reference In-Place"])
-            .params("{handle? | handles? | name? (a block reference, default the selection), objects?: [block object handles] (default all)} → {block, insert, working: [handles], faded}")
+            .params(
+                "{handle? | handles? | name? (a block reference, default the selection) | point?: [x, y] (world point to pick at), level?: int (1-based, outermost first; default 1), objects?: [block object handles] (default all)} → {block, insert, working: [handles], faded, level?, levels?}",
+            )
             .enabled(has_doc)
-            .interactive(|_| Ok(Box::new(SelectRun::single("refedit", "REFEDIT", "Select reference")))),
+            .interactive(|_| Ok(Box::new(RefeditM::default()))),
         CommandSpec::new("refset", "Working Set", run_refset)
             .menu(&["Tools", "Xref and Block In-place Editing", "Add to Working Set"])
             .params("{add?: [handles], remove?: [handles]} (or {handles, mode?: \"add\"|\"remove\"}); with neither: lists the working set → {working: [handles], added, removed}")
@@ -90,9 +96,222 @@ fn hexes(hs: impl IntoIterator<Item = Handle>) -> Vec<String> {
 
 // ---------------- REFEDIT ----------------
 
+/// One level of a nested-reference pick: `block`'s own objects, transformed to the drawing by
+/// `to_world`; `next` is the handle (within `block.entities`) of the Insert that continues the
+/// chain deeper, when the pick point also lands on something nested inside it.
+struct ChainLevel {
+    block: Arc<Block>,
+    to_world: Mat3,
+    next: Option<Handle>,
+}
+
+/// The reference(s) under `pt`: always at least the outermost one (`outer_blk`/`outer_to_world`),
+/// followed by one entry per nested level the pick point also falls on, bounded by
+/// [`MAX_BLOCK_DEPTH`] and by never revisiting a block already on the path (a self-referencing or
+/// cyclic chain). A hostile drawing stops the walk at once; it never panics or loops forever.
+/// Matches how AutoCAD's REFEDIT lists the hierarchy in its Reference Name box, outermost first.
+fn nested_levels(d: &Drawing, outer_blk: Arc<Block>, outer_to_world: Mat3, pt: Vec2, aperture: f64) -> Vec<ChainLevel> {
+    let mut seen = HashSet::new();
+    seen.insert(outer_blk.name.to_ascii_uppercase());
+    let mut levels = vec![ChainLevel { block: outer_blk, to_world: outer_to_world, next: None }];
+    while levels.len() <= MAX_BLOCK_DEPTH {
+        let Some(last) = levels.last() else { break };
+        let Some(inv) = last.to_world.inverse() else { break };
+        let local = inv.apply(pt);
+        let scale = (last.to_world.a * last.to_world.a + last.to_world.b * last.to_world.b).sqrt();
+        if !scale.is_finite() || scale < 1e-12 {
+            break;
+        }
+        let local_ap = aperture / scale;
+        let mut best: Option<(f64, Handle, Arc<Block>, Mat3)> = None;
+        let ents: Vec<_> = last.block.entities.iter().collect();
+        for e in ents.into_iter().rev() {
+            let cadcraft_doc::EntityKind::Insert(ins) = &e.kind else { continue };
+            if !e.common.visible {
+                continue;
+            }
+            let Some(blk) = d.block(&ins.block) else { continue };
+            if seen.contains(&blk.name.to_ascii_uppercase()) {
+                continue;
+            }
+            let dist = crate::select::entity_distance(d, e, local, (local_ap / 4.0).max(1e-12));
+            if dist <= local_ap && best.as_ref().is_none_or(|(bd, ..)| dist < *bd - 1e-12) {
+                let to_world = last.to_world.then_before(ins.transform(blk.base.xy()));
+                best = Some((dist, e.handle, blk.clone(), to_world));
+                if dist == 0.0 {
+                    break;
+                }
+            }
+        }
+        let Some((_, path, blk, to_world)) = best else { break };
+        // A nested xref, generated geometry or self-reference can't be edited in place either,
+        // so the chain ends at the deepest level that could be: offering it would just fail.
+        if blk.xref_path.is_some() || blk.name.starts_with('*') || blk.array.is_some() {
+            break;
+        }
+        let Some(last) = levels.last_mut() else { break };
+        last.next = Some(path);
+        seen.insert(blk.name.to_ascii_uppercase());
+        levels.push(ChainLevel { block: blk, to_world, next: None });
+    }
+    levels
+}
+
+/// Finite, invertible and scaled equally in X and Y (not flat): required of the transform taking
+/// the edited block's local coordinates to the drawing, whether it is one reference's own
+/// transform or several nested ones composed together.
+fn uniform_scale_ok(m: &Mat3) -> bool {
+    let finite = [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite());
+    if !finite {
+        return false;
+    }
+    let sx = (m.a * m.a + m.b * m.b).sqrt();
+    let sy = (m.c * m.c + m.d * m.d).sqrt();
+    m.det().abs() >= 1e-12 && (sx - sy).abs() <= 1e-9 * sx.max(sy)
+}
+
+/// The `objects` parameter: the block objects to start the working set with (`None` for all).
+fn parse_objects(p: &Value, blk: &Block) -> Result<Option<HashSet<Handle>>> {
+    match p.get("objects") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(a)) if a.eq_ignore_ascii_case("all") => Ok(None),
+        Some(Value::Array(a)) => {
+            let mut set = HashSet::new();
+            for v in a {
+                let h = handle_value(v).ok_or_else(|| bad("refedit", format!("`objects`: {v} is not an object handle")))?;
+                if blk.entities.get(h).is_none() {
+                    return Err(bad("refedit", format!("object {} is not in block \"{}\"", h.hex(), blk.name)));
+                }
+                set.insert(h);
+            }
+            if set.is_empty() {
+                return Err(bad("refedit", "`objects` is empty"));
+            }
+            Ok(Some(set))
+        }
+        Some(v) => Err(bad("refedit", format!("`objects` must be \"all\" or an array of handles, got {v}"))),
+    }
+}
+
+/// A world point to pick at, from `{"point": [x, y]}`.
+fn point_param(p: &Value) -> Option<Vec2> {
+    let a = p.get("point")?.as_array()?;
+    let x = a.first()?.as_f64()?;
+    let y = a.get(1)?.as_f64()?;
+    (x.is_finite() && y.is_finite()).then(|| Vec2::new(x, y))
+}
+
+/// The `level` parameter (1-based, outermost first): which nesting level to edit when a pick
+/// found more than one. Defaults to 1 (the outermost, today's and the JSON form's behaviour).
+fn level_param(p: &Value) -> Option<usize> {
+    p.get("level").and_then(Value::as_u64).map(|v| v as usize)
+}
+
+/// Finish starting the edit once the reference (`ih`, hidden while editing) and the chain of
+/// nesting levels under it are known: validates the chosen level (`level`, 1-based), builds its
+/// working set and the faded copies (its own and, for a nested choice, every level above it),
+/// hides `ih` and activates the edit. A single-level chain behaves exactly as REFEDIT always has.
+fn finish_edit(s: &mut Session, ih: Handle, space: Space, levels: Vec<ChainLevel>, level: usize, p: &Value) -> Result<Value> {
+    if s.doc()?.refedit.is_some() {
+        return Err(bad("refedit", "a reference is already being edited; finish with REFCLOSE"));
+    }
+    let n = levels.len();
+    let idx = level.clamp(1, n.max(1)) - 1;
+    let chosen = levels.get(idx).ok_or_else(|| bad("refedit", "select a block reference"))?;
+    let blk = chosen.block.clone();
+    let to_world = chosen.to_world;
+    if blk.xref_path.is_some() {
+        return Err(bad(
+            "refedit",
+            format!(
+                "\"{}\" is an external reference: editing it in place would write its source drawing, which is not available yet. Open it with XOPEN, edit and save it, then reload.",
+                blk.name
+            ),
+        ));
+    }
+    if blk.name.starts_with('*') || blk.array.is_some() {
+        return Err(bad("refedit", format!("\"{}\" is generated geometry and can't be edited in place", blk.name)));
+    }
+    if !uniform_scale_ok(&to_world) {
+        return Err(bad("refedit", "the reference must be scaled equally in X and Y (and not flat) to be edited in place"));
+    }
+    let chosen_objects = parse_objects(p, &blk)?;
+    let was_visible = s.doc()?.entity(ih).is_some_and(|e| e.common.visible);
+    let mut r = RefEdit {
+        block: blk.name.clone(),
+        insert: ih,
+        insert_was_visible: was_visible,
+        space,
+        to_world,
+        items: Vec::new(),
+        ghosts: Vec::new(),
+        released: Vec::new(),
+        chain_ghosts: Vec::new(),
+    };
+    let doc = s.doc_mut()?;
+    // Every level between the hidden top reference and the chosen one: its other objects stand
+    // as permanent background (never promotable, never written back); the path onward is drawn
+    // by the next level down instead, so it is skipped here.
+    for lv in &levels[..idx] {
+        for e in lv.block.entities.iter() {
+            if Some(e.handle) == lv.next {
+                continue;
+            }
+            let h = doc.new_handle();
+            put(doc, &r, to_host(&lv.to_world, e, h, true))?;
+            r.chain_ghosts.push(h);
+        }
+    }
+    for e in blk.entities.iter() {
+        let working = chosen_objects.as_ref().is_none_or(|c| c.contains(&e.handle));
+        let h = doc.new_handle();
+        put(doc, &r, to_host(&to_world, e, h, !working))?;
+        if working {
+            r.items.push(WorkItem { copy: h, source: Some(e.handle) });
+        } else {
+            r.ghosts.push((h, e.handle));
+        }
+    }
+    doc.modify_entity(ih, |e| e.common.visible = false).map_err(|e| bad("refedit", e.to_string()))?;
+    let mut out = json!({ "block": r.block, "insert": ih.hex(), "working": hexes(r.items.iter().map(|i| i.copy)), "faded": r.ghosts.len() });
+    if n > 1
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("level".into(), json!(idx + 1));
+        o.insert("levels".into(), json!(n));
+    }
+    let sel: Vec<Handle> = r.items.iter().map(|i| i.copy).collect();
+    doc.refedit = Some(r);
+    s.set_selection(sel);
+    Ok(out)
+}
+
+/// REFEDIT by a world point (`{"point": [x, y]}`, the interactive command's own use): picks the
+/// topmost reference there, walks any nesting under it and edits `level` (default 1, the
+/// outermost — unchanged from before nested picking existed).
+fn refedit_at_point(s: &mut Session, pt: Vec2, p: &Value) -> Result<Value> {
+    let d = s.doc()?;
+    let space = s.space();
+    let ap = pick_aperture(s);
+    let ih = crate::select::pick(d, &space, pt, ap).ok_or_else(|| bad("refedit", "no reference found at that point"))?;
+    let ins = match d.entity(ih).map(|e| &e.kind) {
+        Some(cadcraft_doc::EntityKind::Insert(i)) => i.clone(),
+        _ => return Err(bad("refedit", "select a block reference")),
+    };
+    let space_of = d.space_of(ih).ok_or_else(|| bad("refedit", "the reference is in no space"))?;
+    let blk = d.block(&ins.block).cloned().ok_or_else(|| bad("refedit", format!("block \"{}\" not found", ins.block)))?;
+    let to_world = ins.transform(blk.base.xy());
+    let levels = nested_levels(d, blk, to_world, pt, ap);
+    let level = level_param(p).unwrap_or(1);
+    finish_edit(s, ih, space_of, levels, level, p)
+}
+
 fn run_refedit(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc()?.refedit.is_some() {
         return Err(bad("refedit", "a reference is already being edited; finish with REFCLOSE"));
+    }
+    if let Some(pt) = point_param(p) {
+        return refedit_at_point(s, pt, p);
     }
     let d = s.doc()?;
     let picked = match str_param(p, "name") {
@@ -110,71 +329,9 @@ fn run_refedit(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad("refedit", "select a block reference")),
     };
     let blk = d.block(&ins.block).cloned().ok_or_else(|| bad("refedit", format!("block \"{}\" not found", ins.block)))?;
-    if blk.xref_path.is_some() {
-        return Err(bad(
-            "refedit",
-            format!(
-                "\"{}\" is an external reference: editing it in place would write its source drawing, which is not available yet. Open it with XOPEN, edit and save it, then reload.",
-                blk.name
-            ),
-        ));
-    }
-    if blk.name.starts_with('*') || blk.array.is_some() {
-        return Err(bad("refedit", format!("\"{}\" is generated geometry and can't be edited in place", blk.name)));
-    }
     let to_world = ins.transform(blk.base.xy());
-    let (sx, sy) = (ins.scale.x.abs(), ins.scale.y.abs());
-    let finite = [to_world.a, to_world.b, to_world.c, to_world.d, to_world.e, to_world.f].iter().all(|v| v.is_finite());
-    if !finite || to_world.det().abs() < 1e-12 || (sx - sy).abs() > 1e-9 * sx.max(sy) {
-        return Err(bad("refedit", "the reference must be scaled equally in X and Y (and not flat) to be edited in place"));
-    }
-    let chosen: Option<HashSet<Handle>> = match p.get("objects") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(a)) if a.eq_ignore_ascii_case("all") => None,
-        Some(Value::Array(a)) => {
-            let mut set = HashSet::new();
-            for v in a {
-                let h = handle_value(v).ok_or_else(|| bad("refedit", format!("`objects`: {v} is not an object handle")))?;
-                if blk.entities.get(h).is_none() {
-                    return Err(bad("refedit", format!("object {} is not in block \"{}\"", h.hex(), blk.name)));
-                }
-                set.insert(h);
-            }
-            if set.is_empty() {
-                return Err(bad("refedit", "`objects` is empty"));
-            }
-            Some(set)
-        }
-        Some(v) => return Err(bad("refedit", format!("`objects` must be \"all\" or an array of handles, got {v}"))),
-    };
-    let was_visible = d.entity(ih).is_some_and(|e| e.common.visible);
-    let mut r = RefEdit {
-        block: blk.name.clone(),
-        insert: ih,
-        insert_was_visible: was_visible,
-        space,
-        to_world,
-        items: Vec::new(),
-        ghosts: Vec::new(),
-        released: Vec::new(),
-    };
-    let doc = s.doc_mut()?;
-    for e in blk.entities.iter() {
-        let working = chosen.as_ref().is_none_or(|c| c.contains(&e.handle));
-        let h = doc.new_handle();
-        put(doc, &r, to_host(&to_world, e, h, !working))?;
-        if working {
-            r.items.push(WorkItem { copy: h, source: Some(e.handle) });
-        } else {
-            r.ghosts.push((h, e.handle));
-        }
-    }
-    doc.modify_entity(ih, |e| e.common.visible = false).map_err(|e| bad("refedit", e.to_string()))?;
-    let out = json!({ "block": r.block, "insert": ih.hex(), "working": hexes(r.items.iter().map(|i| i.copy)), "faded": r.ghosts.len() });
-    let sel: Vec<Handle> = r.items.iter().map(|i| i.copy).collect();
-    doc.refedit = Some(r);
-    s.set_selection(sel);
-    Ok(out)
+    let levels = vec![ChainLevel { block: blk, to_world, next: None }];
+    finish_edit(s, ih, space, levels, 1, p)
 }
 
 // ---------------- REFSET ----------------
@@ -373,6 +530,137 @@ pub(crate) fn locked(d: &Drawing, h: Handle) -> bool {
 }
 
 // ---------------- interactive ----------------
+
+/// REFEDIT's prompt: pick a reference, then (only when the pick point lands on more than one
+/// nesting level) choose which level to edit.
+#[derive(Default)]
+enum PickStage {
+    #[default]
+    Pick,
+    /// The pick found this chain of nesting levels (outermost first; `labels` is `"1".."N"`
+    /// for the keyword prompt); `outer` is the top-level reference to hide, `space` its space.
+    Choose { outer: Handle, space: Space, levels: Vec<ChainLevel>, labels: Vec<String> },
+}
+
+#[derive(Default)]
+struct RefeditM {
+    sel: SelectPhase,
+    stage: PickStage,
+}
+
+impl RefeditM {
+    /// Run REFEDIT on an already-resolved handle (a pickfirst selection, a scripted
+    /// `Input::Pick`, or a point that hit no nesting): exactly today's single-level path,
+    /// including its error messages.
+    fn run_picked(&mut self, s: &mut Session, hs: &[Handle]) -> Result<Step> {
+        if hs.is_empty() {
+            s.echo("0 found");
+            return Ok(Step::Continue);
+        }
+        let spec = super::super::find_command("refedit").ok_or_else(|| EngineError::UnknownCommand("refedit".into()))?;
+        (spec.run)(s, &json!({ "handles": hexes(hs.iter().copied()) }))?;
+        s.set_selection(Vec::new());
+        Ok(Step::Done)
+    }
+    /// A pick landed on more than one nesting level: tell the user what was found and wait for
+    /// a level choice.
+    fn offer_levels(&mut self, s: &mut Session, outer: Handle, space: Space, levels: Vec<ChainLevel>) -> Step {
+        let labels: Vec<String> = (1..=levels.len()).map(|i| i.to_string()).collect();
+        let desc = levels.iter().enumerate().map(|(i, lv)| format!("{}: {}", i + 1, lv.block.name)).collect::<Vec<_>>().join(", ");
+        s.echo(format!("Nested references under the pick point (outermost first): {desc}"));
+        self.stage = PickStage::Choose { outer, space, levels, labels };
+        Step::Continue
+    }
+    fn choose(&mut self, s: &mut Session, outer: Handle, space: Space, levels: Vec<ChainLevel>, n: usize) -> Result<Step> {
+        let out = finish_edit(s, outer, space, levels, n, &Value::Null)?;
+        s.echo(format!("{} object(s) in the working set.", out.get("working").and_then(Value::as_array).map_or(0, Vec::len)));
+        Ok(Step::Done)
+    }
+}
+
+impl Interactive for RefeditM {
+    fn name(&self) -> &'static str {
+        "REFEDIT"
+    }
+    fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        self.sel = SelectPhase::begin(s);
+        if self.sel.done {
+            let hs = self.sel.picked.clone();
+            return self.run_picked(s, &hs);
+        }
+        self.sel.single = true;
+        Ok(Step::Continue)
+    }
+    fn prompt(&self, _s: &Session) -> Prompt {
+        match &self.stage {
+            PickStage::Pick => {
+                let mut p = Prompt::new("Select reference", Accept::POINT);
+                p.picks_one = true;
+                p
+            }
+            PickStage::Choose { labels, .. } => {
+                let mut p = Prompt::new(format!("Enter nesting level to edit [{}] <1>", labels.join("/")), Accept::TEXT);
+                p.keywords = labels.clone();
+                p.default = Some("1".into());
+                p
+            }
+        }
+    }
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match std::mem::take(&mut self.stage) {
+            PickStage::Pick => match i {
+                Input::Cancel => Ok(Step::Cancel),
+                // A pickfirst selection, a group pick or a scripted `Input::Pick` already named
+                // a specific handle: no point to walk a nested chain from, so this is exactly
+                // today's single-level path.
+                Input::Pick(hs) => self.run_picked(s, &hs),
+                Input::Point(pt) => {
+                    let d = s.doc()?;
+                    let space = s.space();
+                    let ap = pick_aperture(s);
+                    let Some(ih) = crate::select::pick(d, &space, pt, ap) else {
+                        s.echo("0 found");
+                        return Ok(Step::Continue);
+                    };
+                    let nested = d.entity(ih).and_then(|e| match &e.kind {
+                        cadcraft_doc::EntityKind::Insert(ins) => d.block(&ins.block).cloned().map(|blk| (ins.clone(), blk)),
+                        _ => None,
+                    });
+                    let Some((ins, blk)) = nested else {
+                        return self.run_picked(s, &[ih]);
+                    };
+                    let to_world = ins.transform(blk.base.xy());
+                    let levels = nested_levels(d, blk, to_world, pt, ap);
+                    if levels.len() <= 1 {
+                        return self.run_picked(s, &[ih]);
+                    }
+                    Ok(self.offer_levels(s, ih, space, levels))
+                }
+                Input::Enter => {
+                    s.echo("0 found");
+                    Ok(Step::Continue)
+                }
+                _ => Ok(Step::Continue),
+            },
+            PickStage::Choose { outer, space, levels, labels } => match i {
+                Input::Cancel => Ok(Step::Cancel),
+                Input::Enter => self.choose(s, outer, space, levels, 1),
+                Input::Text(t) | Input::Keyword(t) => match t.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= levels.len() => self.choose(s, outer, space, levels, n),
+                    _ => {
+                        s.echo("Enter the number of the nesting level to edit.");
+                        self.stage = PickStage::Choose { outer, space, levels, labels };
+                        Ok(Step::Continue)
+                    }
+                },
+                _ => {
+                    self.stage = PickStage::Choose { outer, space, levels, labels };
+                    Ok(Step::Continue)
+                }
+            },
+        }
+    }
+}
 
 #[derive(Default)]
 enum RStage {

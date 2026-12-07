@@ -1,9 +1,11 @@
 //! Engine-only Linear placement: real prompt input/preview and saved DXF data.
 //! Pending authoring participates in save/close/recovery without mutating editor geometry.
+//! The same bottom section covers Rotation's own canvas-placement machine (`bparameter.rotation`,
+//! `RotationParameterM`), paired with BACTIONTOOL's already-interactive Rotate selection.
 use std::sync::Arc;
 
-use cadcraft_doc::dynblock::{self, ParameterKind};
-use cadcraft_doc::{Drawing, EntityKind};
+use cadcraft_doc::dynblock::{self, GripPart, ParameterKind};
+use cadcraft_doc::{Drawing, EntityKind, Handle};
 use cadcraft_engine::{EngineError, Input, Session};
 use cadcraft_geom::Vec2;
 use serde_json::json;
@@ -337,4 +339,268 @@ fn current_drawing_pending_authoring_recovers_and_saves_under_model_record() {
     assert_eq!((block.parameters.len(), block.actions.len()), (1, 0));
     assert!(reopened.block(CURRENT_DRAWING).is_none());
     assert_eq!(reopened.model.len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rotation canvas placement (`bparameter.rotation`, `RotationParameterM`), paired with
+// BACTIONTOOL's already-interactive Rotate selection (`SelectOnlyActionM`).
+// ---------------------------------------------------------------------------------------------
+
+/// Two lines: an unselected leaf (0,0)-(2,0) and a swing line (2,0)-(2,1) that a Rotate action
+/// will later pick, inside a fresh block whose reference sits away from the origin so dragging
+/// its grips is unambiguous. Mirrors `bactiontool_interactive.rs`'s own `editor`/`swing` fixture.
+fn rotation_editor() -> Session {
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    let b = s.execute("line", &json!({"points": [[2, 0], [2, 1]]})).unwrap();
+    s.execute("block", &json!({"name": "SWING", "base": [0, 0], "handles": [a["handles"][0], b["handles"][0]], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "SWING", "at": [100, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "SWING"})).unwrap();
+    s
+}
+
+fn rotation_swing(s: &Session) -> Handle {
+    s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).unwrap().handle
+}
+
+fn assert_rotation_saved(d: &Drawing) {
+    let block = dynblock::dynamic_block(d, "SWING").expect("saved dynamic parameter");
+    assert_eq!(block.parameters.len(), 1);
+    assert_eq!(block.actions.len(), 1);
+    let ParameterKind::Rotation { base, end, label, description, .. } = &block.parameters[0].kind else {
+        panic!("expected Rotation");
+    };
+    assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 2.0, 0.0));
+    assert_eq!(label, "Angle1");
+    assert_eq!(description, "");
+    assert!(matches!(block.actions[0].kind, dynblock::ActionKind::Rotate { .. }));
+    assert_eq!(block.actions[0].selection.len(), 1);
+}
+
+#[test]
+fn rotation_menu_start_two_points_preview_and_saved_parameter_use_json_defaults() {
+    let mut s = rotation_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.rotation").unwrap();
+    let first = s.current_prompt().expect("first point prompt");
+    assert!(first.accept.point && first.accept.enter);
+    assert_eq!(first.base, None);
+    assert_eq!(first.message, "Specify base point of Rotation parameter");
+    assert!(s.preview(Vec2::new(3.0, 4.0)).is_empty());
+    s.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+    let second = s.current_prompt().expect("second point prompt");
+    assert!(second.accept.point && second.accept.enter);
+    assert_eq!(second.base, Some(Vec2::ZERO));
+    assert_eq!(second.message, "Specify radius point of Rotation parameter");
+    for cursor in [Vec2::new(1.0, 1.0), Vec2::new(2.0, 0.0)] {
+        let preview = s.preview(cursor);
+        assert_eq!(preview.len(), 1);
+        let EntityKind::Line(line) = &preview[0].kind else { panic!("expected rubber band") };
+        assert_eq!(line.a.xy(), Vec2::ZERO);
+        assert_eq!(line.b.xy(), cursor);
+        assert_unchanged(&s, &before, &authoring);
+    }
+    s.input(Input::Point(Vec2::new(2.0, 0.0))).unwrap();
+    assert!(s.running.is_none());
+    assert!(s.preview(Vec2::ZERO).is_empty());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "placement is pending until BSAVE");
+    let be = s.state().unwrap().block_edit.as_ref().unwrap().clone();
+    assert!(matches!(be.pending_param, Some(cadcraft_engine::blockedit::PendingParam::Rotation(_))));
+}
+
+/// The full arc: canvas-placed Rotation parameter paired with BACTIONTOOL's already-interactive
+/// Rotate selection (no frame stage, unlike Stretch), a real BSAVE/BCLOSE, a real
+/// `cadcraft_io::write_dxf`/`read_dxf` byte round trip, and a real grip drag on the reopened
+/// reference proving the selected swing line actually rotates while the leaf line does not.
+#[test]
+fn rotation_canvas_placement_pairs_with_interactive_rotate_round_trips_and_drags_real_geometry() {
+    let mut s = rotation_editor();
+    s.start("bparameter.rotation").unwrap();
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    s.input(Input::Point(Vec2::new(2.0, 0.0))).unwrap();
+    assert!(s.running.is_none());
+
+    // BACTIONTOOL's interactive factory now offers Rotate selection for the pending Rotation
+    // parameter (`SelectOnlyActionM::new("rotate")`): only a selection, no frame stage.
+    s.set_selection(Vec::new());
+    s.cmdline("BACTIONTOOL").expect("interactive select-only Rotate action tool starts");
+    assert!(s.current_prompt().unwrap().accept.select);
+    let swing = rotation_swing(&s);
+    s.cmdline("W 1.5,-0.5 2.5,1.5").unwrap();
+    assert_eq!(s.selection(), vec![swing]);
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none(), "Enter after a nonempty pick finishes at once (no frame stage)");
+    let be = s.state().unwrap().block_edit.clone().unwrap();
+    assert!(matches!(be.pending_action, Some(cadcraft_engine::blockedit::PendingAction::Rotate(_))));
+    assert!(s.selection().is_empty(), "picked objects don't stay selected after the action tool finishes");
+
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_rotation_saved(s.doc().unwrap());
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert_rotation_saved(&reopened);
+
+    // A 90-degree drag of the rotation grip (radius 2, base at the origin) about the block's
+    // own base point: the selected swing line (2,0)-(2,1) turns to (0,2)-(-1,2); the unselected
+    // leaf line (0,0)-(2,0) stays exactly put.
+    let reference = reopened.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    let grips = dynblock::grips(&reopened, reference);
+    let end_grip = grips.iter().find(|g| g.part == GripPart::End).expect("the rotation grip is shown");
+    // The reference sits at world (100,0) (`rotation_editor`'s own INSERT), so the grip's own
+    // world position is the parameter base/radius point offset by that insertion point.
+    dynblock::drag_grip(&mut reopened, reference, end_grip.node, end_grip.part, Vec2::new(100.0, 2.0)).unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("reference") };
+    let lines: Vec<_> = reopened
+        .block(&ins.block)
+        .unwrap()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some((l.a.x, l.a.y, l.b.x, l.b.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.contains(&(0.0, 0.0, 2.0, 0.0)), "unselected leaf line stays still: {lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|&(ax, ay, bx, by)| (ax - 0.0).abs() < 1e-9 && (ay - 2.0).abs() < 1e-9 && (bx - (-1.0)).abs() < 1e-9 && (by - 2.0).abs() < 1e-9),
+        "selected swing line rotates 90 degrees about the parameter base: {lines:?}"
+    );
+
+    // `dynblock::set_property` on the Properties-palette label drives the same angle, proving
+    // the typed path (not just the grip) turns real geometry too.
+    dynblock::set_property(&mut reopened, reference, "Angle1", "180").unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("reference") };
+    let lines: Vec<_> = reopened
+        .block(&ins.block)
+        .unwrap()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some((l.a.x, l.a.y, l.b.x, l.b.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        lines.iter().any(|&(ax, ay, bx, by)| (ax - (-2.0)).abs() < 1e-9
+            && (ay - 0.0).abs() < 1e-9
+            && (bx - (-2.0)).abs() < 1e-9
+            && (by - (-1.0)).abs() < 1e-9),
+        "Angle1=180 rotates the swing line to the opposite side: {lines:?}"
+    );
+}
+
+/// A pickfirst selection present before BACTIONTOOL starts finishes the Rotate select-only
+/// action at once, the same way `SelectPhase::begin` already does for registered commands.
+#[test]
+fn rotation_pickfirst_selection_finishes_the_rotate_action_tool_without_a_prompt() {
+    let mut s = rotation_editor();
+    s.start("bparameter.rotation").unwrap();
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    s.input(Input::Point(Vec2::new(2.0, 0.0))).unwrap();
+    let swing = rotation_swing(&s);
+    s.set_selection(vec![swing]);
+    s.cmdline("BACTIONTOOL").unwrap();
+    assert!(s.running.is_none(), "pickfirst alone completes BACTIONTOOL");
+    assert!(matches!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action, Some(cadcraft_engine::blockedit::PendingAction::Rotate(_))));
+}
+
+#[test]
+fn rotation_escape_and_enter_at_either_stage_preserve_existing_parameter_and_action() {
+    for second_stage in [false, true] {
+        for escape in [false, true] {
+            let mut s = rotation_editor();
+            s.execute("bparameter", &json!({"type": "rotation", "base": [0, 0], "end": [2, 0], "label": "Kept"})).unwrap();
+            let handle = rotation_swing(&s).hex();
+            s.execute("bactiontool", &json!({"handles": [handle]})).unwrap();
+            let before = s.state().unwrap().doc.clone();
+            let authoring = pending(&s);
+            s.start("bparameter.rotation").unwrap();
+            if second_stage {
+                s.input(Input::Point(Vec2::ZERO)).unwrap();
+                assert_eq!(s.preview(Vec2::new(5.0, 6.0)).len(), 1);
+            }
+            assert_unchanged(&s, &before, &authoring);
+            if escape {
+                s.cancel();
+            } else {
+                s.cmdline("").unwrap();
+            }
+            assert!(s.running.is_none());
+            assert!(s.preview(Vec2::ZERO).is_empty());
+            assert_unchanged(&s, &before, &authoring);
+        }
+    }
+}
+
+#[test]
+fn rotation_same_point_reprompts_without_mutation_then_accepts_retry() {
+    let mut s = rotation_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.rotation").unwrap();
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    // `run_bparameter`'s own same-point rejection (base.near(end)) is echoed rather than
+    // bubbled out of `input` (mirroring Linear's own `cmdline`-based retry test above), keeping
+    // the radius-point prompt available for a real retry.
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    assert!(s.running.is_some());
+    assert_eq!(s.current_prompt().unwrap().base, Some(Vec2::ZERO));
+    assert_unchanged(&s, &before, &authoring);
+    s.input(Input::Point(Vec2::new(2.0, 0.0))).unwrap();
+    assert!(s.running.is_none());
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert!(dynblock::dynamic_block(s.doc().unwrap(), "SWING").is_some());
+}
+
+#[test]
+fn rotation_nonfinite_canvas_points_and_previews_are_rejected_without_poisoning_stage() {
+    let mut s = rotation_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.rotation").unwrap();
+    for second_stage in [false, true] {
+        if second_stage {
+            s.input(Input::Point(Vec2::ZERO)).unwrap();
+        }
+        let base = s.current_prompt().unwrap().base;
+        for point in [Vec2::new(f64::NAN, 0.0), Vec2::new(0.0, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, 2.0)] {
+            let result = s.input(Input::Point(point));
+            assert!(!matches!(result, Err(EngineError::Internal(..))));
+            assert!(s.running.is_some());
+            assert_eq!(s.current_prompt().unwrap().base, base);
+            assert!(s.preview(point).is_empty());
+            assert_unchanged(&s, &before, &authoring);
+        }
+    }
+    s.cancel();
+    assert_unchanged(&s, &before, &authoring);
+}
+
+#[test]
+fn rotation_outside_bedit_refuses_interactive_and_json_without_mutation() {
+    let mut s = Session::new();
+    let before = s.state().unwrap().doc.clone();
+    for result in [s.start("bparameter.rotation"), s.cmdline("BPARAMETER.ROTATION")] {
+        assert!(matches!(result, Err(EngineError::Disabled(..))), "{result:?}");
+    }
+    assert!(matches!(s.execute("bparameter.rotation", &json!({"base": [0, 0], "end": [2, 0]})), Err(EngineError::Disabled(..))));
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+#[test]
+fn rotation_programmatic_json_defaults_type_and_round_trips() {
+    let mut s = rotation_editor();
+    assert_eq!(s.execute("bparameter.rotation", &json!({"base": [0, 0], "end": [2, 0]})).unwrap(), json!({"node": 1}));
+    assert!(s.running.is_none());
+    let handle = rotation_swing(&s).hex();
+    s.execute("bactiontool", &json!({"handles": [handle]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_rotation_saved(s.doc().unwrap());
 }

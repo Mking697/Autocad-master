@@ -42,6 +42,13 @@ pub struct RefEdit {
     /// Block objects taken out of the working set with their edits (block coordinates, the block
     /// object's handle).
     pub released: Vec<Entity>,
+    /// When a *nested* reference was chosen (REFEDIT picked a block instance inside another
+    /// block instance), faded copies of the other objects at every level between the hidden
+    /// top-level reference and the edited one. They belong to no single block (each level may
+    /// be a different one), are never part of the working set, and REFSET can never promote
+    /// them into it; REFCLOSE only ever removes them, the same on Save or Discard. Empty for a
+    /// single-level edit.
+    pub chain_ghosts: Vec<Handle>,
 }
 
 impl RefEdit {
@@ -51,7 +58,7 @@ impl RefEdit {
     }
     /// Whether `h` is something the edit manages (working set, ghost, the hidden reference).
     pub fn owns(&self, h: Handle) -> bool {
-        h == self.insert || self.is_working(h) || self.ghosts.iter().any(|(g, _)| *g == h)
+        h == self.insert || self.is_working(h) || self.ghosts.iter().any(|(g, _)| *g == h) || self.chain_ghosts.contains(&h)
     }
 }
 
@@ -74,6 +81,9 @@ impl Drawing {
             }
         }
         for (g, _) in &r.ghosts {
+            self.remove_entity(*g);
+        }
+        for g in &r.chain_ghosts {
             self.remove_entity(*g);
         }
         let vis = r.insert_was_visible;

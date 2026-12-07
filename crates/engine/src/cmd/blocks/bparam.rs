@@ -1,6 +1,6 @@
 //! BPARAMETER and BACTIONTOOL: author one parameter and its paired action into the block being
-//! edited (BEDIT). Linear placement and paired-action selection have interactive prompt
-//! machines; JSON calls run immediately. Saved-graph parameter and action fields
+//! edited (BEDIT). Linear and Rotation placement and paired-action selection have interactive
+//! prompt machines; JSON calls run immediately. Saved-graph parameter and action fields
 //! are edited in place without graph regeneration. Fresh pending authoring is written on
 //! BSAVE/BSAVEAS (`cadcraft_doc::dynblock::author_*`). No draggable graph editor is provided.
 
@@ -29,6 +29,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
+        CommandSpec::new("bparameter.rotation", "Rotation", run_bparameter_rotation)
+            .menu(&["Tools", "Block Editor", "Parameter", "Rotation"])
+            .params(
+                "{base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \\\"Angle1\\\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} — same shape as BPARAMETER's type:\\\"rotation\\\" (`type` defaults to \\\"rotation\\\" here); existing-node edits: see BPARAMETER",
+            )
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(RotationParameterM::default()))),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -85,6 +92,58 @@ impl Interactive for LinearParameterM {
                         // Use the JSON run's validation and defaults, including same-point
                         // rejection. An error keeps the endpoint prompt available for retry.
                         run_bparameter(s, &json!({"base": [base.x, base.y], "end": [point.x, point.y]}))?;
+                        Ok(Step::Done)
+                    }
+                }
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+
+    fn preview(&self, _s: &Session, cursor: Vec2) -> Vec<EntityKind> {
+        match self.base {
+            Some(base) if cursor.is_finite() => vec![crate::cmd::helpers::line(base, cursor)],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Pick state stays local: neither pending authoring nor drawing changes before completion.
+/// Base and radius point define the parameter's starting angle and radius, mirroring
+/// [`LinearParameterM`]'s own two-point shape exactly.
+#[derive(Default)]
+struct RotationParameterM {
+    base: Option<Vec2>,
+}
+
+impl Interactive for RotationParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        match self.base {
+            None => Prompt::new("Specify base point of Rotation parameter", Accept::POINT),
+            Some(base) => Prompt::new("Specify radius point of Rotation parameter", Accept::POINT).base(base),
+        }
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                match self.base {
+                    None => {
+                        self.base = Some(point);
+                        Ok(Step::Continue)
+                    }
+                    Some(base) => {
+                        // Use the JSON run's validation and defaults, including same-point
+                        // rejection. An error keeps the radius-point prompt available for retry.
+                        run_bparameter(s, &json!({"type": "rotation", "base": [base.x, base.y], "end": [point.x, point.y]}))?;
                         Ok(Step::Done)
                     }
                 }
@@ -387,6 +446,20 @@ fn edit_existing_parameter(s: &mut Session, p: &Value) -> Result<Value> {
         *destination = edited;
     }
     Ok(json!({"node": node}))
+}
+
+/// BPARAMETER's Rotation menu/toolbar entry: shares BPARAMETER's own JSON form and node-edit
+/// path, defaulting `type` to "rotation" when a bare JSON call to this id omits it (the
+/// dedicated interactive factory above always supplies it explicitly).
+fn run_bparameter_rotation(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("type").is_some() || p.get("node").is_some() {
+        return run_bparameter(s, p);
+    }
+    let mut merged = p.clone();
+    if let Value::Object(map) = &mut merged {
+        map.insert("type".to_string(), Value::String("rotation".to_string()));
+    }
+    run_bparameter(s, &merged)
 }
 
 fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
