@@ -1,6 +1,6 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-05 · **Change:** moderate (F3 interactive Scale, saved-action selection/current-base editing and shared point-order safety verified; F3 remains open; prior saved-parameter value-set slice `226f6819` now recorded); previous change: moderate (P1-004 bounded clipping/native acceptance complete; whole P1 and reference/hardware gates remain open); previous change: moderate (F7 dimension-style picker subset accepted with parent CI/native checks; native raster pixel rendering and packaged smoke checks also passed; target-machine acceptance pending); previous change: moderate (Top-10 #4 /
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-07 · **Change:** moderate (F3: interactive XY parameter placement — canvas two-point factory paired with the existing XY+Move authoring — landed; F2: REFCLOSE Save now folds ATTSYNC into itself, reconciling every *other* reference's attributes, and REFEDIT offers every nesting level when a pick lands on a reference nested inside another; both remain open rows); previous change: moderate (F3 interactive Scale, saved-action selection/current-base editing and shared point-order safety verified; F3 remains open; prior saved-parameter value-set slice `226f6819` now recorded); previous change: moderate (P1-004 bounded clipping/native acceptance complete; whole P1 and reference/hardware gates remain open); previous change: moderate (F7 dimension-style picker subset accepted with parent CI/native checks; native raster pixel rendering and packaged smoke checks also passed; target-machine acceptance pending); previous change: moderate (Top-10 #4 /
 > F3 narrowed: BPARAMETER/BACTIONTOOL author one Linear parameter + one paired Stretch action per
 > block — DXF `ACAD_ENHANCEDBLOCK`/`ACAD_EVALUATION_GRAPH` data, proved by a real byte round trip
 > and a working stretch grip afterwards; the rest of F3 (other parameter/action types, a real
@@ -12,6 +12,29 @@ that closes it. Numbers and weights live in [target-app-parity.md](target-app-pa
 are Opus 5.5 agent-hours, calibrated as explained there. "Est." means a judgement from the cited
 evidence. Rows marked **[alpha blocker]** are what fails the [alpha gate](roadmap.md#alpha-gate);
 do them first.
+
+## F3 active update — 2026-12-07b (interactive XY parameter placement); F2 active update (REFCLOSE attribute sync, REFEDIT nested picking)
+
+BPARAMETER's XY parameter now has a canvas-placement interactive factory, mirroring Linear's and
+Rotation's own two-point-pick/rubber-band-preview/Enter-Escape-cancel machine, paired with the
+existing `author_xy_move` (XY+Move) authoring path (`crates/doc/src/dynblock/author.rs:109-404,
+658-663`) — previously XY authoring existed only as a JSON command with no interactive placement.
+New engine-only regressions (`crates/engine/tests/bparameter_interactive.rs`) cover the two-point
+placement/preview/cancel paths and JSON `type` defaulting for the new menu id.
+
+Separately: REFEDIT's reference picking now walks the whole nesting chain under the pick point,
+not just the outermost reference (`nested_levels`, `crates/engine/src/cmd/blocks/refedit.rs:100-
+163`); a pick that lands on more than one nesting level prompts for which one to edit (default 1,
+the outermost — unchanged behaviour when there is no ambiguity). And REFCLOSE Save now folds
+ATTSYNC into itself: when the edited reference's block gained or lost an attribute definition,
+`sync_except` (`crates/engine/src/cmd/blocks/attribs.rs:213-232`) reconciles every *other*
+reference of that block's attributes on save, rather than leaving them stale until an explicit
+ATTSYNC. Both are covered by `crates/engine/tests/it/refedit.rs`.
+
+Still open: no draggable Block Editor canvas UI for any parameter/action type; Alignment/Lookup
+parameters and Array/PolarStretch actions remain entirely absent; multi-parameter graphs remain
+unsupported (one parameter/action pair per block); editing an xref's own source drawing in place
+(not just REFEDIT's working-set model) remains open.
 
 ## F3 active update — 2026-12-07 (interactive Rotation parameter placement)
 

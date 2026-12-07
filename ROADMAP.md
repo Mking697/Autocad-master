@@ -8,7 +8,7 @@ not a fresh assessment or a guaranteed delivery date. No phase is accepted yet.
 
 **Stage: pre-alpha** · next: alpha, ~1 point (43% → ~44% ready for real work composite; the gate is per-workflow, not the composite) and ~100–160 Opus 5.5 hours away (the four failing core workflows of the [alpha gate](docs/roadmap.md#alpha-gate))
 
-> **Last reviewed:** 2026-11-30 · **Last updated:** 2026-11-30 · **Change:** major (full follow-up re-audit: ready for real work 41% → 43%, mainstream 30% → 31%, essentials unchanged at 48%; see [target-app-parity.md](docs/target-app-parity.md) for full evidence) · **Target:** Autodesk AutoCAD 2027
+> **Last reviewed:** 2026-12-07 · **Last updated:** 2026-12-07 · **Change:** moderate (targeted re-audit of only the rows touched since 2026-11-30: Blocks/attributes/xrefs/groups 40% → 50%, Hatch 38% → 39%, Layouts/plotting 41% → 44%; ready for real work 43% → 43.1% (rounds the same), mainstream 34% → 35%, essentials unchanged at 48%; see [target-app-parity.md](docs/target-app-parity.md) for full evidence) · **Target:** Autodesk AutoCAD 2027
 
 CADCraft targets full parity with AutoCAD (2D drafting first, then annotation, layouts and
 plotting, DWG, parametrics and 3D), plus what AutoCAD doesn't have: agent control over MCP, a
@@ -28,18 +28,18 @@ pre-alpha. Beta is ≈ 560–880 h away.
 |---|---|---|
 | Feature breadth (AutoCAD for Mac menu items with a live command) | **60%** (296 / 491; 2D menus only ≈ 65%) | measured ([parity-checklist.md](docs/parity-checklist.md) + UI-only commands) |
 | Ready for real work | **≈ 43%** | re-audited ([target-app-parity.md](docs/target-app-parity.md)) |
-| Mainstream practitioner (2D drafter) | **≈ 34%** (lower than the full number: file exchange, stability and interaction discounts multiply) | re-audited ([target-app-parity.md](docs/target-app-parity.md#mainstream-practitioner)) |
+| Mainstream practitioner (2D drafter) | **≈ 35%** (lower than the full number: file exchange, stability and interaction discounts multiply) | re-audited ([target-app-parity.md](docs/target-app-parity.md#mainstream-practitioner)) |
 | Essentials user | **≈ 48%** | re-audited ([target-app-parity.md](docs/target-app-parity.md#essentials-user)) |
 | Remaining to alpha | **≈ 100–160 h** (the gate rows) | estimated |
 | Remaining to beta | **≈ 560–880 h** (≈ 150–240 h elapsed with 4–6 agents) | estimated |
-| Remaining to full parity | **≈ 1,165–1,889 h** (≈ 280–450 h elapsed) | estimated |
+| Remaining to full parity | **≈ 1,140–1,860 h** (≈ 280–450 h elapsed) | estimated |
 
 ### Readiness by audience
 
 | Audience | Ready % | Opus 5.5 agent wall-clock hours to ~95% | Work that dominates |
 |---|---:|---|---|
 | Full target (ready for real work) | ≈ 43% | ≈ 1,020–1,650 h (≈ 70% parallelises across 4–6 agents: ≈ 270–430 h elapsed) | 3D kernel (300–450 h, still untouched), DWG/DXF binary fidelity, AutoLISP/ecosystem depth, a real draggable Block Editor UI (authoring is JSON-command-only), localization |
-| Mainstream practitioner (2D drafter) | ≈ 34% | ≈ 480–750 h (≈ 70% parallelises: ≈ 125–200 h elapsed) | lossless DWG exchange and a real-file corpus, custom-class entities through DWG (acadrust gap), precision input (tracking, dynamic input), 2D geometry precision (spline/ellipse offset, curve intersection), dynamic-block Block Editor UI, annotation depth |
+| Mainstream practitioner (2D drafter) | ≈ 35% | ≈ 470–735 h (≈ 70% parallelises: ≈ 125–195 h elapsed) | lossless DWG exchange and a real-file corpus, custom-class entities through DWG (acadrust gap), precision input (tracking, dynamic input), 2D geometry precision (spline/ellipse offset, curve intersection), a draggable dynamic-block Block Editor UI, annotation depth |
 | Essentials user | ≈ 48% | ≈ 130–210 h (≈ 50% parallelises across 3 agents: ≈ 55–105 h elapsed) | stubbed options in basic draw/modify commands (array grips, CV editing), opening DWGs people send, plot dialog |
 
 Hours are subsets (essentials ⊂ mainstream ⊂ full) and use the calibration in [target-app-parity.md](docs/target-app-parity.md#remaining-effort-and-how-it-was-calibrated): ≈ 25 commands
@@ -55,8 +55,8 @@ Hours are Opus 5.5 agent wall-clock hours, calibrated on this repo's own build: 
 
 | Dimension | Parity | Remaining (h) | Doc |
 |---|---:|---|---|
-| Features (depth, weighted by use) | 45% | 658–1,018 | [target-app-parity.md](docs/target-app-parity.md#by-feature-area-the-features-dimension) |
-| UI/UX fidelity | 50% | 80–140 | [ui-parity.md](docs/ui-parity.md) |
+| Features (depth, weighted by use) | 46% | 625–990 | [target-app-parity.md](docs/target-app-parity.md#by-feature-area-the-features-dimension) |
+| UI/UX fidelity | 51% | 75–130 | [ui-parity.md](docs/ui-parity.md) |
 | File formats | 34% | 150–250 | [file-format-parity.md](docs/file-format-parity.md) |
 | Hardware | 48% | 12–20 | [hardware-parity.md](docs/hardware-parity.md) |
 | Localization | 5% | 60–100 | [localization-parity.md](docs/localization-parity.md) |
@@ -77,9 +77,9 @@ Hours are Opus 5.5 agent wall-clock hours, calibrated on this repo's own build: 
 | Dimensions | 52% | 18–27 | [gaps.md](docs/gaps.md#features) |
 | Text and MTEXT | 35% | 30–45 | [gaps.md](docs/gaps.md#features) |
 | Leaders, tables, fields | 29% | 21–31 | [gaps.md](docs/gaps.md#features) |
-| Hatch and gradients | 38% | 13–22 | [gaps.md](docs/gaps.md#features) |
-| Blocks, attributes, xrefs, groups | 40% | 48–75 | [gaps.md](docs/gaps.md#features) |
-| Layouts, viewports, plotting | 41% | 26–40 | [gaps.md](docs/gaps.md#features) |
+| Hatch and gradients | 39% | 12–20 | [gaps.md](docs/gaps.md#features) |
+| Blocks, attributes, xrefs, groups | 50% | 35–58 | [gaps.md](docs/gaps.md#features) |
+| Layouts, viewports, plotting | 44% | 22–34 | [gaps.md](docs/gaps.md#features) |
 | Inquiry and utilities | 32% | 28–42 | [gaps.md](docs/gaps.md#features) |
 | Parametric constraints | 50% | 20–30 | [geometry-parity.md](docs/geometry-parity.md) |
 | 3D modelling and rendering | 2% | 300–450 | [gaps.md](docs/gaps.md#features) |
@@ -126,6 +126,7 @@ Ranked; detail and the full beta checklist in [docs/roadmap.md](docs/roadmap.md)
 
 | Date | Entry |
 |---|---|
+| 2026-12-07 | Targeted re-audit of only the rows touched by the 13 commits since 2026-11-30 (almost all one row): Blocks, attributes, xrefs, groups 40% → 50% (XY gained a full authoring slice + interactive placement; a Scale action pairs with Linear; interactive placement extended to Rotation/Move/Rotate/Flip; Linear/Rotation value-set limits now actually authored; a new capability — editing an existing saved dynamic-block graph's parameter/action fields — landed across 6 commits; REFEDIT offers every nesting level; REFCLOSE folds ATTSYNC in for every other reference; a stale "XCLIP has no SPATIAL_FILTER persistence" claim corrected). Hatch and gradients 38% → 39% (MPOLYGON read on DXF import). Layouts, viewports, plotting 41% → 44% (viewport twist now actually applied to the 2D display). Features dimension 45% → 46%, UI/UX fidelity 50% → 51%, ready for real work 42.7% → 43.1% (rounds unchanged at ≈43%), mainstream 34% → 35%, essentials unchanged at 48%. Feature breadth re-run fresh via `cargo xtask parity`: unchanged 296/491=60% (453 registered commands). Full detail and citations in [target-app-parity.md](docs/target-app-parity.md). |
 | 2026-11-30 | Full follow-up re-audit completing the 2026-11-23→2026-11-30 window (35 commits, 3 parallel agents, actual source + `git log --since`, not docs/gaps.md prose): features dimension 43% → 45% (Blocks/xrefs 30→40% biggest mover — five new dynamic-block authoring vertical slices + Polar/Xy/BasePoint grips + real XCLIP rendering; Dimensions 47→52% — DimStyle Manager dialog; Geometry precision 41→45% — exact line-ellipse math wired into OSNAP/TRIM/EXTEND; Layouts/plotting 38→41% — real binary CTB/STB plot-style codec; Modify 52→53%, Leaders 27→29%; 7 rows confirmed unchanged); ready for real work 41% → 43% (UI/UX 48→50%, File formats 31→34% with a stale "DWG data loss" claim corrected, Hardware 45→48% off a DX12/WARP graphics fix, Stability 42→43%); mainstream 30% → 31%, essentials unchanged at 48%. Full detail and citations in [target-app-parity.md](docs/target-app-parity.md). |
 | 2026-11-23 | Fresh full weighted parity re-audit (3 parallel agents, source + `git log --since=2026-10-24`, not docs/gaps.md prose): features dimension 41% → 43% (Modify, Geometry precision, Layers/properties, Dimensions, Leaders/tables, Hatch, Blocks/xrefs, Layouts/plotting, Inquiry/utilities and Collaboration all moved up on real evidence; Draw, Text/MTEXT, Parametric constraints and 3D confirmed genuinely unchanged); ready for real work 38% → 41%, mainstream 28% → 30%, essentials 46% → 48%. Two stale "doesn't exist" claims corrected (gradients already render properly; MVIEW Restore already works). Full detail and evidence citations in [target-app-parity.md](docs/target-app-parity.md). |
 | 2026-11-20 | Ribbon Quick Access Toolbar supports saved button choices, command enablement and narrow-window scrolling. Local Info Bar shows document/space/dirty state and launches registered commands/aliases. Contextual tabs and online collaboration remain pending; no readiness-percentage change. |
@@ -146,6 +147,7 @@ Ranked; detail and the full beta checklist in [docs/roadmap.md](docs/roadmap.md)
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | moderate | Targeted re-audit of rows touched since 2026-11-30: Blocks/attributes/xrefs/groups 40%→50%, Hatch 38%→39%, Layouts/plotting 41%→44%; features dimension 45%→46%, UI/UX 50%→51%, ready for real work 42.7%→43.1% (≈43% unchanged), mainstream 34%→35%, essentials unchanged. See [target-app-parity.md](docs/target-app-parity.md) revision history for the full breakdown. |
 | 2026-11-23 | major | Fresh full weighted re-audit: ready for real work 38% → 41%, mainstream 28% → 30%, essentials 46% → 48%; all Features and By-dimension table rows updated with evidence. See [target-app-parity.md](docs/target-app-parity.md) revision history for the full breakdown. |
 | 2026-11-20 | minor | U12 narrowed: Ribbon Quick Access Toolbar and local Info Bar; estimates unchanged. |
 | 2026-10-21 | trivial | Progress log: proxy objects keep their class through a save (#1812) |
