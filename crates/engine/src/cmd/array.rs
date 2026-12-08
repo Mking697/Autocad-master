@@ -571,7 +571,7 @@ impl RectM {
         let k = match i {
             Input::Enter => return self.finish(s),
             Input::Keyword(k) => k,
-            Input::Point(_) => return Err(other("Editing the array with grips is not available yet; choose an option.")),
+            Input::Point(p) => return self.grip_pick(s, p),
             _ => return Err(other("Invalid option keyword.")),
         };
         self.stage = match k.as_str() {
@@ -585,6 +585,36 @@ impl RectM {
             "Levels" => RStage::LevelsCount,
             _ => return Err(other("Invalid option keyword.")),
         };
+        Ok(Step::Continue)
+    }
+
+    /// The Cols/Rows count grips at the array's current (unrotated) layout: at the far end of
+    /// each axis from the base point, as [`cadcraft_doc::array_grips`] places them on a finished
+    /// array.
+    fn count_grips(&self) -> [(Vec2, Vec2, bool); 2] {
+        let cols_at = self.base + Vec2::X * (self.cs * self.cols.saturating_sub(1) as f64);
+        let rows_at = self.base + Vec2::Y * (self.rs * self.rows.saturating_sub(1) as f64);
+        [(cols_at, Vec2::X, true), (rows_at, Vec2::Y, false)]
+    }
+
+    /// A point picked at "Select grip to edit array": the nearest of the Cols/Rows count grips
+    /// sets that count from where the pick lies along the grip's axis (as dragging the grip on a
+    /// finished array does — see `array::grip::drag`), and the loop continues at Main.
+    fn grip_pick(&mut self, s: &mut Session, p: Vec2) -> Result<Step> {
+        if !p.is_finite() {
+            return Err(other("Requires a point."));
+        }
+        let local = p - self.base;
+        let (_, dir, is_cols) =
+            self.count_grips().into_iter().min_by(|a, b| a.0.dist(p).total_cmp(&b.0.dist(p))).ok_or_else(|| other("No count grip to edit."))?;
+        let n = self.objs.len();
+        if is_cols {
+            let max = max_count(s, self.rows.saturating_mul(self.levels), n);
+            self.cols = u64::from(grip::rounded_count(local.dot(dir), self.cs, max));
+        } else {
+            let max = max_count(s, self.cols.saturating_mul(self.levels), n);
+            self.rows = u64::from(grip::rounded_count(local.dot(dir), self.rs, max));
+        }
         Ok(Step::Continue)
     }
 }
@@ -944,7 +974,7 @@ impl PolarM {
         let k = match i {
             Input::Enter => return self.finish(s),
             Input::Keyword(k) => k,
-            Input::Point(_) => return Err(other("Editing the array with grips is not available yet; choose an option.")),
+            Input::Point(p) => return self.grip_pick(s, p),
             _ => return Err(other("Invalid option keyword.")),
         };
         self.stage = match k.as_str() {
@@ -959,6 +989,39 @@ impl PolarM {
             "Levels" => PStage::LevelsCount,
             _ => return Err(other("Invalid option keyword.")),
         };
+        Ok(Step::Continue)
+    }
+
+    /// A point picked at "Select grip to edit array": the nearest of the Items grip (always, at
+    /// the last item) and the Angle Between grip (once there are 3+ items, at the second item)
+    /// sets that quantity, exactly as dragging the same grip on a finished array does (see
+    /// `array::grip::drag`, which this mirrors on parameters not yet turned into a block).
+    fn grip_pick(&mut self, s: &mut Session, p: Vec2) -> Result<Step> {
+        if !p.is_finite() {
+            return Err(other("Requires a point."));
+        }
+        let base = self.base_point(s, self.center);
+        let params = self.params(base, self.center);
+        let ArrayKind::Polar(k) = params.kind.clone() else { return Err(other("Not a polar array.")) };
+        let last_local = grip::polar_item_local(&params, count32(self.items).saturating_sub(1));
+        let mut cands = vec![(base + last_local, last_local, true)];
+        if self.items >= 3 {
+            let second_local = grip::polar_item_local(&params, 1);
+            cands.push((base + second_local, second_local, false));
+        }
+        let (_, current_local, is_items) =
+            cands.into_iter().min_by(|a, b| a.0.dist(p).total_cmp(&b.0.dist(p))).ok_or_else(|| other("No count grip to edit."))?;
+        let local = p - base;
+        let n = self.objs.len();
+        if is_items {
+            let diff_deg = grip::angle_between_points(current_local, local, k.center);
+            let step_deg = k.angle_between();
+            let max = max_count(s, self.rows.saturating_mul(self.levels), n);
+            self.items = u64::from(grip::stepped_items(count32(self.items), diff_deg, step_deg, max));
+        } else {
+            let diff_deg = grip::angle_between_points(Vec2::ZERO, local, k.center);
+            self.fill = edit::fill_from_between(diff_deg, count32(self.items))?;
+        }
         Ok(Step::Continue)
     }
 
@@ -1195,5 +1258,112 @@ mod tests {
         // A full clockwise circle does not put the last item on top of the source.
         let c = at(&polar(4, -360.0));
         assert!(c[2].near(Vec2::new(0.0, 1.0), 1e-9));
+    }
+
+    /// The rectangular (or polar) array the model's last entity holds, once ARRAYRECT/ARRAYPOLAR
+    /// made it associative.
+    fn last_array(s: &Session) -> ArrayParams {
+        let d = s.doc().unwrap();
+        let e = d.model.last().unwrap();
+        d.array_params(e).expect("the array's block carries ArrayParams")
+    }
+
+    /// Select `h` so [`SelectPhase::begin`] picks it up at once (PICKFIRST), then start `cmd`.
+    fn start_with(s: &mut Session, cmd: &str, h: Handle) {
+        s.set_selection(vec![h]);
+        s.start(cmd).unwrap();
+    }
+
+    fn line_handle(s: &mut Session, a: [f64; 2], b: [f64; 2]) -> Handle {
+        let r = s.execute("line", &json!({"points": [a, b]})).unwrap();
+        Handle::parse_hex(r["handles"][0].as_str().unwrap()).unwrap()
+    }
+
+    /// Issue #gaps/array-grips: at ARRAYRECT's "Select grip to edit array" prompt, a picked point
+    /// near the Cols or Rows count grip changes that count, exactly like dragging the same grip
+    /// on a finished array (`array::grip::drag`) — it is no longer the "not available yet" stub.
+    #[test]
+    fn arrayrect_grip_pick_changes_cols_and_rows() {
+        let mut s = Session::new();
+        let h = line_handle(&mut s, [0.0, 0.0], [10.0, 0.0]);
+        start_with(&mut s, "arrayrect", h);
+
+        // Defaults from the 10-wide, zero-tall line's bounds (`RectM::ready`): base (5, 0), 4
+        // columns 15 apart, 3 rows 15 apart — so the Cols grip starts at (50, 0), the Rows grip
+        // at (5, 30).
+        //
+        // Pick near the Cols grip, further out: 75 along the axis at 15 apart rounds to 6
+        // columns (round(75 / 15) + 1).
+        s.input(Input::Point(Vec2::new(80.0, 0.0))).unwrap();
+        assert!(s.running.is_some(), "a grip pick keeps editing the array, not an error");
+        // Pick near the Rows grip, further out: 60 along the row axis rounds to 5 rows.
+        s.input(Input::Point(Vec2::new(5.0, 60.0))).unwrap();
+        s.input(Input::Enter).unwrap();
+        assert!(s.running.is_none(), "Enter after the grip picks creates the array");
+
+        let ArrayKind::Rect(r) = last_array(&s).kind else { panic!("not a rectangular array") };
+        assert_eq!((r.cols, r.rows), (6, 5), "the grip picks changed the counts, not an error");
+    }
+
+    /// A hostile point (NaN, infinite, huge) picked at "Select grip to edit array" is rejected
+    /// with an ordinary error and never panics or silently ends the command (#never-crash).
+    #[test]
+    fn arrayrect_grip_pick_never_panics_on_wild_points() {
+        let mut s = Session::new();
+        let h = line_handle(&mut s, [0.0, 0.0], [10.0, 0.0]);
+        start_with(&mut s, "arrayrect", h);
+        for p in [Vec2::new(f64::NAN, 0.0), Vec2::new(f64::INFINITY, 0.0), Vec2::new(1e300, -1e300)] {
+            let _ = s.input(Input::Point(p));
+            assert!(s.running.is_some(), "a hostile point never ends the command by itself");
+        }
+        // A finite point (even the base point itself) still picks the nearer grip without
+        // panicking.
+        s.input(Input::Point(Vec2::ZERO)).unwrap();
+        assert!(s.running.is_some());
+    }
+
+    /// ARRAYPOLAR's Items grip, picked as a point at "Select grip to edit array", changes the
+    /// item count while keeping the fill angle — the same semantics as `array::grip::drag` on a
+    /// finished array (it is no longer the "not available yet" stub).
+    #[test]
+    fn arraypolar_grip_pick_changes_items_keeping_fill() {
+        let mut s = Session::new();
+        let h = line_handle(&mut s, [0.0, 0.0], [1.0, 0.0]);
+        start_with(&mut s, "arraypolar", h);
+        // Center the array at the origin. The base point defaults to the first object's bounds
+        // centre (the line's midpoint, (0.5, 0)), since none is picked.
+        let base = Vec2::new(0.5, 0.0);
+        let center = Vec2::ZERO;
+        s.input(Input::Point(center)).unwrap();
+
+        // Defaults (`PolarM::default`): 6 items, a full 360° circle. The Items grip sits on the
+        // last item (index 5); work out exactly where with the same formula the command itself
+        // uses (`params`/`polar_item_local`), then pick one whole step backward round the
+        // circle — round(-1) items, to 5, while keeping the fill angle.
+        let p = params(
+            ArrayKind::Polar(PolarArray {
+                center: center - base,
+                items: 6,
+                fill: 360.0,
+                rotate: true,
+                rows: 1,
+                row_spacing: 0.0,
+                row_elevation: 0.0,
+            }),
+            1,
+            0.0,
+        );
+        let ArrayKind::Polar(k) = &p.kind else { panic!("not a polar array") };
+        let back_one_step = -k.angle_between().to_radians();
+        let last_local = grip::polar_item_local(&p, 5);
+        let pick_local = k.center + (last_local - k.center).rotate(back_one_step);
+        s.input(Input::Point(base + pick_local)).unwrap();
+        assert!(s.running.is_some(), "a grip pick keeps editing the array, not an error");
+        s.input(Input::Enter).unwrap();
+        assert!(s.running.is_none());
+
+        let ArrayKind::Polar(created) = last_array(&s).kind else { panic!("not a polar array") };
+        assert_eq!(created.items, 5, "the Items grip pick changed the count, not an error");
+        assert!((created.fill - 360.0).abs() < 1e-6, "the fill angle is kept");
     }
 }
