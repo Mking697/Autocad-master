@@ -1039,6 +1039,29 @@ pub struct RawTag {
 pub struct Unknown {
     pub dxf_type: String,
     pub tags: Vec<RawTag>,
+    /// Exact source-file record bytes of a DWG entity whose binary layout CADCraft's DWG bridge
+    /// doesn't model (a proxy entity, another application's custom class, …): present only when
+    /// the entity was read from a DWG whose decoder kept its raw bytes for a lossless round
+    /// trip. Saving back to DWG at the same version reuses them verbatim instead of CADCraft's
+    /// DXF text bridge losing the only copy that could ever write the entity back (#528/FF1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_dwg: Option<NativeDwg>,
+}
+
+/// A DWG entity's or non-graphical object's raw merged-stream record, kept so an unchanged one
+/// writes back to DWG byte for byte instead of CADCraft's DXF intermediate bridge losing it (the
+/// bridge carries text group codes, not binary records) and the save falling back to a rejection.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NativeDwg {
+    /// The DWG object type code the record was read with (0 for objects, which have none).
+    pub type_code: i16,
+    /// Handle-stream bit count the record needs to be re-framed with (R2010+ DWG).
+    pub handle_bits: i64,
+    /// The DWG version code (e.g. `"AC1032"`) the bytes are valid for: a save at a different
+    /// version can't reuse them, since the record layout isn't the same across versions.
+    pub version: String,
+    /// The exact merged-stream record bytes, between the length prefix and the CRC trailer.
+    pub data: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

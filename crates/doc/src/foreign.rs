@@ -25,6 +25,10 @@ pub struct ForeignObject {
     pub kind: String,
     /// Its groups after the type, as read.
     pub tags: Vec<RawTag>,
+    /// Exact source-file record bytes, when it was read from a DWG whose decoder kept them for
+    /// a lossless round trip of an object type CADCraft's DWG bridge doesn't model (see
+    /// [`crate::entity::NativeDwg`], used the same way here).
+    pub native_dwg: Option<crate::entity::NativeDwg>,
 }
 
 /// What an entity, table record or block carries beyond what CADCraft models.

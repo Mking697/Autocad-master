@@ -922,7 +922,7 @@ fn dictionary(h: Handle, owner: Handle, entries: &[(&str, Handle)]) -> ForeignOb
         tags.push(tag(3, *k));
         tags.push(tag(360, v.hex()));
     }
-    ForeignObject { handle: h, kind: "DICTIONARY".into(), tags }
+    ForeignObject { handle: h, kind: "DICTIONARY".into(), tags, native_dwg: None }
 }
 
 /// `tags` (a template's groups) as new record `h` owned by `owner`: the template's handle, owner
@@ -985,6 +985,7 @@ fn record_values(
                 handle: rd,
                 kind: "ACDB_BLOCKREPRESENTATION_DATA".into(),
                 tags: vec![tag(5, rd.hex()), tag(330, rep.hex()), tag(100, "AcDbBlockRepresentationData"), tag(70, "1"), tag(340, rec.hex())],
+                native_dwg: None,
             });
             objects.push(dictionary(cache, rep, &[("ACAD_ENHANCEDBLOCKDATA", data)]));
             objects.push(dictionary(data, cache, &[]));
@@ -1040,7 +1041,7 @@ fn record_values(
             write_value(&mut tags, v);
         }
         let h = d.new_handle();
-        objects.push(ForeignObject { handle: h, kind: "XRECORD".into(), tags: own(tags, h, data) });
+        objects.push(ForeignObject { handle: h, kind: "XRECORD".into(), tags: own(tags, h, data), native_dwg: None });
         add.push((key, h));
     }
     for (node, v) in set {
@@ -1062,7 +1063,7 @@ fn record_values(
                     vec![tag(100, "AcDbXrecord"), tag(280, "1"), tag(10, p.x.to_string()), tag(20, p.y.to_string()), tag(30, p.z.to_string())]
                 });
                 write_value(&mut tags, v);
-                objects.push(ForeignObject { handle: h, kind: "XRECORD".into(), tags: own(tags, h, data) });
+                objects.push(ForeignObject { handle: h, kind: "XRECORD".into(), tags: own(tags, h, data), native_dwg: None });
                 add.push((key, h));
             }
         }
@@ -1083,7 +1084,7 @@ fn record_values(
                 let h = d.new_handle();
                 let mut tags = vec![tag(5, h.hex()), tag(330, cache.hex()), tag(100, "AcDbXrecord"), tag(280, "1"), tag(1070, "3")];
                 write_history(&mut tags, p, old, v);
-                objects.push(ForeignObject { handle: h, kind: "XRECORD".into(), tags });
+                objects.push(ForeignObject { handle: h, kind: "XRECORD".into(), tags, native_dwg: None });
                 new_history = Some(h);
             }
         }
@@ -1285,7 +1286,7 @@ mod tests {
         tags.push(tag(100, section));
         tags.push(tag(305, label));
         tags.push(tag(306, ""));
-        ForeignObject { handle, kind: kind.into(), tags }
+        ForeignObject { handle, kind: kind.into(), tags, native_dwg: None }
     }
 
     /// A drawing with block "B" (no entities of its own) carrying one hand-authored Polar or Xy
@@ -1316,6 +1317,7 @@ mod tests {
             handle: graph,
             kind: "ACAD_EVALUATION_GRAPH".into(),
             tags: vec![tag(5, graph.hex()), tag(330, xdict.hex()), tag(100, "AcDbEvalGraph"), tag(360, param_h.hex())],
+            native_dwg: None,
         };
         let dict_obj = ForeignObject {
             handle: xdict,
@@ -1329,6 +1331,7 @@ mod tests {
                 tag(3, "ACAD_ENHANCEDBLOCK"),
                 tag(360, graph.hex()),
             ],
+            native_dwg: None,
         };
         let f = std::sync::Arc::make_mut(&mut d.foreign);
         f.targets.insert(record_handle, key.clone());
@@ -1349,7 +1352,7 @@ mod tests {
         tags.push(tag(100, "AcDbBlock1PtParameter"));
         tags.extend(pt(1010, at));
         tags.push(tag(93, "11")); // the grip's id
-        ForeignObject { handle, kind: "BLOCKBASEPOINTPARAMETER".into(), tags }
+        ForeignObject { handle, kind: "BLOCKBASEPOINTPARAMETER".into(), tags, native_dwg: None }
     }
 
     /// A drawing with block "B" (no entities of its own) carrying one hand-authored BasePoint
@@ -1381,6 +1384,7 @@ mod tests {
             handle: graph,
             kind: "ACAD_EVALUATION_GRAPH".into(),
             tags: vec![tag(5, graph.hex()), tag(330, xdict.hex()), tag(100, "AcDbEvalGraph"), tag(360, param_h.hex())],
+            native_dwg: None,
         };
         let dict_obj = ForeignObject {
             handle: xdict,
@@ -1394,6 +1398,7 @@ mod tests {
                 tag(3, "ACAD_ENHANCEDBLOCK"),
                 tag(360, graph.hex()),
             ],
+            native_dwg: None,
         };
         let f = std::sync::Arc::make_mut(&mut d.foreign);
         f.targets.insert(record_handle, key.clone());

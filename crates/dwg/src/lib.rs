@@ -64,6 +64,38 @@ fn mb(n: u64) -> String {
     if m >= 100.0 { format!("{m:.0} MB") } else { format!("{m:.1} MB") }
 }
 
+/// A DWG entity's or object's exact source-file record bytes, kept outside the DXF text bridge
+/// (which has no way to carry binary data) so that saving an unchanged one back to DWG can write
+/// it back verbatim instead of losing it or rejecting the save.
+///
+/// `acadrust`'s own reader already fills this in on its `UnknownEntity`/`ObjectType::Unknown`
+/// when it can't interpret a record, and its own writer already round-trips it losslessly when
+/// asked to re-encode the same document (see [`Limits`] module doc and `dwg_writer.rs`'s
+/// "compatible raw DWG data is required" check) — nothing here changes that dependency. What's
+/// missing is carrying the bytes across CADCraft's own DWG→DXF text→DWG bridge, which otherwise
+/// discards them before the writer ever sees them again. [`dwg_to_dxf_noted_native`] captures
+/// them on read; [`dxf_to_dwg_as_native`] reattaches them on write, by handle.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct NativePayload {
+    /// The DWG object type code the record was read with.
+    pub type_code: i16,
+    /// Handle-stream bit count the record needs to be re-framed with (R2010+ DWG).
+    pub handle_bits: i64,
+    /// The DWG version code (e.g. "AC1032") the bytes were read from: a save at a different
+    /// version can't reuse them (the record layout isn't the same across versions).
+    pub version: String,
+    /// The exact merged-stream record bytes, between the length prefix and the CRC trailer.
+    pub data: Vec<u8>,
+}
+
+/// [`NativePayload`]s by their record's handle (the numeric value, not a `cadcraft_doc::Handle`,
+/// to keep this crate free of a dependency on `cadcraft_doc`).
+pub type NativePayloads = std::collections::HashMap<u64, NativePayload>;
+
+/// Most records [`NativePayload`]s are captured or reattached for in one document: a file with
+/// unbounded unknown records (hostile or merely huge) is capped rather than copying all of it.
+const MAX_NATIVE: usize = 200_000;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod mleader_style;
 
@@ -91,6 +123,16 @@ mod native {
     /// file, and the notes say how many were skipped and of which types, so a partial read never
     /// passes for a complete one.
     pub fn dwg_to_dxf_noted(bytes: &[u8], limits: Limits) -> Result<(Vec<u8>, Vec<String>), String> {
+        dwg_to_dxf_noted_native(bytes, limits).map(|(dxf, notes, _)| (dxf, notes))
+    }
+
+    /// [`dwg_to_dxf_noted`], also returning the exact source bytes of every entity and object
+    /// `acadrust` read but doesn't model as one of its own types (proxy entities, other
+    /// applications' custom classes, …): see [`super::NativePayload`]. Saving the resulting
+    /// drawing back to DWG unchanged can hand these to [`dxf_to_dwg_as_native`] so the record
+    /// round-trips byte for byte, instead of CADCraft's own DXF text bridge losing the only copy
+    /// of it that could ever write it back.
+    pub fn dwg_to_dxf_noted_native(bytes: &[u8], limits: Limits) -> Result<(Vec<u8>, Vec<String>, super::NativePayloads), String> {
         if bytes.len() > limits.max_dwg_bytes {
             return Err(format!("DWG: the file is {}, larger than the {} CADCraft opens", mb(bytes.len() as u64), mb(limits.max_dwg_bytes as u64)));
         }
@@ -115,6 +157,7 @@ mod native {
             let (s, were) = if orphans == 1 { ("", "was") } else { ("s", "were") };
             notes.push(format!("DWG: {orphans} DGN line style component{s} that no line style definition uses {were} left out"));
         }
+        let native = capture_native(&doc);
         let mut out = CappedWriter { buf: Vec::new(), limit: limits.max_dxf_bytes, exceeded: false };
         let written = std::panic::catch_unwind(AssertUnwindSafe(|| acadrust::DxfWriter::new(&doc).write_to_writer(&mut out)))
             .map_err(|_| "the DWG→DXF conversion failed on this file".to_string())?;
@@ -127,7 +170,107 @@ mod native {
             ));
         }
         written.map_err(|e| format!("DWG→DXF: {e}"))?;
-        Ok((add_header_vars(out.buf, &doc.header), notes))
+        Ok((add_header_vars(out.buf, &doc.header), notes, native))
+    }
+
+    /// The DWG version code [`acadrust::DxfVersion`] writes as (`"AC1032"`, …), or `None` for a
+    /// code [`super::VERSIONS`] doesn't list (a hostile or future value stored in a drawing).
+    fn version_code(version: acadrust::DxfVersion) -> Option<&'static str> {
+        super::VERSIONS.iter().map(|(code, _)| *code).find(|code| parse_version(code) == Some(version))
+    }
+
+    /// Parses a DWG version code (`"AC1032"`), or `None` for one CADCraft doesn't write.
+    fn parse_version(version: &str) -> Option<acadrust::DxfVersion> {
+        match version.trim().to_ascii_uppercase().as_str() {
+            "AC1014" => Some(acadrust::DxfVersion::AC1014),
+            "AC1015" => Some(acadrust::DxfVersion::AC1015),
+            "AC1018" => Some(acadrust::DxfVersion::AC1018),
+            "AC1021" => Some(acadrust::DxfVersion::AC1021),
+            "AC1024" => Some(acadrust::DxfVersion::AC1024),
+            "AC1027" => Some(acadrust::DxfVersion::AC1027),
+            "AC1032" => Some(acadrust::DxfVersion::AC1032),
+            _ => None,
+        }
+    }
+
+    /// The [`super::NativePayload`]s of every entity and object `doc` holds raw source bytes
+    /// for: `acadrust`'s own reader fills `raw_dwg_data` in when it can't interpret a record
+    /// (see its `UnknownEntity`/`ObjectType::Unknown` doc comments), which this crate's DXF text
+    /// bridge otherwise has no way to carry further. Capped at [`super::MAX_NATIVE`]
+    /// records: a hostile file with unbounded unknown records keeps this bounded rather than an
+    /// unlimited memory copy of the whole file's payloads.
+    fn capture_native(doc: &acadrust::CadDocument) -> super::NativePayloads {
+        use acadrust::entities::EntityType;
+        use acadrust::objects::ObjectType;
+        let mut out = super::NativePayloads::new();
+        for e in doc.entities() {
+            if out.len() >= super::MAX_NATIVE {
+                break;
+            }
+            if let EntityType::Unknown(u) = e
+                && let Some(data) = u.raw_dwg_data.as_ref()
+                && let Some(version) = u.dwg_source_version.and_then(version_code)
+            {
+                out.insert(
+                    u.common.handle.value(),
+                    super::NativePayload {
+                        type_code: u.dwg_type_code,
+                        handle_bits: u.dwg_handle_bits,
+                        version: version.to_string(),
+                        data: data.clone(),
+                    },
+                );
+            }
+        }
+        for o in doc.objects.values() {
+            if out.len() >= super::MAX_NATIVE {
+                break;
+            }
+            if let ObjectType::Unknown { handle, raw_dwg_data: Some(data), raw_dwg_handle_bits, raw_dwg_version: Some(version), .. } = o
+                && let Some(version) = version_code(*version)
+            {
+                out.insert(
+                    handle.value(),
+                    super::NativePayload { type_code: 0, handle_bits: *raw_dwg_handle_bits, version: version.to_string(), data: data.clone() },
+                );
+            }
+        }
+        out
+    }
+
+    /// Reattaches `native`'s raw bytes (by handle) onto `doc`'s matching unknown entities and
+    /// objects, so `acadrust`'s own DWG writer can round-trip them verbatim instead of rejecting
+    /// the save for want of a native encoder. A payload whose [`super::NativePayload::version`]
+    /// doesn't match `doc`'s is left unattached: the record layout differs across versions, and
+    /// `acadrust`'s writer already rejects a version mismatch on its own raw data the same way,
+    /// so this never hands it bytes it could misread as another version's record.
+    fn apply_native(doc: &mut acadrust::CadDocument, native: &super::NativePayloads) {
+        use acadrust::entities::EntityType;
+        use acadrust::objects::ObjectType;
+        let Some(target) = version_code(doc.version) else { return };
+        for e in doc.entities_mut() {
+            if let EntityType::Unknown(u) = e
+                && let Some(p) = native.get(&u.common.handle.value())
+                && p.version == target
+                && let Some(version) = parse_version(&p.version)
+            {
+                u.raw_dwg_data = Some(p.data.clone());
+                u.dwg_handle_bits = p.handle_bits;
+                u.dwg_type_code = p.type_code;
+                u.dwg_source_version = Some(version);
+            }
+        }
+        for o in doc.objects.values_mut() {
+            if let ObjectType::Unknown { handle, raw_dwg_data, raw_dwg_handle_bits, raw_dwg_version, .. } = o
+                && let Some(p) = native.get(&handle.value())
+                && p.version == target
+                && let Some(version) = parse_version(&p.version)
+            {
+                *raw_dwg_data = Some(p.data.clone());
+                *raw_dwg_handle_bits = p.handle_bits;
+                *raw_dwg_version = Some(version);
+            }
+        }
     }
 
     /// Most record types named in the skipped-records note.
@@ -425,23 +568,23 @@ mod native {
     /// Convert DXF bytes into a DWG file of the DXF's version, and at least AutoCAD 2004
     /// (AC1018).
     pub fn dxf_to_dwg(dxf: &[u8]) -> Result<Vec<u8>, String> {
-        convert(dxf, None)
+        convert(dxf, None, None)
     }
 
     /// Convert DXF bytes into a DWG file of `version`, a code from [`super::VERSIONS`] ("AC1032"),
     /// whatever version the DXF declares.
     pub fn dxf_to_dwg_as(dxf: &[u8], version: &str) -> Result<Vec<u8>, String> {
-        let v = match version.trim().to_ascii_uppercase().as_str() {
-            "AC1014" => acadrust::DxfVersion::AC1014,
-            "AC1015" => acadrust::DxfVersion::AC1015,
-            "AC1018" => acadrust::DxfVersion::AC1018,
-            "AC1021" => acadrust::DxfVersion::AC1021,
-            "AC1024" => acadrust::DxfVersion::AC1024,
-            "AC1027" => acadrust::DxfVersion::AC1027,
-            "AC1032" => acadrust::DxfVersion::AC1032,
-            _ => return Err(super::unsupported(version)),
-        };
-        convert(dxf, Some(v))
+        let v = parse_version(version).ok_or_else(|| super::unsupported(version))?;
+        convert(dxf, Some(v), None)
+    }
+
+    /// [`dxf_to_dwg_as`], reattaching `native`'s raw record bytes (by handle, see
+    /// [`super::NativePayload`]) onto the matching unknown entities and objects before writing,
+    /// so a drawing that read them from a DWG and didn't change them writes them back verbatim
+    /// instead of CADCraft's DXF text bridge losing them and the save being rejected.
+    pub fn dxf_to_dwg_as_native(dxf: &[u8], version: &str, native: &super::NativePayloads) -> Result<Vec<u8>, String> {
+        let v = parse_version(version).ok_or_else(|| super::unsupported(version))?;
+        convert(dxf, Some(v), Some(native))
     }
 
     /// The current dimension and text styles' names from their handles: a DWG stores the
@@ -478,7 +621,7 @@ mod native {
         }
     }
 
-    fn convert(dxf: &[u8], version: Option<acadrust::DxfVersion>) -> Result<Vec<u8>, String> {
+    fn convert(dxf: &[u8], version: Option<acadrust::DxfVersion>, native: Option<&super::NativePayloads>) -> Result<Vec<u8>, String> {
         // Reject a pathologically large DXF before handing it to the third-party decoder, which
         // allocates tables and section buffers from the input's declared sizes and cannot be
         // interrupted once it starts (CWE-789). This bounds the large-input variant; the decoder
@@ -502,6 +645,9 @@ mod native {
             // only the DWG is newer.
             None if doc.version < MIN_DWG_VERSION => doc.version = MIN_DWG_VERSION,
             None => {}
+        }
+        if let Some(native) = native {
+            apply_native(&mut doc, native);
         }
         other_layout_owners(&mut doc);
         table_style_rows(&mut doc, true);
@@ -609,7 +755,7 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{dwg_to_dxf, dwg_to_dxf_noted, dwg_to_dxf_with, dxf_to_dwg, dxf_to_dwg_as};
+pub use native::{dwg_to_dxf, dwg_to_dxf_noted, dwg_to_dxf_noted_native, dwg_to_dxf_with, dxf_to_dwg, dxf_to_dwg_as, dxf_to_dwg_as_native};
 
 /// The error for a DWG version CADCraft can't write.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -627,6 +773,10 @@ pub fn dwg_to_dxf_noted(_bytes: &[u8], _limits: Limits) -> Result<(Vec<u8>, Vec<
     Err("DWG files can't be opened in the web build yet; save as DXF".into())
 }
 #[cfg(target_arch = "wasm32")]
+pub fn dwg_to_dxf_noted_native(_bytes: &[u8], _limits: Limits) -> Result<(Vec<u8>, Vec<String>, NativePayloads), String> {
+    Err("DWG files can't be opened in the web build yet; save as DXF".into())
+}
+#[cfg(target_arch = "wasm32")]
 pub fn dwg_to_dxf_with(_bytes: &[u8], _limits: Limits) -> Result<Vec<u8>, String> {
     Err("DWG files can't be opened in the web build yet; save as DXF".into())
 }
@@ -636,6 +786,10 @@ pub fn dxf_to_dwg(_dxf: &[u8]) -> Result<Vec<u8>, String> {
 }
 #[cfg(target_arch = "wasm32")]
 pub fn dxf_to_dwg_as(_dxf: &[u8], _version: &str) -> Result<Vec<u8>, String> {
+    Err("DWG files can't be written in the web build yet; save as DXF".into())
+}
+#[cfg(target_arch = "wasm32")]
+pub fn dxf_to_dwg_as_native(_dxf: &[u8], _version: &str, _native: &NativePayloads) -> Result<Vec<u8>, String> {
     Err("DWG files can't be written in the web build yet; save as DXF".into())
 }
 
@@ -679,6 +833,25 @@ mod tests {
         // rather than crashing (and rejects oversized input before decoding).
         assert!(dxf_to_dwg(b"not a dxf file").is_err());
         assert!(dxf_to_dwg(b"").is_err());
+    }
+
+    /// A corrupted or hostile native payload (garbage data, a nonsensical handle-bit count, a
+    /// made-up type code) handed to [`dxf_to_dwg_as_native`] for reattachment must only ever
+    /// surface as an `Err` (or a clean write), never as a panic escaping the DWG writer (#528/FF1).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn malformed_native_payload_does_not_panic() {
+        let dxf = b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n  0\nACAD_PROXY_ENTITY\n  5\n2\n  8\n0\n  0\nENDSEC\n  0\nEOF\n";
+        let mut native = NativePayloads::new();
+        native.insert(2, NativePayload { type_code: -1, handle_bits: i64::MAX, version: "AC1032".into(), data: vec![0xFF, 0x00, 0x7F, 0x80] });
+        // Whether this ends up as a clean error or a successful write is secondary; the point
+        // is that reaching this line at all (instead of the test harness reporting a panic)
+        // proves the malformed payload didn't escape as an unwind.
+        let _ = dxf_to_dwg_as_native(dxf, "AC1032", &native);
+
+        // Truncated to nothing at all is just as hostile.
+        native.insert(2, NativePayload { type_code: 0, handle_bits: 0, version: "AC1032".into(), data: vec![] });
+        let _ = dxf_to_dwg_as_native(dxf, "AC1032", &native);
     }
 
     /// A DXF with one DIMENSION per (text, group 70, subclass, points) row.

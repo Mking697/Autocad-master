@@ -118,7 +118,12 @@ fn read(bytes: &[u8], _name: &str) -> Result<cadcraft_engine::doc::Drawing, Stri
         let mut f = Foreign::default();
         let tag = |code, value: &str| RawTag { code, value: value.into() };
         f.records.insert(("BLOCK_RECORD".into(), "*MODEL_SPACE".into()), ForeignExtra { xdict: Some(Handle(0xF00)), ..Default::default() });
-        f.objects.push(ForeignObject { handle: Handle(0xF00), kind: "DICTIONARY".into(), tags: vec![tag(3, "ACAD_ENHANCEDBLOCK"), tag(360, "F01")] });
+        f.objects.push(ForeignObject {
+            handle: Handle(0xF00),
+            kind: "DICTIONARY".into(),
+            tags: vec![tag(3, "ACAD_ENHANCEDBLOCK"), tag(360, "F01")],
+            native_dwg: None,
+        });
         d.foreign = std::sync::Arc::new(f);
     }
     Ok(d)
