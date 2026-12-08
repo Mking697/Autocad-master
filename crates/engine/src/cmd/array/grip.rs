@@ -54,7 +54,7 @@ pub(super) fn run_grip(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The largest count `which`'s axis may take without the array exceeding [`MAX_ARRAY_ITEMS`] or
 /// MAXARRAY, given the other axis holds `other` items and the array has `levels` levels.
-fn max_for_axis(s: &Session, other: u32, levels: u32) -> u64 {
+pub(super) fn max_for_axis(s: &Session, other: u32, levels: u32) -> u64 {
     let denom = u64::from(other).saturating_mul(u64::from(levels)).max(1);
     (MAX_ARRAY_ITEMS / denom).max(1).min((s.settings.maxarray / denom).max(1))
 }
@@ -63,7 +63,7 @@ fn max_for_axis(s: &Session, other: u32, levels: u32) -> u64 {
 /// rounds to: the nearest whole count, clamped to `[1, max]` (AutoCAD never allows 0, and a
 /// hostile drag distance never grows the array past the limit). Never panics: float-to-int casts
 /// in Rust saturate rather than overflow.
-fn rounded_count(len: f64, spacing: f64, max: u64) -> u32 {
+pub(super) fn rounded_count(len: f64, spacing: f64, max: u64) -> u32 {
     if !len.is_finite() || spacing.abs() < 1e-12 {
         return 1;
     }
@@ -80,7 +80,7 @@ fn rounded_count(len: f64, spacing: f64, max: u64) -> u32 {
 /// either direction, is never ambiguous with wrapping round the circle. Never panics (a
 /// degenerate `step_deg` near zero, or a non-finite `diff_deg`, falls back to the unchanged
 /// count rather than dividing by zero or casting NaN).
-fn stepped_items(cur_items: u32, diff_deg: f64, step_deg: f64, max: u64) -> u32 {
+pub(super) fn stepped_items(cur_items: u32, diff_deg: f64, step_deg: f64, max: u64) -> u32 {
     let max32 = max.min(u64::from(u32::MAX)) as f64;
     if !diff_deg.is_finite() || step_deg.abs() < 1e-9 {
         return (f64::from(cur_items)).clamp(1.0, max32) as u32;
@@ -95,7 +95,7 @@ fn stepped_items(cur_items: u32, diff_deg: f64, step_deg: f64, max: u64) -> u32 
 /// seen from `center`: `atan2` of both, wrapped to `(-180, 180]` so a drag distance never
 /// overflows a multi-turn angle. Finite whenever `from` and `to` are (callers check the drag
 /// point before calling this).
-fn angle_between_points(from: Vec2, to: Vec2, center: Vec2) -> f64 {
+pub(super) fn angle_between_points(from: Vec2, to: Vec2, center: Vec2) -> f64 {
     let a0 = (from.y - center.y).atan2(from.x - center.x);
     let a1 = (to.y - center.y).atan2(to.x - center.x);
     let raw = a1 - a0;
@@ -104,7 +104,7 @@ fn angle_between_points(from: Vec2, to: Vec2, center: Vec2) -> f64 {
 
 /// Local point of polar array item `i` (row 0, level 0); the array's base point (local (0, 0))
 /// when there is no such item (never panics on a hostile/empty item list).
-fn polar_item_local(p: &cadcraft_doc::ArrayParams, i: u32) -> Vec2 {
+pub(super) fn polar_item_local(p: &cadcraft_doc::ArrayParams, i: u32) -> Vec2 {
     p.items().unwrap_or_default().into_iter().find(|it| it.i == i && it.j == 0 && it.level == 0).map(|it| it.insert.xy()).unwrap_or(Vec2::ZERO)
 }
 
