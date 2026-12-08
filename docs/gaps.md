@@ -70,6 +70,74 @@ file-lock environment issue unrelated to this change (proved by every affected c
 passing when run individually, including `cadcraft-cli`'s own suite). Full `cargo xtask ci`
 (fmt/clippy/i18n/assets/layers/wasm stages) still needs a clean rerun once that clears.
 
+## Phase 1 (alpha gate) update — 2026-12-08b (4 parallel agents: F3 Alignment, FF1 native-content preservation, U4 array grip editing, F14 PUBLISH dialog)
+
+Owner's machine powered off mid-session (subagents in flight); recovered the complete,
+uncommitted Polar canvas-placement slice (see entry below) and verified/committed it first, then
+dispatched 4 fresh parallel subagents into separate `git worktree`s (own branch + own
+`CARGO_TARGET_DIR` each) across Phase 1's remaining disjoint areas. Two of the four hit a
+transient Anthropic API rate-limit mid-build (not a code defect) after already writing real,
+mostly-complete diffs; each was re-dispatched as a narrow "finish verifying, don't redesign" task
+rather than redone from scratch. Every slice was independently re-verified by the parent (fresh
+`cargo fmt --check`/`clippy -D warnings`/full crate test runs in the parent's own session, not
+taken on any subagent's self-report) before merging and pushing:
+
+1. **F3: Alignment parameter authoring** (`crates/doc/src/dynblock/author.rs`'s `AlignmentParam`/
+   `alignment_object`/`author_alignment`, `crates/engine/src/blockedit.rs`'s `PendingParam::Alignment`,
+   `crates/engine/src/cmd/blocks/bparam.rs`'s `bparameter.alignment` + `AlignmentParameterM`
+   interactive two-point factory). Matches real AutoCAD's shape: no Properties-palette entry, no
+   paired action (same "parameter with no action" pattern as Visibility). 3 new doc-crate tests.
+   Real grip display/drag and geometry-snap alignment behaviour remain unimplemented (reader-only
+   shape so far) — a future increment, documented in the new code's own doc comments.
+2. **FF1: unsupported-DWG-content preservation** (`crates/io/src/dwg_native.rs` new; `ForeignObject`
+   gained a `native_dwg: Option<...>` field capturing/reattaching opaque native DWG bytes for object
+   classes CADCraft doesn't model, matched by handle + exact DWG version string). New hostile-input
+   regression (`malformed_native_payload_does_not_panic`): garbage bytes, an out-of-range handle and
+   an empty payload all return `Err`, never panic, via the existing `catch_unwind` guard in
+   `convert()`. Known, disclosed limitations (not regressions): a SAVEAS to a different DWG version or
+   a handle renumbering silently drops the preserved native bytes with no user-facing note; a
+   `MAX_NATIVE` cap (200,000) silently truncates further records past that count, unlike the existing
+   skipped-records notification path elsewhere in the codebase — both are candidates for a future
+   follow-up, not fixed this slice.
+3. **U4 (part of Phase 1 item 3, precision input): array grip editing** (`crates/engine/src/cmd/
+   array.rs`'s `RectM::grip_pick`/`PolarM::grip_pick`, `array/grip.rs`'s newly-`pub(super)` helpers),
+   replacing ARRAYRECT/ARRAYPOLAR's "Select grip to edit array" prompt-stage stub: dragging the
+   Cols/Rows count grips or the Items/Angle-Between grips on a finished array now actually changes
+   the array, via the same `rounded_count`/`stepped_items`/`fill_from_between` math the rest of the
+   array machinery already used. 3 new tests including a hostile NaN/Inf/huge-value regression.
+4. **F14: PUBLISH dialog** (`crates/ui-egui/src/managers.rs`'s `publish_dialog`/`publish_sheets`/
+   `PublishState`): a real dialog listing every sheet (Model + layouts in tab order) with checkboxes,
+   Select All/Clear All, wired to the engine's already-existing `publish` command (`{path, layouts}`).
+   The engine-side PUBLISH command itself already existed (`crates/engine/src/cmd/exchange.rs`) —
+   only the UI was missing. 5 new tests. Plot dialog full depth, Plot Preview polish and
+   plotter-device depth beyond CTB/STB (already landed) remain open.
+
+**A real integration break found only by the parent's own merge verification, not by any single
+subagent** (each slice passed its own isolated gate in its own worktree): F3's Alignment slice and
+FF1's `native_dwg` field both touched `crates/doc/src/dynblock/author.rs` in different regions: git's
+textual auto-merge combined them with no conflict markers, but the combination was semantically
+incomplete — `alignment_object()`'s `ForeignObject { .. }` literal predated FF1's new required field,
+so the merged tree failed to compile (`E0063: missing field \`native_dwg\``) even though every
+individual branch built clean alone. Fixed with one line (`native_dwg: None`, matching every other
+call site's default) after grepping the whole tree for any other missed `ForeignObject` literal.
+**Lesson for `parallel-codebase-delegation`**: a clean, no-conflict-marker git merge across
+disjoint-looking regions of a shared file is not proof the combined tree compiles — always rerun the
+full gate on the actual merged HEAD, not just each branch's own isolated pass, before pushing.
+
+All 4 slices plus the one-line integration fix verified together on the final merged tree: fresh
+`cargo fmt --check` clean, `cargo clippy -p cadcraft-doc -p cadcraft-dwg -p cadcraft-io -p
+cadcraft-engine -p cadcraft-ui-egui --all-targets -- -D warnings` clean, full `cargo test` across
+those 5 crates — 96 test binaries, 0 failures. Committed and pushed to `main` (commits `589bb938`,
+`88953eb0`/`d7c4ca91`, `4e3cbf2a`/`96d90cd5`/`726b034d`, `ef1f997e`/`6d220829`, `2d971aa6`).
+
+Remaining in each row (none fully closed by this update): F3 — Lookup parameter (needs the
+`BlockEdit` multi-pending-parameter model change), `ActionKind::Array`/`PolarStretch` still dead
+match arms, no draggable Block Editor canvas UI, Alignment's own real align-to-geometry grip
+behaviour. FF1 — the two disclosed limitations above (version-change/handle-renumber silent drop,
+200k-record silent truncation). U1/U3/U4/F1 — object snap tracking/extension/parallel snaps, FROM/
+M2P/TK keywords, editable dynamic input, TRIM/EXTEND standard mode, OFFSET Erase/Layer/Multiple,
+ROTATE Reference. F14 — Plot dialog full depth, Plot Preview polish, plotter-device depth.
+
 ## F3 active update — 2026-12-08 (Polar parameter authoring, paired with Move)
 
 `crates/doc/src/dynblock/author.rs` now authors a fresh Polar parameter (`PolarParam`: base/end
