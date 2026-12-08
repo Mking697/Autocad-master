@@ -39,6 +39,13 @@ pub fn route(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value,
             PLOT_GEN.fetch_add(1, Ordering::Relaxed);
             "plot"
         }
+        // PUBLISH typed or chosen from a menu: the Publish dialog lists every sheet with a
+        // checkbox (AutoCAD's Publish dialog's sheet list), unless there is no file dialog here
+        // to ask the output name on OK — then fall through to `exchange::route`'s plain error.
+        "publish" if app.services.pick_save.is_some() => {
+            PUBLISH_GEN.fetch_add(1, Ordering::Relaxed);
+            "publish"
+        }
         _ => return None,
     };
     app.ui.dialog = Some(dialog.into());
@@ -59,6 +66,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
         "csettings" => constraint_settings(app, ctx, open),
         "matchprop" => matchprop::dialog(app, ctx, open),
         "plot" => plot(app, ctx, open),
+        "publish" => publish_dialog(app, ctx, open),
         _ => {
             *open = false;
             None
@@ -1363,6 +1371,250 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         }
     }
     action
+}
+
+// ---------- Publish (batch plotting) ----------
+
+static PUBLISH_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// The Publish dialog's sheet list until OK.
+#[derive(Clone)]
+struct PublishState {
+    generation: u32,
+    /// Sheet names in plot order: `Model` (if it has entities), then layouts by tab order.
+    sheets: Vec<String>,
+    /// Parallel to `sheets`: whether PUBLISH includes it.
+    included: Vec<bool>,
+}
+
+/// Every sheet PUBLISH can plot, in its default order (same rule as the engine's `run_publish`
+/// with no `layouts` filter): `Model` first if it has entities, then layouts by tab order.
+fn publish_sheets(d: &cadcraft_doc::Drawing) -> Vec<String> {
+    let mut layouts: Vec<(u32, String)> = d.layouts.iter().map(|l| (l.tab_order, l.name.clone())).collect();
+    layouts.sort_by_key(|l| l.0);
+    let model = (!d.model.is_empty()).then(|| "Model".to_string());
+    model.into_iter().chain(layouts.into_iter().map(|l| l.1)).collect()
+}
+
+/// The Publish (batch plot) dialog: a checkbox list of every sheet (Model and layouts), with
+/// Select All / Clear All; OK asks where to save and PUBLISHes the checked sheets as one PDF.
+fn publish_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
+    let t = Tokens::get();
+    let Ok(d) = app.session.doc() else {
+        no_drawing(ctx, "Publish", open);
+        return None;
+    };
+    let generation = PUBLISH_GEN.load(Ordering::Relaxed);
+    let mut st = temp::<PublishState>(ctx, "publish_state").filter(|s| s.generation == generation).unwrap_or_else(|| {
+        let sheets = publish_sheets(d);
+        PublishState { generation, included: vec![true; sheets.len()], sheets }
+    });
+    let (mut cancel, mut ok) = (false, false);
+    let center = ctx.content_rect().center();
+    egui::Window::new("Publish").open(open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(center).show(
+        ctx,
+        |ui| {
+            ui.label(RichText::new("Sheets to publish").color(t.text_dim));
+            ui.horizontal(|ui| {
+                if ui.button("Select All").clicked() {
+                    st.included.iter_mut().for_each(|c| *c = true);
+                }
+                if ui.button("Clear All").clicked() {
+                    st.included.iter_mut().for_each(|c| *c = false);
+                }
+            });
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                for (name, included) in st.sheets.iter().zip(st.included.iter_mut()) {
+                    ui.checkbox(included, name.as_str());
+                }
+                if st.sheets.is_empty() {
+                    ui.label("This drawing has no sheets to publish.");
+                }
+            });
+            ui.separator();
+            let any = st.included.iter().any(|c| *c);
+            ui.horizontal(|ui| {
+                cancel = ui.button("Cancel").clicked();
+                ui.add_enabled_ui(any, |ui| {
+                    ok = ui.button("Publish...").clicked();
+                });
+            });
+        },
+    );
+    set_temp(ctx, "publish_state", st.clone());
+    if cancel {
+        *open = false;
+    }
+    if ok {
+        let chosen: Vec<&String> = st.sheets.iter().zip(&st.included).filter(|(_, c)| **c).map(|(n, _)| n).collect();
+        if let Some(pick) = app.services.pick_save.as_ref() {
+            let title = app.session.state().map(|s| s.title.clone()).unwrap_or_default();
+            let stem = std::path::Path::new(&title).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty());
+            let suggested = format!("{}.pdf", stem.unwrap_or_else(|| "Drawing".into()));
+            // Cancelling the file dialog keeps the Publish dialog open with its selection.
+            let path = pick(&suggested)?;
+            *open = false;
+            let params = json!({ "path": path, "layouts": chosen });
+            if let Err(e) = app.run("publish", params) {
+                app.session.echo(e);
+                *open = true;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod publish_dialog_tests {
+    use cadcraft_engine::Session;
+    use cadcraft_engine::cmd::file::{IoHooks, io, set_io};
+
+    use super::*;
+    use crate::Services;
+
+    fn fake_plot(_: &cadcraft_doc::Drawing, _: &cadcraft_doc::Space, _: &Value) -> Result<Vec<u8>, String> {
+        Ok(b"%PDF-1.4 test".to_vec())
+    }
+
+    fn ensure_plot_hook() -> bool {
+        set_io(IoHooks { read: |_, _| Err("no reader in tests".into()), write: |_, _| Err("no writer in tests".into()), plot: Some(fake_plot) });
+        io().and_then(|h| h.plot).is_some()
+    }
+
+    /// An app whose save dialog records the suggested name and answers `answer`.
+    fn app_with_picker(answer: Option<String>) -> (CadApp, Rc<RefCell<Vec<String>>>) {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&asked);
+        let services = Services {
+            pick_open: None,
+            pick_save: Some(Box::new(move |name: &str| {
+                log.borrow_mut().push(name.to_string());
+                answer.clone()
+            })),
+            ..Services::default()
+        };
+        (CadApp::new(Session::new(), services), asked)
+    }
+
+    /// A frame through the real dispatcher (`dialogs::show`), so a dialog's own OK/Cancel
+    /// closing `app.ui.dialog` (not just a local `open` flag) is exercised like the live app.
+    fn frame(app: &mut CadApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 900.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| crate::dialogs::show(app, ui.ctx()),
+        )
+    }
+
+    /// Click the first text widget whose exact text is `label` (a checkbox's own label text or a
+    /// button's text, as laid out by the previous frame).
+    fn click(app: &mut CadApp, ctx: &egui::Context, label: &str) {
+        for _ in 0..3 {
+            frame(app, ctx, Vec::new()).drop_without_applying_deltas();
+        }
+        let out = frame(app, ctx, Vec::new());
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing widget label {label}"));
+        out.drop_without_applying_deltas();
+        frame(app, ctx, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
+        frame(
+            app,
+            ctx,
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default() })
+                .collect(),
+        )
+        .drop_without_applying_deltas();
+    }
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn publish_sheets_orders_model_then_layouts_by_tab_order_and_skips_an_empty_model() {
+        let mut s = Session::new();
+        let empty = cadcraft_doc::Drawing::new_metric();
+        // A fresh drawing starts with Layout1 and Layout2 but nothing in Model.
+        assert_eq!(publish_sheets(&empty), vec!["Layout1".to_string(), "Layout2".to_string()]);
+        s.execute("point", &json!({ "at": [0.0, 0.0] })).unwrap();
+        s.execute("layout.new", &json!({ "name": "Cover", "viewport": false })).unwrap();
+        let d = s.doc().unwrap();
+        assert_eq!(publish_sheets(d), vec!["Model".to_string(), "Layout1".to_string(), "Layout2".to_string(), "Cover".to_string()]);
+    }
+
+    #[test]
+    fn route_opens_the_publish_dialog_only_when_a_save_picker_is_installed() {
+        let mut app = CadApp::new(Session::new(), Services::default());
+        assert!(route(&mut app, "publish", &Value::Null).is_none(), "no picker: the plain PUBLISH path handles it instead");
+        assert!(app.ui.dialog.is_none());
+
+        let (mut app, _) = app_with_picker(None);
+        assert_eq!(route(&mut app, "publish", &Value::Null), Some(Ok(Value::Null)));
+        assert_eq!(app.ui.dialog.as_deref(), Some("publish"));
+        // JSON calls (params not null) never open the dialog.
+        app.ui.dialog = None;
+        assert!(route(&mut app, "publish", &json!({ "layouts": [] })).is_none());
+        assert!(app.ui.dialog.is_none());
+    }
+
+    #[test]
+    fn default_selection_is_every_sheet_and_ok_publishes_only_the_checked_ones() {
+        assert!(ensure_plot_hook(), "another test installed hooks without a plotter first");
+        let (mut app, asked) = app_with_picker(Some(std::env::temp_dir().join("cadcraft-publish-test.pdf").to_string_lossy().to_string()));
+        app.session.execute("point", &json!({ "at": [0.0, 0.0] })).unwrap();
+        app.session.execute("layout.new", &json!({ "name": "Cover", "viewport": false })).unwrap();
+        app.ui.dialog = Some("publish".into());
+        let ctx = egui::Context::default();
+
+        // Every sheet starts checked; unchecking "Layout1" leaves Model and Cover.
+        click(&mut app, &ctx, "Layout1");
+        click(&mut app, &ctx, "Publish...");
+        assert_eq!(asked.borrow().len(), 1, "OK asked for the output file once");
+        assert_eq!(asked.borrow()[0], "Drawing1.pdf");
+        assert!(app.ui.dialog.is_none(), "the dialog closed after a successful publish");
+    }
+
+    #[test]
+    fn clear_all_disables_publish_until_a_sheet_is_checked_again() {
+        assert!(ensure_plot_hook(), "another test installed hooks without a plotter first");
+        let (mut app, asked) = app_with_picker(Some("ignored.pdf".into()));
+        app.session.execute("point", &json!({ "at": [0.0, 0.0] })).unwrap();
+        app.ui.dialog = Some("publish".into());
+        let ctx = egui::Context::default();
+
+        click(&mut app, &ctx, "Clear All");
+        click(&mut app, &ctx, "Publish...");
+        assert!(asked.borrow().is_empty(), "nothing is checked: Publish... is disabled");
+        assert_eq!(app.ui.dialog.as_deref(), Some("publish"), "the dialog stays open");
+
+        click(&mut app, &ctx, "Select All");
+        click(&mut app, &ctx, "Publish...");
+        assert_eq!(asked.borrow().len(), 1, "re-checking sheets re-enables Publish...");
+    }
+
+    #[test]
+    fn cancelling_the_file_dialog_keeps_the_selection_and_does_not_publish() {
+        assert!(ensure_plot_hook(), "another test installed hooks without a plotter first");
+        let (mut app, asked) = app_with_picker(None);
+        app.session.execute("point", &json!({ "at": [0.0, 0.0] })).unwrap();
+        app.ui.dialog = Some("publish".into());
+        let ctx = egui::Context::default();
+
+        click(&mut app, &ctx, "Publish...");
+        assert_eq!(asked.borrow().len(), 1, "the file dialog was asked once");
+        assert_eq!(app.ui.dialog.as_deref(), Some("publish"), "cancelling the save keeps the dialog open");
+    }
 }
 
 /// The sheet in the chosen orientation with its printable area, and its size.
