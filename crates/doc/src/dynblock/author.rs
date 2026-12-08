@@ -163,6 +163,20 @@ pub struct RotateAction {
     pub name: String,
 }
 
+/// An Alignment parameter to author: an alignment direction between `base` and `end`
+/// (`AcDbBlock2PtParameter` + `AcDbBlockAlignmentParameter`). Unlike every other two-point
+/// parameter here, a real `AcDbBlockAlignmentParameter` carries no label/description group
+/// codes and shows no property in a reference's Properties palette (see
+/// [`super::ParameterKind::Alignment`]'s own doc comment) — and it pairs with no action: in
+/// real AutoCAD it aligns the whole reference with nearby geometry at insertion/drag time
+/// through its own grip, a behaviour this build does not act on yet (its reader already parses
+/// the shape; dragging that grip and the geometry-snap behaviour are a future increment).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlignmentParam {
+    pub base: Vec3,
+    pub end: Vec3,
+}
+
 /// A Flip parameter to author: a reflection line between `base` and `end`
 /// (`AcDbBlock2PtParameter` + `AcDbBlockFlipParameter`). Unlike every other two-point parameter
 /// here, the line itself never moves — only a boolean toggle, named by `base_state_label`/
@@ -417,6 +431,29 @@ fn polar_object(handle: Handle, owner: Handle, p: &PolarParam) -> ForeignObject 
     tags.push(tag(305, p.label.clone()));
     tags.push(tag(306, p.description.clone()));
     ForeignObject { handle, kind: "BLOCKPOLARPARAMETER".into(), tags }
+}
+
+/// An Alignment parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `70`: like
+/// Rotation and Polar, an alignment parameter has only the one draggable grip, no base grip of
+/// its own), `280 0` in `AcDbBlockParameter` (no Properties-palette entry at all — confirmed
+/// real behaviour, see [`super::ParameterKind::Alignment`]'s own doc comment), and no label or
+/// description group codes in `AcDbBlockAlignmentParameter` (a real one carries none).
+fn alignment_object(handle: Handle, owner: Handle, p: &AlignmentParam) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, "Alignment1"));
+    tags.push(tag(100, "AcDbBlockParameter"));
+    tags.push(tag(280, "0")); // no Properties entry, confirmed real behaviour
+    tags.push(tag(100, "AcDbBlock2PtParameter"));
+    tags.extend(point_tags(1010, p.base));
+    tags.extend(point_tags(1011, p.end));
+    tags.push(tag(170, "2"));
+    tags.push(tag(91, "0")); // no base grip
+    tags.push(tag(91, "70")); // the alignment grip id
+    tags.push(tag(100, "AcDbBlockAlignmentParameter"));
+    ForeignObject { handle, kind: "BLOCKALIGNMENTPARAMETER".into(), tags }
 }
 
 /// A Rotation parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `40`: a
@@ -778,6 +815,24 @@ pub fn author_visibility(d: &mut Drawing, name: &str, param: &VisibilityParam) -
     let graph = d.new_handle();
     let param_h = d.new_handle();
     let objects = vec![visibility_object(param_h, graph, param)];
+    finish(d, key, record_handle, graph, objects, vec![param_h]);
+    Ok(())
+}
+
+/// Author `param` (graph id 1, no paired action — see [`AlignmentParam`]'s own doc comment)
+/// into block `name`'s dynamic-block data. An error, changing nothing, when the block already
+/// has dynamic-block data, or `base` and `end` are the same point (a direction is needed).
+pub fn author_alignment(d: &mut Drawing, name: &str, param: &AlignmentParam) -> Result<(), String> {
+    if let Some(why) = refusal(d, name) {
+        return Err(why);
+    }
+    if param.base.xy().near(param.end.xy(), 1e-9) {
+        return Err("The Alignment parameter's base and end points must not be the same point.".into());
+    }
+    let (record_handle, key) = record_and_key(d, name);
+    let graph = d.new_handle();
+    let param_h = d.new_handle();
+    let objects = vec![alignment_object(param_h, graph, param)];
     finish(d, key, record_handle, graph, objects, vec![param_h]);
     Ok(())
 }
@@ -1272,5 +1327,54 @@ mod tests {
         let restored = lines.iter().find(|l| l.a.x == 0.0 || l.b.x == 0.0).expect("the restored line's copy");
         assert_eq!((restored.a.x, restored.a.y, restored.b.x, restored.b.y), (0.0, 0.0, 2.0, 0.0));
         let _ = h2;
+    }
+
+    #[test]
+    fn authored_alignment_data_reads_back_with_no_action_and_no_property() {
+        let (mut d, h1, h2, r) = fixture();
+        let _ = (h1, h2);
+        let param = AlignmentParam { base: Vec3::new(0.0, 0.0, 0.0), end: Vec3::new(2.0, 0.0, 0.0) };
+        author_alignment(&mut d, "B", &param).unwrap();
+
+        let m = super::super::dynamic_block(&d, "B").expect("B is now a dynamic block");
+        assert_eq!(m.parameters.len(), 1);
+        assert_eq!(m.actions.len(), 0, "an Alignment parameter authors with no paired action");
+        let p = &m.parameters[0];
+        assert_eq!((p.node, p.element.as_str(), p.show_properties), (1, "Alignment1", false));
+        let super::super::ParameterKind::Alignment { base, end } = &p.kind else { panic!("{p:?}") };
+        assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 2.0, 0.0));
+
+        // No Properties-palette entry at all (confirmed real behaviour, see `ParameterKind::
+        // Alignment`'s own doc comment): `label()` returns `None`, so `custom_properties`
+        // lists nothing for it.
+        assert!(p.kind.label().is_none());
+        let (_, props) = super::super::custom_properties(&d, r).expect("a dynamic block reference");
+        assert!(props.is_empty(), "Alignment shows no custom property");
+    }
+
+    #[test]
+    fn authoring_an_alignment_parameter_with_the_same_base_and_end_is_refused() {
+        let (mut d, _h1, _h2, _r) = fixture();
+        let param = AlignmentParam { base: Vec3::new(1.0, 1.0, 0.0), end: Vec3::new(1.0, 1.0, 0.0) };
+        let err = author_alignment(&mut d, "B", &param).unwrap_err();
+        assert!(err.contains("must not be the same point"), "{err}");
+        assert!(super::super::dynamic_block(&d, "B").is_none(), "nothing changed");
+    }
+
+    #[test]
+    fn a_block_with_dynamic_block_data_refuses_authoring_an_alignment_parameter() {
+        let (mut d, _h1, h2, _r) = fixture();
+        let param = LinearParam {
+            base: Vec3::new(0.0, 0.0, 0.0),
+            end: Vec3::new(2.0, 0.0, 0.0),
+            label: "Distance1".into(),
+            description: String::new(),
+            from_midpoint: false,
+            values: ValueSet::default(),
+        };
+        let action = StretchAction { selection: vec![h2], frame: vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, 2.0)], name: "Stretch1".into() };
+        author_linear_stretch(&mut d, "B", &param, Some(&action)).unwrap();
+        let err = author_alignment(&mut d, "B", &AlignmentParam { base: Vec3::ZERO, end: Vec3::new(1.0, 0.0, 0.0) }).unwrap_err();
+        assert!(err.contains("already has dynamic-block data"), "{err}");
     }
 }

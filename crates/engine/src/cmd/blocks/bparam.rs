@@ -6,8 +6,8 @@
 
 use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
-    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam, ScaleAction, StretchAction, ValueSet,
-    VisibilityParam, VisibilityStateDef, XyParam,
+    AlignmentParam, FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam, ScaleAction, StretchAction,
+    ValueSet, VisibilityParam, VisibilityStateDef, XyParam,
 };
 use cadcraft_geom::Vec2;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Parameter", "Linear"])
             .alias(&["param"])
             .params(
-                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" | \"polar\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); {type: \"polar\", base: [x,y], end: [x,y] (sets the starting distance and angle), label? (default \"Distance1\"), description?} for polar (shown on a reference as one combined distance+angle stretch grip; native interoperability unverified); existing-graph metadata/geometry/value-set edit: {node: integer, label?: string, description?: string, base?: [x,y], end?: [x,y], at?: [x,y], minimum?/maximum?/increment?: number, list?: [number,…]} (Linear/Rotation/Point/Flip only; base/end for two-point kinds, at for Point, minimum/maximum/increment/list for Linear/Rotation only — degrees for Rotation, same convention as fresh authoring; value-set editing refuses if the stored data isn't exactly this build's own canonical layout; no other structural changes) → {node}",
+                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" | \"polar\" | \"alignment\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); {type: \"polar\", base: [x,y], end: [x,y] (sets the starting distance and angle), label? (default \"Distance1\"), description?} for polar (shown on a reference as one combined distance+angle stretch grip; native interoperability unverified); {type: \"alignment\", base: [x,y], end: [x,y] (the alignment direction)} for alignment (pairs with no action; shows no Properties-palette entry, matching real AutoCAD; dragging its grip and the geometry-snap behaviour are not acted on yet); existing-graph metadata/geometry/value-set edit: {node: integer, label?: string, description?: string, base?: [x,y], end?: [x,y], at?: [x,y], minimum?/maximum?/increment?: number, list?: [number,…]} (Linear/Rotation/Point/Flip only; base/end for two-point kinds, at for Point, minimum/maximum/increment/list for Linear/Rotation only — degrees for Rotation, same convention as fresh authoring; value-set editing refuses if the stored data isn't exactly this build's own canonical layout; no other structural changes) → {node}",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
@@ -50,6 +50,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(PolarParameterM::default()))),
+        CommandSpec::new("bparameter.alignment", "Alignment", run_bparameter_alignment)
+            .menu(&["Tools", "Block Editor", "Parameter", "Alignment"])
+            .params(
+                "{base: [x,y], end: [x,y] (the alignment direction)} — same shape as BPARAMETER's type:\"alignment\" (`type` defaults to \"alignment\" here); pairs with no action (BACTIONTOOL refuses it); shows no Properties-palette entry, matching real AutoCAD",
+            )
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(AlignmentParameterM::default()))),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -66,6 +73,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                     Some(PendingParam::Rotation(_)) => Ok(Box::new(SelectOnlyActionM::new("rotate"))),
                     Some(PendingParam::Flip(_)) => Ok(Box::new(SelectOnlyActionM::new("flip"))),
                     Some(PendingParam::Visibility(_)) => Err(bad("bactiontool", "A Visibility parameter pairs with no action.")),
+                    Some(PendingParam::Alignment(_)) => Err(bad("bactiontool", "An Alignment parameter pairs with no action.")),
                     None => Err(bad("bactiontool", "Add a parameter first (BPARAMETER).")),
                 }
             }),
@@ -266,6 +274,59 @@ impl Interactive for PolarParameterM {
                         // Use the JSON run's validation and defaults, including same-point
                         // rejection. An error keeps the endpoint prompt available for retry.
                         run_bparameter(s, &json!({"type": "polar", "base": [base.x, base.y], "end": [point.x, point.y]}))?;
+                        Ok(Step::Done)
+                    }
+                }
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+
+    fn preview(&self, _s: &Session, cursor: Vec2) -> Vec<EntityKind> {
+        match self.base {
+            Some(base) if cursor.is_finite() => vec![crate::cmd::helpers::line(base, cursor)],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Pick state stays local: neither pending authoring nor drawing changes before completion.
+/// Base and end point define the alignment direction, mirroring [`PolarParameterM`]'s own
+/// two-point shape exactly. An Alignment parameter pairs with no action (see
+/// [`cadcraft_doc::dynblock::AlignmentParam`]'s own doc comment), so BACTIONTOOL refuses it.
+#[derive(Default)]
+struct AlignmentParameterM {
+    base: Option<Vec2>,
+}
+
+impl Interactive for AlignmentParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        match self.base {
+            None => Prompt::new("Specify base point of Alignment parameter", Accept::POINT),
+            Some(base) => Prompt::new("Specify alignment direction point", Accept::POINT).base(base),
+        }
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                match self.base {
+                    None => {
+                        self.base = Some(point);
+                        Ok(Step::Continue)
+                    }
+                    Some(base) => {
+                        // Use the JSON run's validation and defaults, including same-point
+                        // rejection. An error keeps the direction-point prompt available for retry.
+                        run_bparameter(s, &json!({"type": "alignment", "base": [base.x, base.y], "end": [point.x, point.y]}))?;
                         Ok(Step::Done)
                     }
                 }
@@ -612,6 +673,23 @@ fn run_bparameter_polar(s: &mut Session, p: &Value) -> Result<Value> {
     run_bparameter(s, &merged)
 }
 
+/// BPARAMETER's Alignment menu/toolbar entry: shares BPARAMETER's own JSON form, defaulting
+/// `type` to "alignment" when a bare JSON call to this id omits it (the dedicated interactive
+/// factory above always supplies it explicitly). Alignment has no `node`-edit path of its own
+/// yet: `edit_existing_parameter` doesn't special-case it, so an edit request simply falls
+/// through to BPARAMETER's own node handling and is rejected the same way any other
+/// unsupported structural edit is.
+fn run_bparameter_alignment(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("type").is_some() || p.get("node").is_some() {
+        return run_bparameter(s, p);
+    }
+    let mut merged = p.clone();
+    if let Value::Object(map) = &mut merged {
+        map.insert("type".to_string(), Value::String("alignment".to_string()));
+    }
+    run_bparameter(s, &merged)
+}
+
 fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("node").is_some() {
         return edit_existing_parameter(s, p);
@@ -723,10 +801,17 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
             label: str_param(p, "label").unwrap_or("Distance1").trim().to_string(),
             description: str_param(p, "description").unwrap_or("").to_string(),
         })
+    } else if kind.eq_ignore_ascii_case("alignment") {
+        let base = point_req(cmd, p, "base")?;
+        let end = point_req(cmd, p, "end")?;
+        if base.near(end, 1e-9) {
+            return Err(bad(cmd, "`base` and `end` must not be the same point"));
+        }
+        PendingParam::Alignment(AlignmentParam { base: v3(base), end: v3(end) })
     } else {
         return Err(bad(
             cmd,
-            "`type` must be \"linear\", \"point\", \"visibility\", \"rotation\", \"flip\", \"xy\" or \"polar\" (the only types this build can author)",
+            "`type` must be \"linear\", \"point\", \"visibility\", \"rotation\", \"flip\", \"xy\", \"polar\" or \"alignment\" (the only types this build can author)",
         ));
     };
     let st = s.state_mut()?;
