@@ -226,6 +226,96 @@ fn xy_incompatible_action_save_is_atomic_and_can_be_corrected() {
 }
 
 #[test]
+fn bparameter_polar_move_round_trip_moves_selected_geometry_after_a_grip_drag() {
+    let (mut s, reference, _) = door_block();
+    s.execute("bedit", &json!({"name": "DOOR2"})).unwrap();
+    let selected = s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap().handle;
+    s.execute("bparameter", &json!({"type": "polar", "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Distance1"})).unwrap();
+    // Omitted type must choose the compatible Move action.
+    s.execute("bactiontool", &json!({"handles": [selected.hex()]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // In the same session, it already reads as a dynamic block with a working distance grip.
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is now a dynamic block");
+    assert_eq!(m.parameters.len(), 1);
+    assert_eq!(m.actions.len(), 1);
+    let g = dynblock::grips(s.doc().unwrap(), reference);
+    let end = g.iter().find(|g| g.part == GripPart::End).expect("the distance grip is shown");
+    assert_eq!((end.at.x, end.at.y), (102.0, 0.0), "reference at (100,0), parameter end at (2,0)");
+
+    // The real proof: write it to DXF bytes and reparse them, exactly as a saved file reopens.
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    assert_eq!(graph.parameters.len(), 1);
+    assert_eq!(graph.actions.len(), 1);
+    let p = &graph.parameters[0];
+    let dynblock::ParameterKind::Polar { base, end, label, .. } = &p.kind else { panic!("{p:?}") };
+    assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 2.0, 0.0));
+    assert_eq!(label, "Distance1");
+    let a = &graph.actions[0];
+    assert_eq!(a.connections, [(p.node, "PosXDelta".to_string()), (p.node, "PosYDelta".to_string())]);
+    let dynblock::ActionKind::Move { .. } = &a.kind else { panic!("{a:?}") };
+
+    let (_, properties) = dynblock::custom_properties(&reopened, reference).unwrap();
+    assert_eq!(properties.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Distance1", "Distance1 Angle"]);
+
+    // Dragging the reopened reference's distance grip from (102,0) (reference base (100,0),
+    // parameter end (2,0)) to (100,2) sets the parameter's end to (0,2): a (-2,+2) move of the
+    // selected swing line, (2,0)-(2,1) in block coordinates, to (0,2)-(0,3).
+    let g = dynblock::grips(&reopened, reference);
+    let grip = g.iter().find(|g| g.part == GripPart::End).unwrap();
+    assert_eq!((grip.at.x, grip.at.y), (102.0, 0.0));
+    dynblock::drag_grip(&mut reopened, reference, grip.node, grip.part, cadcraft_geom::Vec2::new(100.0, 2.0)).unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let swung = swing(&reopened, &ins.block);
+    assert_eq!((swung.a.x, swung.a.y, swung.b.x, swung.b.y), (0.0, 2.0, 0.0, 3.0), "the swing line moved by the drag");
+}
+
+/// A malformed Polar request refuses BPARAMETER outright, changing nothing — same defensive
+/// shape as the XY parameter's own hostile-request test above.
+#[test]
+fn invalid_polar_parameter_requests_leave_the_editor_drawing_unchanged() {
+    let (mut s, _, _) = door_block();
+    s.execute("bedit", &json!({"name": "DOOR2"})).unwrap();
+    let before = cadcraft_io::write_dxf(s.doc().unwrap());
+    for params in [
+        json!({"type": "polar"}),
+        json!({"type": "polar", "base": [0, 0], "end": [0, 0]}),
+        json!({"type": "polar", "base": ["bad", 0], "end": [2, 1]}),
+    ] {
+        let error = s.execute("bparameter", &params).unwrap_err();
+        assert!(!matches!(error, cadcraft_engine::EngineError::Internal(..)), "{error}");
+        assert_eq!(cadcraft_io::write_dxf(s.doc().unwrap()), before);
+    }
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert!(dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").is_none());
+}
+
+/// A Polar parameter paired with any action other than Move refuses atomically at BSAVE — the
+/// same mismatched-pairing defence Xy's own equivalent test proves — and can be corrected by a
+/// fresh compatible BACTIONTOOL call without reopening the editor.
+#[test]
+fn polar_incompatible_action_save_is_atomic_and_can_be_corrected() {
+    let (mut s, _, _) = door_block();
+    s.execute("bedit", &json!({"name": "DOOR2"})).unwrap();
+    let selected = s.doc().unwrap().model.iter().next().unwrap().handle;
+    s.execute("bparameter", &json!({"type": "polar", "base": [0, 0], "end": [2, 1]})).unwrap();
+    s.execute("bactiontool", &json!({"type": "rotate", "handles": [selected.hex()]})).unwrap();
+    let before = cadcraft_io::write_dxf(s.doc().unwrap());
+    let error = s.execute("bsave", &json!({})).unwrap_err();
+    assert!(!matches!(error, cadcraft_engine::EngineError::Internal(..)), "{error}");
+    assert!(error.to_string().contains("doesn't pair"), "{error}");
+    assert_eq!(cadcraft_io::write_dxf(s.doc().unwrap()), before);
+    s.execute("bactiontool", &json!({"handles": [selected.hex()]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert!(dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").is_some());
+}
+
+#[test]
 fn bparameter_visibility_bsave_round_trips_through_dxf_and_set_property_hides_the_line() {
     let (mut s, reference, _swing_in_block) = door_block();
 

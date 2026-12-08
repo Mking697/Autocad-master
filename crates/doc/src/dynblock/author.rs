@@ -122,6 +122,22 @@ pub struct XyParam {
     pub description: String,
 }
 
+/// A Polar parameter to author: a distance and an angle from `base`, `end` giving its current
+/// distance and direction (`AcDbBlock2PtParameter` + `AcDbBlockPolarParameter`), the same
+/// base/end shape [`RotationParam`] uses for its own angle. A real `AcDbBlockPolarParameter`
+/// also carries a second reference property naming the angle ("Distance"/"Angle"); this build
+/// only authors the distance's own name/description, mirroring the narrow scope this module's
+/// reader already reads for a Polar parameter authored by another program, see
+/// [`super::ParameterKind::Polar`]'s own doc comment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolarParam {
+    pub base: Vec3,
+    pub end: Vec3,
+    /// The property name a reference's Properties palette shows ("Distance1").
+    pub label: String,
+    pub description: String,
+}
+
 /// A Rotation parameter to author: an angle about `base`, `end` giving its current angle and
 /// radius (`AcDbBlock2PtParameter` + `AcDbBlockRotationParameter`).
 #[derive(Clone, Debug, PartialEq)]
@@ -376,6 +392,31 @@ fn xy_object(handle: Handle, owner: Handle, p: &XyParam) -> ForeignObject {
     tags.push(tag(305, p.label.clone()));
     tags.push(tag(306, p.description.clone()));
     ForeignObject { handle, kind: "BLOCKXYPARAMETER".into(), tags }
+}
+
+/// A Polar parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `60`: like
+/// Rotation, a polar parameter has only the one grip that drags the distance and angle
+/// together, no base grip of its own), label and description in `AcDbBlockPolarParameter` —
+/// matching [`rotation_object`]'s own layout, minus a value set (this slice's reader does not
+/// read one for Polar yet, see [`super::ParameterKind::Polar`]'s own doc comment).
+fn polar_object(handle: Handle, owner: Handle, p: &PolarParam) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, "Distance1"));
+    tags.push(tag(100, "AcDbBlockParameter"));
+    tags.push(tag(280, "1")); // shown in the Properties palette
+    tags.push(tag(100, "AcDbBlock2PtParameter"));
+    tags.extend(point_tags(1010, p.base));
+    tags.extend(point_tags(1011, p.end));
+    tags.push(tag(170, "2"));
+    tags.push(tag(91, "0")); // no base grip
+    tags.push(tag(91, "60")); // the distance/angle grip id
+    tags.push(tag(100, "AcDbBlockPolarParameter"));
+    tags.push(tag(305, p.label.clone()));
+    tags.push(tag(306, p.description.clone()));
+    ForeignObject { handle, kind: "BLOCKPOLARPARAMETER".into(), tags }
 }
 
 /// A Rotation parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `40`: a
@@ -674,6 +715,42 @@ pub fn author_xy_move(d: &mut Drawing, name: &str, param: &XyParam, action: Opti
     let param_h = d.new_handle();
     let mut members = vec![param_h];
     let mut objects = vec![xy_object(param_h, graph, param)];
+    if let Some(a) = action {
+        let action_h = d.new_handle();
+        objects.push(move_object(action_h, graph, param.base, a));
+        members.push(action_h);
+    }
+    finish(d, key, record_handle, graph, objects, members);
+    Ok(())
+}
+
+/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
+/// dynamic-block data, pairing a Polar parameter with a Move action the same way
+/// [`author_xy_move`] pairs an XY parameter with one: CADCraft's own apply code (`dynblock/
+/// apply.rs`'s `comp`/`delta`) reads a Move action's two connections generically off whichever
+/// two-point parameter they name, picking the x or y component of how its `end` point changed —
+/// a Polar parameter's `end` already moves with both its distance and its angle (see
+/// [`super::drag_grip`]'s own Polar handling), so the same `move_object` connection names
+/// ("PosXDelta"/"PosYDelta") used for Point and XY work here unchanged. An error, changing
+/// nothing, when the block already has dynamic-block data, `base` and `end` are the same point
+/// (a direction is needed), or `action` has an empty selection.
+pub fn author_polar_move(d: &mut Drawing, name: &str, param: &PolarParam, action: Option<&MoveAction>) -> Result<(), String> {
+    if let Some(why) = refusal(d, name) {
+        return Err(why);
+    }
+    if param.base.xy().near(param.end.xy(), 1e-9) {
+        return Err("The Polar parameter's base and end points must not be the same point.".into());
+    }
+    if let Some(a) = action
+        && a.selection.is_empty()
+    {
+        return Err("The Move action needs at least one selected object.".into());
+    }
+    let (record_handle, key) = record_and_key(d, name);
+    let graph = d.new_handle();
+    let param_h = d.new_handle();
+    let mut members = vec![param_h];
+    let mut objects = vec![polar_object(param_h, graph, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
         objects.push(move_object(action_h, graph, param.base, a));
@@ -1064,6 +1141,64 @@ mod tests {
         let rotated = &lines[1];
         assert!((rotated.a.x - 0.0).abs() < 1e-9 && (rotated.a.y - 2.0).abs() < 1e-9, "{rotated:?}");
         assert!((rotated.b.x - (-1.0)).abs() < 1e-9 && (rotated.b.y - 2.0).abs() < 1e-9, "{rotated:?}");
+        let _ = h1;
+    }
+
+    #[test]
+    fn authored_polar_move_data_reads_back_and_a_dragged_grip_moves_the_selected_line() {
+        use super::super::GripPart;
+        let (mut d, h1, h2, r) = fixture();
+        // Base at the origin, end at (2,0): distance 2, starting angle 0.
+        let param = PolarParam { base: Vec3::ZERO, end: Vec3::new(2.0, 0.0, 0.0), label: "Distance1".into(), description: "Reach".into() };
+        let action = MoveAction { selection: vec![h2], name: "Move1".into() };
+        author_polar_move(&mut d, "B", &param, Some(&action)).unwrap();
+
+        let m = super::super::dynamic_block(&d, "B").expect("B is now a dynamic block");
+        assert_eq!(m.parameters.len(), 1);
+        assert_eq!(m.actions.len(), 1);
+        let p = &m.parameters[0];
+        assert_eq!((p.node, p.element.as_str(), p.show_properties), (1, "Distance1", true));
+        let super::super::ParameterKind::Polar { base, end, label, description } = &p.kind else { panic!("{p:?}") };
+        assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 2.0, 0.0));
+        assert_eq!((label.as_str(), description.as_str()), ("Distance1", "Reach"));
+
+        let a = &m.actions[0];
+        assert_eq!((a.node, a.name.as_str()), (2, "Move1"));
+        assert_eq!(a.selection, [h2]);
+        assert_eq!(a.connections, [(1, "PosXDelta".to_string()), (1, "PosYDelta".to_string())]);
+        let super::super::ActionKind::Move { multiplier, angle_offset } = &a.kind else { panic!("{a:?}") };
+        assert_eq!((*multiplier, *angle_offset), (1.0, 0.0));
+
+        let (_, props) = super::super::custom_properties(&d, r).expect("custom properties");
+        let distance = props.iter().find(|p| p.name == "Distance1").expect("Distance1 property");
+        assert_eq!(distance.value, "2.0000");
+        let angle = props.iter().find(|p| p.name == "Distance1 Angle").expect("Distance1 Angle property");
+        assert_eq!(angle.value, "0.0000");
+
+        let g = super::super::grips(&d, r);
+        let end_grip = g.iter().find(|g| g.node == 1 && g.part == GripPart::End).expect("the distance grip is shown");
+        assert_eq!((end_grip.at.x, end_grip.at.y), (2.0, 0.0));
+
+        // Dragging the grip to (0, 2) sets the distance to 2 (unchanged) and the angle to 90.
+        super::super::drag_grip(&mut d, r, 1, GripPart::End, Vec2::new(0.0, 2.0)).unwrap();
+        let (_, props) = super::super::custom_properties(&d, r).expect("custom properties after the drag");
+        let distance = props.iter().find(|p| p.name == "Distance1").expect("Distance1 property");
+        assert_eq!(distance.value, "2.0000");
+        let angle = props.iter().find(|p| p.name == "Distance1 Angle").expect("Distance1 Angle property");
+        assert_eq!(angle.value, "90.0000");
+
+        let name = match &d.entity(r).unwrap().kind {
+            EntityKind::Insert(i) => i.block.clone(),
+            _ => panic!(),
+        };
+        let b = d.block(&name).unwrap();
+        let lines: Vec<Line> = b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { Some(l.clone()) } else { None }).collect();
+        // Dragging (2,0) to (0,2) is a (-2,+2) move (end point moved, picked per-axis by the
+        // Move action's connections), applied to the selected line (h2's copy) only.
+        assert_eq!(lines[0], Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(2.0, 0.0, 0.0) }, "the un-selected line is unchanged");
+        let moved = &lines[1];
+        assert!((moved.a.x - 0.0).abs() < 1e-9 && (moved.a.y - 2.0).abs() < 1e-9, "{moved:?}");
+        assert!((moved.b.x - 0.0).abs() < 1e-9 && (moved.b.y - 3.0).abs() < 1e-9, "{moved:?}");
         let _ = h1;
     }
 

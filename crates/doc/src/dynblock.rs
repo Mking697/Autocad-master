@@ -27,9 +27,9 @@ pub use edit::{edited_action_fields, edited_action_selection, edited_parameter_f
 mod reference;
 pub use apply::{drag_grip, set_property};
 pub use author::{
-    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, RotateAction, RotationParam, ScaleAction, StretchAction, VisibilityParam,
-    VisibilityStateDef, XyParam, author_flip_flip, author_linear_scale, author_linear_stretch, author_point_move, author_rotation_rotate,
-    author_visibility, author_xy_move,
+    FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam, ScaleAction, StretchAction, VisibilityParam,
+    VisibilityStateDef, XyParam, author_flip_flip, author_linear_scale, author_linear_stretch, author_point_move, author_polar_move,
+    author_rotation_rotate, author_visibility, author_xy_move,
 };
 pub use grips::{DynGrip, GripPart, GripShape, grips};
 pub use reference::{CustomProperty, Reference, Value, custom_properties, reference};

@@ -70,6 +70,52 @@ file-lock environment issue unrelated to this change (proved by every affected c
 passing when run individually, including `cadcraft-cli`'s own suite). Full `cargo xtask ci`
 (fmt/clippy/i18n/assets/layers/wasm stages) still needs a clean rerun once that clears.
 
+## F3 active update — 2026-12-08 (Polar parameter authoring, paired with Move)
+
+`crates/doc/src/dynblock/author.rs` now authors a fresh Polar parameter (`PolarParam`: base/end
+distance+angle) paired with a Move action (`author_polar_move`), the same gap just closed for
+Rotation and Xy: the reader (`dynblock.rs`'s `BLOCKPOLARPARAMETER` case), `apply.rs`'s
+`current()`/`set_property`/`drag_grip` and `reference.rs`'s `custom_properties` already fully
+supported a Polar parameter authored by another program; only writing one was missing.
+`polar_object` writes `AcDbBlock2PtParameter` + `AcDbBlockPolarParameter` (grip ids `0`/`60`,
+label/description at 305/306, no value set — matching the reader's current narrow scope, see
+`ParameterKind::Polar`'s own doc comment); the paired Move action reuses `move_object` unchanged,
+since `apply.rs`'s `comp`/`delta` read a Move action's two connections generically off whichever
+two-point parameter they name, picking the x or y component of how its `end` point changed — a
+Polar parameter's `end` already carries both the dragged distance and angle (see
+`dynblock::drag_grip`'s existing Polar handling), so the same "PosXDelta"/"PosYDelta" connection
+names Point and Xy already use work here unchanged, with no new action-writing code needed.
+
+Wired in exactly like Xy was: `PendingParam::Polar` (`crates/engine/src/blockedit.rs`), dispatch
+arms pairing it only with `None` or `PendingAction::Move` (every other action type refuses with
+"That action type doesn't pair with the authored parameter type", changing nothing, same as every
+other mismatched pairing already refused here); `bparameter`'s `type:"polar"` (`base`/`end`,
+`label` default "Distance1") and `bactiontool`'s default-type inference
+(`crates/engine/src/cmd/blocks/bparam.rs`). No dedicated canvas-placement interactive factory
+(`bparameter.polar`) was added this slice — JSON-only, like Xy before its own 2026-12-07b update;
+BPARAMETER's existing Rotation/XY interactive factories are the template if that follow-up lands.
+
+New coverage: `crates/doc/src/dynblock/author.rs::tests::
+authored_polar_move_data_reads_back_and_a_dragged_grip_moves_the_selected_line` (in-memory
+author → read back as `ParameterKind::Polar` → drag the grip → selection moves, mirroring the
+existing Rotation unit test) and three engine integration tests in
+`crates/engine/tests/bparameter_bactiontool.rs`
+(`bparameter_polar_move_round_trip_moves_selected_geometry_after_a_grip_drag`,
+`invalid_polar_parameter_requests_leave_the_editor_drawing_unchanged`,
+`polar_incompatible_action_save_is_atomic_and_can_be_corrected`), the last two mirroring Xy's own
+hostile-request and atomic-mismatched-pairing tests: BPARAMETER(polar) + BACTIONTOOL(move) +
+BSAVE + BCLOSE, a real `cadcraft_io::write_dxf`/`read_dxf` byte round trip, then
+`dynblock::drag_grip` on the *reopened* reference's grip, asserting real moved coordinates.
+Verified: `cargo test -p cadcraft-doc` (92+9 passed, 0 failed), `cargo test -p cadcraft-engine`
+(1490 passed, 0 failed), `cargo fmt --check` clean, `cargo clippy -p cadcraft-doc -p
+cadcraft-engine --all-targets -- -D warnings` clean (dedicated `CARGO_TARGET_DIR`).
+
+Still open for F3: Alignment/Lookup/BasePoint parameters remain entirely unauthored; Array/
+PolarStretch actions remain unmodelled in `apply.rs`; Linear+Move/Rotate/Flip and every other
+mismatched parameter/action pairing are still correctly refused rather than supported;
+multi-parameter graphs remain unsupported (one parameter/action pair per block); no real
+draggable Block Editor canvas UI exists yet for any parameter/action type (JSON-command-only).
+
 ## F3 active update — 2026-12-07b (interactive XY parameter placement); F2 active update (REFCLOSE attribute sync, REFEDIT nested picking)
 
 BPARAMETER's XY parameter now has a canvas-placement interactive factory, mirroring Linear's and

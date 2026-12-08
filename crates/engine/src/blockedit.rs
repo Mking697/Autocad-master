@@ -57,6 +57,7 @@ pub enum PendingParam {
     Rotation(cadcraft_doc::dynblock::RotationParam),
     Flip(cadcraft_doc::dynblock::FlipParam),
     Xy(cadcraft_doc::dynblock::XyParam),
+    Polar(cadcraft_doc::dynblock::PolarParam),
 }
 
 /// An action authored in this session (BACTIONTOOL), paired with [`PendingParam`]: a Stretch or
@@ -190,6 +191,8 @@ impl BlockEdit {
                 (PendingParam::Flip(p), Some(PendingAction::Flip(a))) => cadcraft_doc::dynblock::author_flip_flip(&mut d, &record, p, Some(a)),
                 (PendingParam::Xy(p), None) => cadcraft_doc::dynblock::author_xy_move(&mut d, &record, p, None),
                 (PendingParam::Xy(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_xy_move(&mut d, &record, p, Some(a)),
+                (PendingParam::Polar(p), None) => cadcraft_doc::dynblock::author_polar_move(&mut d, &record, p, None),
+                (PendingParam::Polar(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_polar_move(&mut d, &record, p, Some(a)),
                 (PendingParam::Linear(_), Some(PendingAction::Move(_)))
                 | (PendingParam::Linear(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Linear(_), Some(PendingAction::Flip(_)))
@@ -209,7 +212,11 @@ impl BlockEdit {
                 | (PendingParam::Xy(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Xy(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Xy(_), Some(PendingAction::Flip(_)))
-                | (PendingParam::Xy(_), Some(PendingAction::Scale(_))) => {
+                | (PendingParam::Xy(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Polar(_), Some(PendingAction::Stretch(_)))
+                | (PendingParam::Polar(_), Some(PendingAction::Rotate(_)))
+                | (PendingParam::Polar(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Polar(_), Some(PendingAction::Scale(_))) => {
                     Err("That action type doesn't pair with the authored parameter type.".into())
                 }
             };
