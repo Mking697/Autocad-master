@@ -193,7 +193,7 @@ fn dict(h: Handle, owner: Handle) -> ForeignObject {
     for (c, v) in [(5, h.hex()), (330, owner.hex()), (100, "AcDbDictionary".into()), (280, "1".into()), (281, "1".into())] {
         push(&mut tags, c, v);
     }
-    ForeignObject { handle: h, kind: "DICTIONARY".into(), tags }
+    ForeignObject { handle: h, kind: "DICTIONARY".into(), tags, native_dwg: None }
 }
 
 /// Merge native clipping into the existing foreign graph, reusing extension dictionaries.
@@ -303,7 +303,7 @@ pub(crate) fn finish(tags: &mut Vec<Tag>, d: &Drawing) {
         for x in m.into_iter().chain(m) {
             push(&mut body, 40, x);
         }
-        f.objects.push(ForeignObject { handle: h, kind: "SPATIAL_FILTER".into(), tags: body });
+        f.objects.push(ForeignObject { handle: h, kind: "SPATIAL_FILTER".into(), tags: body, native_dwg: None });
     }
     // Remove the replaced filter and its owned extension objects, but never unrelated
     // entries on ACAD_FILTER or the INSERT's extension dictionary.

@@ -9,7 +9,12 @@ use cadcraft_engine::doc::{Handle, RawTag};
 use serde_json::json;
 
 fn obj(handle: u64, kind: &str, tags: &[(i32, &str)]) -> ForeignObject {
-    ForeignObject { handle: Handle(handle), kind: kind.into(), tags: tags.iter().map(|(c, v)| RawTag { code: *c, value: (*v).into() }).collect() }
+    ForeignObject {
+        handle: Handle(handle),
+        kind: kind.into(),
+        tags: tags.iter().map(|(c, v)| RawTag { code: *c, value: (*v).into() }).collect(),
+        native_dwg: None,
+    }
 }
 
 /// A session whose block "Door" has a visibility parameter with two states.

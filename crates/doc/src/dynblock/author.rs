@@ -255,7 +255,7 @@ fn parameter_object(handle: Handle, owner: Handle, p: &LinearParam) -> ForeignOb
     tags.push(tag(305, p.label.clone()));
     tags.push(tag(306, p.description.clone()));
     tags.extend(value_set_tags(&p.values));
-    ForeignObject { handle, kind: "BLOCKLINEARPARAMETER".into(), tags }
+    ForeignObject { handle, kind: "BLOCKLINEARPARAMETER".into(), tags, native_dwg: None }
 }
 
 /// A value set's own groups, after a parameter's label/description: an unused description (307),
@@ -302,7 +302,7 @@ fn stretch_object(handle: Handle, owner: Handle, a: &StretchAction) -> ForeignOb
     tags.push(tag(75, "0"));
     tags.push(tag(140, "1")); // multiplier
     tags.push(tag(141, "0")); // angle offset
-    ForeignObject { handle, kind: "BLOCKSTRETCHACTION".into(), tags }
+    ForeignObject { handle, kind: "BLOCKSTRETCHACTION".into(), tags, native_dwg: None }
 }
 
 /// A Scale action paired with the Linear parameter: `base` is the parameter's own base point
@@ -337,7 +337,7 @@ fn scale_object(handle: Handle, owner: Handle, base: Vec3, a: &ScaleAction) -> F
     tags.push(tag(100, "AcDbBlockScaleAction"));
     tags.push(tag(94, PARAM_NODE.to_string()));
     tags.push(tag(303, "Scale"));
-    ForeignObject { handle, kind: "BLOCKSCALEACTION".into(), tags }
+    ForeignObject { handle, kind: "BLOCKSCALEACTION".into(), tags, native_dwg: None }
 }
 
 fn point_object(handle: Handle, owner: Handle, p: &PointParam) -> ForeignObject {
@@ -354,7 +354,7 @@ fn point_object(handle: Handle, owner: Handle, p: &PointParam) -> ForeignObject 
     tags.push(tag(100, "AcDbBlockPointParameter"));
     tags.push(tag(303, p.label.clone()));
     tags.push(tag(304, p.description.clone()));
-    ForeignObject { handle, kind: "BLOCKPOINTPARAMETER".into(), tags }
+    ForeignObject { handle, kind: "BLOCKPOINTPARAMETER".into(), tags, native_dwg: None }
 }
 
 /// `at` is the action's own glyph location in the Block Editor (not read back into
@@ -379,7 +379,7 @@ fn move_object(handle: Handle, owner: Handle, at: Vec3, a: &MoveAction) -> Forei
     tags.push(tag(302, "PosYDelta"));
     tags.push(tag(140, "1")); // multiplier
     tags.push(tag(141, "0")); // angle offset
-    ForeignObject { handle, kind: "BLOCKMOVEACTION".into(), tags }
+    ForeignObject { handle, kind: "BLOCKMOVEACTION".into(), tags, native_dwg: None }
 }
 
 /// CADCraft-internal XY encoding: base/end points and synthetic grip ids `0`/`20`
@@ -405,7 +405,7 @@ fn xy_object(handle: Handle, owner: Handle, p: &XyParam) -> ForeignObject {
     tags.push(tag(100, "AcDbBlockXYParameter"));
     tags.push(tag(305, p.label.clone()));
     tags.push(tag(306, p.description.clone()));
-    ForeignObject { handle, kind: "BLOCKXYPARAMETER".into(), tags }
+    ForeignObject { handle, kind: "BLOCKXYPARAMETER".into(), tags, native_dwg: None }
 }
 
 /// A Polar parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `60`: like
@@ -430,7 +430,7 @@ fn polar_object(handle: Handle, owner: Handle, p: &PolarParam) -> ForeignObject 
     tags.push(tag(100, "AcDbBlockPolarParameter"));
     tags.push(tag(305, p.label.clone()));
     tags.push(tag(306, p.description.clone()));
-    ForeignObject { handle, kind: "BLOCKPOLARPARAMETER".into(), tags }
+    ForeignObject { handle, kind: "BLOCKPOLARPARAMETER".into(), tags, native_dwg: None }
 }
 
 /// An Alignment parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `70`: like
@@ -478,7 +478,7 @@ fn rotation_object(handle: Handle, owner: Handle, p: &RotationParam) -> ForeignO
     tags.push(tag(305, p.label.clone()));
     tags.push(tag(306, p.description.clone()));
     tags.extend(value_set_tags(&p.values));
-    ForeignObject { handle, kind: "BLOCKROTATIONPARAMETER".into(), tags }
+    ForeignObject { handle, kind: "BLOCKROTATIONPARAMETER".into(), tags, native_dwg: None }
 }
 
 /// A Rotate action paired with the Rotation parameter: `base` is the parameter's own base point
@@ -510,7 +510,7 @@ fn rotate_object(handle: Handle, owner: Handle, base: Vec3, a: &RotateAction) ->
     tags.push(tag(100, "AcDbBlockRotationAction"));
     tags.push(tag(94, PARAM_NODE.to_string()));
     tags.push(tag(303, "AngleDelta"));
-    ForeignObject { handle, kind: "BLOCKROTATEACTION".into(), tags }
+    ForeignObject { handle, kind: "BLOCKROTATEACTION".into(), tags, native_dwg: None }
 }
 
 /// A Flip parameter: `base`/`end` give the reflection line in `AcDbBlock2PtParameter` (grip id
@@ -536,7 +536,7 @@ fn flip_object(handle: Handle, owner: Handle, p: &FlipParam) -> ForeignObject {
     tags.push(tag(306, p.description.clone()));
     tags.push(tag(307, p.base_state_label.clone()));
     tags.push(tag(308, p.flipped_state_label.clone()));
-    ForeignObject { handle, kind: "BLOCKFLIPPARAMETER".into(), tags }
+    ForeignObject { handle, kind: "BLOCKFLIPPARAMETER".into(), tags, native_dwg: None }
 }
 
 /// A Flip action paired with the Flip parameter: unlike Rotate, a real `AcDbBlockFlipAction`
@@ -568,7 +568,7 @@ fn flip_action_object(handle: Handle, owner: Handle, at: Vec3, a: &FlipAction) -
     tags.push(tag(303, "UpdatedBase"));
     tags.push(tag(95, PARAM_NODE.to_string()));
     tags.push(tag(304, "UpdatedEnd"));
-    ForeignObject { handle, kind: "BLOCKFLIPACTION".into(), tags }
+    ForeignObject { handle, kind: "BLOCKFLIPACTION".into(), tags, native_dwg: None }
 }
 
 /// A grip id is required for every state, even a block with no further authoring (AutoCAD shows
@@ -601,13 +601,13 @@ fn visibility_object(handle: Handle, owner: Handle, p: &VisibilityParam) -> Fore
         }
         tags.push(tag(95, "0")); // no parameters/actions listed active only in this state
     }
-    ForeignObject { handle, kind: "BLOCKVISIBILITYPARAMETER".into(), tags }
+    ForeignObject { handle, kind: "BLOCKVISIBILITYPARAMETER".into(), tags, native_dwg: None }
 }
 
 fn graph_object(handle: Handle, owner: Handle, members: &[Handle]) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex()), tag(100, "AcDbEvalGraph")];
     tags.extend(members.iter().map(|m| tag(360, m.hex())));
-    ForeignObject { handle, kind: "ACAD_EVALUATION_GRAPH".into(), tags }
+    ForeignObject { handle, kind: "ACAD_EVALUATION_GRAPH".into(), tags, native_dwg: None }
 }
 
 fn dictionary_object(handle: Handle, owner: Handle, graph: Handle) -> ForeignObject {
@@ -620,7 +620,7 @@ fn dictionary_object(handle: Handle, owner: Handle, graph: Handle) -> ForeignObj
         tag(3, "ACAD_ENHANCEDBLOCK"),
         tag(360, graph.hex()),
     ];
-    ForeignObject { handle, kind: "DICTIONARY".into(), tags }
+    ForeignObject { handle, kind: "DICTIONARY".into(), tags, native_dwg: None }
 }
 
 /// The BLOCK_RECORD handle authoring resolves for block `name` (minting a `Foreign::targets`

@@ -463,7 +463,10 @@ mod tests {
                 valign: cadcraft_doc::VAlign::Baseline,
             }),
         ));
-        d.model.push(Entity::new(h(2), EntityKind::Unknown(cadcraft_doc::Unknown { dxf_type: "ACAD_PROXY_ENTITY".into(), tags: vec![] })));
+        d.model.push(Entity::new(
+            h(2),
+            EntityKind::Unknown(cadcraft_doc::Unknown { dxf_type: "ACAD_PROXY_ENTITY".into(), tags: vec![], native_dwg: None }),
+        ));
         let dxf = write_r12(&d);
         assert!(dxf.contains("TEXT"), "{dxf}");
         assert!(!dxf.contains("PROXY"), "unmodeled/foreign entities are left out, not forwarded raw: {dxf}");

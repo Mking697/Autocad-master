@@ -209,8 +209,14 @@ fn blockreplace_refuses_a_block_as_soon_as_its_name_is_given() {
         handle: Handle(0xF00),
         kind: "DICTIONARY".into(),
         tags: tags(&[(100, "AcDbDictionary"), (3, "ACAD_ENHANCEDBLOCK"), (360, "F01")]),
+        native_dwg: None,
     });
-    f.objects.push(ForeignObject { handle: Handle(0xF01), kind: "ACAD_EVALUATION_GRAPH".into(), tags: tags(&[(100, "AcDbEvalGraph")]) });
+    f.objects.push(ForeignObject {
+        handle: Handle(0xF01),
+        kind: "ACAD_EVALUATION_GRAPH".into(),
+        tags: tags(&[(100, "AcDbEvalGraph")]),
+        native_dwg: None,
+    });
     d.foreign = std::sync::Arc::new(f);
     s.open_drawing(d, "dynamic", None);
     let e = s.execute("blockreplace", &json!({"block": "A", "with": "B"})).unwrap_err().to_string();

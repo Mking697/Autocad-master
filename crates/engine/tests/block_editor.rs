@@ -244,7 +244,12 @@ fn a_dynamic_block_from_another_program_says_its_parameters_are_kept() {
     let xdict = Handle(0xF00);
     f.records.insert(("BLOCK_RECORD".into(), "DOOR".into()), ForeignExtra { xdict: Some(xdict), ..Default::default() });
     let tag = |code, value: &str| RawTag { code, value: value.into() };
-    f.objects.push(ForeignObject { handle: xdict, kind: "DICTIONARY".into(), tags: vec![tag(3, "ACAD_ENHANCEDBLOCK"), tag(360, "F01")] });
+    f.objects.push(ForeignObject {
+        handle: xdict,
+        kind: "DICTIONARY".into(),
+        tags: vec![tag(3, "ACAD_ENHANCEDBLOCK"), tag(360, "F01")],
+        native_dwg: None,
+    });
     let mut d = s.doc().unwrap().clone();
     d.foreign = std::sync::Arc::new(f);
     s.open_drawing(d, "dynamic", None);
@@ -342,7 +347,12 @@ fn the_current_drawing_opens_in_the_block_editor() {
     let mut f = Foreign::default();
     let tag = |code, value: &str| RawTag { code, value: value.into() };
     f.records.insert(("BLOCK_RECORD".into(), "*MODEL_SPACE".into()), ForeignExtra { xdict: Some(Handle(0xF00)), ..Default::default() });
-    f.objects.push(ForeignObject { handle: Handle(0xF00), kind: "DICTIONARY".into(), tags: vec![tag(3, "ACAD_ENHANCEDBLOCK"), tag(360, "F01")] });
+    f.objects.push(ForeignObject {
+        handle: Handle(0xF00),
+        kind: "DICTIONARY".into(),
+        tags: vec![tag(3, "ACAD_ENHANCEDBLOCK"), tag(360, "F01")],
+        native_dwg: None,
+    });
     d.foreign = std::sync::Arc::new(f);
     assert!(has_authoring_elements(&d));
     s.open_drawing(d, "symbol", None);

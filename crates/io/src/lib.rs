@@ -5,6 +5,10 @@
 /// What a DXF file holds that CADCraft doesn't model, kept and written back (#528).
 mod dxf_raw;
 
+/// Carries DWG entities'/objects' raw source bytes across the DWG↔DXF text bridge, so an
+/// unchanged one writes back to DWG verbatim instead of the bridge losing it (#528/FF1).
+mod dwg_native;
+
 mod dxf_ext;
 mod dxf_image;
 mod dxf_mleader;
@@ -75,9 +79,10 @@ pub fn read(bytes: &[u8], name: &str) -> Result<Drawing> {
 
 fn read_content(bytes: &[u8], name: &str) -> Result<Drawing> {
     if cadcraft_dwg::is_dwg(bytes) {
-        let (dxf, notes) = cadcraft_dwg::dwg_to_dxf_noted(bytes, cadcraft_dwg::Limits::DEFAULT).map_err(IoError::Format)?;
+        let (dxf, notes, native) = cadcraft_dwg::dwg_to_dxf_noted_native(bytes, cadcraft_dwg::Limits::DEFAULT).map_err(IoError::Format)?;
         let mut d = dxf_read::read(&dxf).map_err(|e| IoError::Format(format!("{e} (in the DXF converted from this DWG)")))?;
         d.read_notes = notes;
+        dwg_native::read(&mut d, &native);
         return Ok(d);
     }
     match ext(name).as_str() {
@@ -135,7 +140,8 @@ pub fn write_with(d: &Drawing, name: &str, opts: &SaveOptions) -> Result<Vec<u8>
         }
         "dwg" if !opts.binary => {
             let version = opts.version.unwrap_or_else(|| version.max(Version::R2004));
-            cadcraft_dwg::dxf_to_dwg_as(dxf_write::dwg_bridge(d, version).as_bytes(), version.code()).map_err(IoError::Format)
+            let native = dwg_native::collect(d);
+            cadcraft_dwg::dxf_to_dwg_as_native(dxf_write::dwg_bridge(d, version).as_bytes(), version.code(), &native).map_err(IoError::Format)
         }
         e if opts.binary => Err(IoError::Format(format!("binary output is for DXF files, not `{e}`"))),
         _ => write_framed(d, name, None),

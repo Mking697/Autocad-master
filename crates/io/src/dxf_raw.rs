@@ -420,7 +420,7 @@ pub(crate) fn read(secs: &[Section], d: &mut Drawing) {
             f.dictionary.push((key, h));
         }
         kept.insert(h.hex());
-        f.objects.push(ForeignObject { handle: h, kind: kind.clone(), tags });
+        f.objects.push(ForeignObject { handle: h, kind: kind.clone(), tags, native_dwg: None });
     }
     // Extras of entities, tables, table records and blocks.
     let mut xdata_of: HashMap<Handle, Vec<RawTag>> = HashMap::new();
