@@ -453,7 +453,7 @@ fn alignment_object(handle: Handle, owner: Handle, p: &AlignmentParam) -> Foreig
     tags.push(tag(91, "0")); // no base grip
     tags.push(tag(91, "70")); // the alignment grip id
     tags.push(tag(100, "AcDbBlockAlignmentParameter"));
-    ForeignObject { handle, kind: "BLOCKALIGNMENTPARAMETER".into(), tags }
+    ForeignObject { handle, kind: "BLOCKALIGNMENTPARAMETER".into(), tags, native_dwg: None }
 }
 
 /// A Rotation parameter: `base`/`end` in `AcDbBlock2PtParameter` (grip ids `0` then `40`: a
