@@ -860,3 +860,240 @@ fn xy_programmatic_json_defaults_type_and_round_trips() {
     s.execute("bclose", &json!({})).unwrap();
     assert_xy_saved(s.doc().unwrap());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Polar canvas placement (`bparameter.polar`, `PolarParameterM`), paired with BACTIONTOOL's
+// already-interactive Move selection (`SelectOnlyActionM::new("move")`).
+// ---------------------------------------------------------------------------------------------
+
+/// Two lines: an unselected leaf (0,0)-(2,0) and a mover line (2,0)-(2,1) that a Move action will
+/// later pick, inside a fresh block whose reference sits away from the origin so dragging its
+/// grips is unambiguous. Mirrors `xy_editor`'s own fixture.
+fn polar_editor() -> Session {
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    let b = s.execute("line", &json!({"points": [[2, 0], [2, 1]]})).unwrap();
+    s.execute("block", &json!({"name": "POLARMOVE", "base": [0, 0], "handles": [a["handles"][0], b["handles"][0]], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "POLARMOVE", "at": [100, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "POLARMOVE"})).unwrap();
+    s
+}
+
+fn polar_mover(s: &Session) -> Handle {
+    s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).unwrap().handle
+}
+
+fn assert_polar_saved(d: &Drawing) {
+    let block = dynblock::dynamic_block(d, "POLARMOVE").expect("saved dynamic parameter");
+    assert_eq!(block.parameters.len(), 1);
+    assert_eq!(block.actions.len(), 1);
+    let ParameterKind::Polar { base, end, label, description } = &block.parameters[0].kind else {
+        panic!("expected Polar");
+    };
+    assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 2.0, 0.0));
+    assert_eq!(label, "Distance1");
+    assert_eq!(description, "");
+    assert!(matches!(block.actions[0].kind, dynblock::ActionKind::Move { .. }));
+    assert_eq!(block.actions[0].selection.len(), 1);
+}
+
+#[test]
+fn polar_menu_start_two_points_preview_and_saved_parameter_use_json_defaults() {
+    let mut s = polar_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.polar").unwrap();
+    let first = s.current_prompt().expect("first point prompt");
+    assert!(first.accept.point && first.accept.enter);
+    assert_eq!(first.base, None);
+    assert_eq!(first.message, "Specify base point of Polar parameter");
+    assert!(s.preview(Vec2::new(3.0, 4.0)).is_empty());
+    s.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+    let second = s.current_prompt().expect("second point prompt");
+    assert!(second.accept.point && second.accept.enter);
+    assert_eq!(second.base, Some(Vec2::ZERO));
+    assert_eq!(second.message, "Specify endpoint of Polar parameter");
+    for cursor in [Vec2::new(1.0, 1.0), Vec2::new(2.0, 0.0)] {
+        let preview = s.preview(cursor);
+        assert_eq!(preview.len(), 1);
+        let EntityKind::Line(line) = &preview[0].kind else { panic!("expected rubber band") };
+        assert_eq!(line.a.xy(), Vec2::ZERO);
+        assert_eq!(line.b.xy(), cursor);
+        assert_unchanged(&s, &before, &authoring);
+    }
+    s.input(Input::Point(Vec2::new(2.0, 0.0))).unwrap();
+    assert!(s.running.is_none());
+    assert!(s.preview(Vec2::ZERO).is_empty());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "placement is pending until BSAVE");
+    let be = s.state().unwrap().block_edit.as_ref().unwrap().clone();
+    assert!(matches!(be.pending_param, Some(cadcraft_engine::blockedit::PendingParam::Polar(_))));
+}
+
+/// The full arc: canvas-placed Polar parameter paired with BACTIONTOOL's already-interactive
+/// Move selection (no frame stage, unlike Stretch), a real BSAVE/BCLOSE, a real
+/// `cadcraft_io::write_dxf`/`read_dxf` byte round trip, and a real grip drag on the reopened
+/// reference proving the selected mover line actually moves while the leaf line does not.
+#[test]
+fn polar_canvas_placement_pairs_with_interactive_move_round_trips_and_drags_real_geometry() {
+    let mut s = polar_editor();
+    s.start("bparameter.polar").unwrap();
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    s.input(Input::Point(Vec2::new(2.0, 0.0))).unwrap();
+    assert!(s.running.is_none());
+
+    // BACTIONTOOL's interactive factory now offers Move selection for the pending Polar
+    // parameter (`SelectOnlyActionM::new("move")`): only a selection, no frame stage.
+    s.set_selection(Vec::new());
+    s.cmdline("BACTIONTOOL").expect("interactive select-only Move action tool starts");
+    assert!(s.current_prompt().unwrap().accept.select);
+    let mover = polar_mover(&s);
+    s.cmdline("W 1.5,-0.5 2.5,1.5").unwrap();
+    assert_eq!(s.selection(), vec![mover]);
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none(), "Enter after a nonempty pick finishes at once (no frame stage)");
+    let be = s.state().unwrap().block_edit.clone().unwrap();
+    assert!(matches!(be.pending_action, Some(cadcraft_engine::blockedit::PendingAction::Move(_))));
+    assert!(s.selection().is_empty(), "picked objects don't stay selected after the action tool finishes");
+
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_polar_saved(s.doc().unwrap());
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert_polar_saved(&reopened);
+
+    // The Polar parameter's own single distance+angle grip (base (0,0), end (2,0)) dragged to
+    // local (5,3): the selected mover line (2,0)-(2,1) shifts by the resulting (3,3) delta to
+    // (5,3)-(5,4); the unselected leaf line (0,0)-(2,0) stays exactly put.
+    let reference = reopened.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    let grips = dynblock::grips(&reopened, reference);
+    let end_grip = grips.iter().find(|g| g.part == GripPart::End).expect("the distance/angle grip is shown");
+    // The reference sits at world (100,0) (`polar_editor`'s own INSERT), so the grip's own
+    // world position is the parameter's local end point offset by that insertion point.
+    dynblock::drag_grip(&mut reopened, reference, end_grip.node, end_grip.part, Vec2::new(105.0, 3.0)).unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("reference") };
+    let lines: Vec<_> = reopened
+        .block(&ins.block)
+        .unwrap()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some((l.a.x, l.a.y, l.b.x, l.b.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.contains(&(0.0, 0.0, 2.0, 0.0)), "unselected leaf line stays still: {lines:?}");
+    assert!(lines.contains(&(5.0, 3.0, 5.0, 4.0)), "selected mover line moves by the grip's drag delta: {lines:?}");
+}
+
+/// A pickfirst selection present before BACTIONTOOL starts finishes the Move select-only action
+/// at once, the same way `SelectPhase::begin` already does for registered commands.
+#[test]
+fn polar_pickfirst_selection_finishes_the_move_action_tool_without_a_prompt() {
+    let mut s = polar_editor();
+    s.start("bparameter.polar").unwrap();
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    s.input(Input::Point(Vec2::new(2.0, 0.0))).unwrap();
+    let mover = polar_mover(&s);
+    s.set_selection(vec![mover]);
+    s.cmdline("BACTIONTOOL").unwrap();
+    assert!(s.running.is_none(), "pickfirst alone completes BACTIONTOOL");
+    assert!(matches!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action, Some(cadcraft_engine::blockedit::PendingAction::Move(_))));
+}
+
+#[test]
+fn polar_escape_and_enter_at_either_stage_preserve_existing_parameter_and_action() {
+    for second_stage in [false, true] {
+        for escape in [false, true] {
+            let mut s = polar_editor();
+            s.execute("bparameter", &json!({"type": "polar", "base": [0, 0], "end": [2, 0], "label": "Kept"})).unwrap();
+            let handle = polar_mover(&s).hex();
+            s.execute("bactiontool", &json!({"handles": [handle]})).unwrap();
+            let before = s.state().unwrap().doc.clone();
+            let authoring = pending(&s);
+            s.start("bparameter.polar").unwrap();
+            if second_stage {
+                s.input(Input::Point(Vec2::ZERO)).unwrap();
+                assert_eq!(s.preview(Vec2::new(5.0, 6.0)).len(), 1);
+            }
+            assert_unchanged(&s, &before, &authoring);
+            if escape {
+                s.cancel();
+            } else {
+                s.cmdline("").unwrap();
+            }
+            assert!(s.running.is_none());
+            assert!(s.preview(Vec2::ZERO).is_empty());
+            assert_unchanged(&s, &before, &authoring);
+        }
+    }
+}
+
+#[test]
+fn polar_same_point_reprompts_without_mutation_then_accepts_retry() {
+    let mut s = polar_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.polar").unwrap();
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    // `run_bparameter`'s own same-point rejection (base.near(end)) is echoed rather than bubbled
+    // out of `input` (mirroring Rotation/XY's own retry tests), keeping the endpoint prompt
+    // available for a real retry.
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    assert!(s.running.is_some());
+    assert_eq!(s.current_prompt().unwrap().base, Some(Vec2::ZERO));
+    assert_unchanged(&s, &before, &authoring);
+    s.input(Input::Point(Vec2::new(2.0, 0.0))).unwrap();
+    assert!(s.running.is_none());
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert!(dynblock::dynamic_block(s.doc().unwrap(), "POLARMOVE").is_some());
+}
+
+#[test]
+fn polar_nonfinite_canvas_points_and_previews_are_rejected_without_poisoning_stage() {
+    let mut s = polar_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.polar").unwrap();
+    for second_stage in [false, true] {
+        if second_stage {
+            s.input(Input::Point(Vec2::ZERO)).unwrap();
+        }
+        let base = s.current_prompt().unwrap().base;
+        for point in [Vec2::new(f64::NAN, 0.0), Vec2::new(0.0, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, 2.0)] {
+            let result = s.input(Input::Point(point));
+            assert!(!matches!(result, Err(EngineError::Internal(..))));
+            assert!(s.running.is_some());
+            assert_eq!(s.current_prompt().unwrap().base, base);
+            assert!(s.preview(point).is_empty());
+            assert_unchanged(&s, &before, &authoring);
+        }
+    }
+    s.cancel();
+    assert_unchanged(&s, &before, &authoring);
+}
+
+#[test]
+fn polar_outside_bedit_refuses_interactive_and_json_without_mutation() {
+    let mut s = Session::new();
+    let before = s.state().unwrap().doc.clone();
+    for result in [s.start("bparameter.polar"), s.cmdline("BPARAMETER.POLAR")] {
+        assert!(matches!(result, Err(EngineError::Disabled(..))), "{result:?}");
+    }
+    assert!(matches!(s.execute("bparameter.polar", &json!({"base": [0, 0], "end": [2, 0]})), Err(EngineError::Disabled(..))));
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+#[test]
+fn polar_programmatic_json_defaults_type_and_round_trips() {
+    let mut s = polar_editor();
+    assert_eq!(s.execute("bparameter.polar", &json!({"base": [0, 0], "end": [2, 0]})).unwrap(), json!({"node": 1}));
+    assert!(s.running.is_none());
+    let handle = polar_mover(&s).hex();
+    s.execute("bactiontool", &json!({"handles": [handle]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_polar_saved(s.doc().unwrap());
+}

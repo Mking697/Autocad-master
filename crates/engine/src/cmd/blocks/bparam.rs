@@ -43,6 +43,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(XyParameterM::default()))),
+        CommandSpec::new("bparameter.polar", "Polar", run_bparameter_polar)
+            .menu(&["Tools", "Block Editor", "Parameter", "Polar"])
+            .params(
+                "{base: [x,y], end: [x,y] (sets the starting distance and angle), label? (default \"Distance1\"), description?} — same shape as BPARAMETER's type:\"polar\" (`type` defaults to \"polar\" here); existing-node edits: see BPARAMETER",
+            )
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(PolarParameterM::default()))),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -205,6 +212,60 @@ impl Interactive for XyParameterM {
                         // Use the JSON run's validation and defaults, including same-point
                         // rejection. An error keeps the position-point prompt available for retry.
                         run_bparameter(s, &json!({"type": "xy", "base": [base.x, base.y], "end": [point.x, point.y]}))?;
+                        Ok(Step::Done)
+                    }
+                }
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+
+    fn preview(&self, _s: &Session, cursor: Vec2) -> Vec<EntityKind> {
+        match self.base {
+            Some(base) if cursor.is_finite() => vec![crate::cmd::helpers::line(base, cursor)],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Pick state stays local: neither pending authoring nor drawing changes before completion.
+/// Base and end point define the parameter's starting distance and angle, mirroring
+/// [`RotationParameterM`]'s own two-point shape exactly (Polar is shown on a reference as one
+/// combined distance+angle stretch grip — see `ParameterKind::Polar`'s own doc comment in
+/// `crates/doc/src/dynblock.rs`).
+#[derive(Default)]
+struct PolarParameterM {
+    base: Option<Vec2>,
+}
+
+impl Interactive for PolarParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        match self.base {
+            None => Prompt::new("Specify base point of Polar parameter", Accept::POINT),
+            Some(base) => Prompt::new("Specify endpoint of Polar parameter", Accept::POINT).base(base),
+        }
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                match self.base {
+                    None => {
+                        self.base = Some(point);
+                        Ok(Step::Continue)
+                    }
+                    Some(base) => {
+                        // Use the JSON run's validation and defaults, including same-point
+                        // rejection. An error keeps the endpoint prompt available for retry.
+                        run_bparameter(s, &json!({"type": "polar", "base": [base.x, base.y], "end": [point.x, point.y]}))?;
                         Ok(Step::Done)
                     }
                 }
@@ -533,6 +594,20 @@ fn run_bparameter_xy(s: &mut Session, p: &Value) -> Result<Value> {
     let mut merged = p.clone();
     if let Value::Object(map) = &mut merged {
         map.insert("type".to_string(), Value::String("xy".to_string()));
+    }
+    run_bparameter(s, &merged)
+}
+
+/// BPARAMETER's Polar menu/toolbar entry: shares BPARAMETER's own JSON form and node-edit path,
+/// defaulting `type` to "polar" when a bare JSON call to this id omits it (the dedicated
+/// interactive factory above always supplies it explicitly).
+fn run_bparameter_polar(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("type").is_some() || p.get("node").is_some() {
+        return run_bparameter(s, p);
+    }
+    let mut merged = p.clone();
+    if let Value::Object(map) = &mut merged {
+        map.insert("type".to_string(), Value::String("polar".to_string()));
     }
     run_bparameter(s, &merged)
 }
