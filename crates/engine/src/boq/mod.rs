@@ -1,0 +1,152 @@
+//! PUF sandwich-panel fabrication BOQ engine — a port of the owner's own `Palen-Suite`
+//! ("Panel Suite") repository's `core/` engine, which computes cold-room (freezer/chiller/ante/
+//! ambient) sheet-fabrication Bills of Quantities from a room's wall-panel layout. Every formula
+//! here is reverse-engineered there from real production BOQ sheets; see each submodule's own
+//! doc comment for the shop citation behind its rule.
+//!
+//! This module is pure computation (no engine `Session`, no entities) so it is independently
+//! testable; `crate::cmd::boq` (added in a later slice) wires it to a `BOQ` command that reads a
+//! room's geometry from the drawing and inserts the result as a [`cadcraft_doc::Table`] / exports
+//! it as a workbook.
+
+pub mod build;
+pub mod flashing;
+pub mod layout;
+pub mod plan;
+pub mod rules;
+pub mod split;
+pub mod types;
+
+pub use build::{build_job, build_room_block};
+pub use flashing::{JobFlashing, RoomFlashing, job_flashing, room_flashing};
+pub use layout::{RoomLayout, layout_room};
+pub use plan::{PlanError, compile_walls};
+pub use types::*;
+
+#[cfg(test)]
+mod verify {
+    //! Regression against job HI-15191 (Freezer + Ante room), transcribed by the owner's own
+    //! `Palen-Suite` repo's `core/verify/hi-15191.expected.ts` from a real production BOQ sheet.
+    //! The printed sheet's floor row sizes the puf slab to the room's *external* envelope (the
+    //! shop says that is wrong — the floor sits inside the walls, never under them), so this
+    //! engine's own `ruleTotals` figures (not the sheet's `totals`) are what's asserted here,
+    //! exactly as the source repo's own verifier distinguishes the two.
+
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn door() -> DoorSpec {
+        DoorSpec { label: "Flush Door (LHS) PP".into(), clear_w: 860.0, clear_h: 1980.0, module_w: 1180.0, ..Default::default() }
+    }
+
+    fn freezer_room() -> RoomSpec {
+        let mut edges = BTreeMap::new();
+        edges.insert(0, EdgeOverride { id: Some("N".into()), door: Some(door()), ..Default::default() });
+        edges.insert(1, EdgeOverride { id: Some("E".into()), ..Default::default() });
+        edges.insert(2, EdgeOverride { id: Some("S".into()), ..Default::default() });
+        edges.insert(3, EdgeOverride { id: Some("W".into()), ..Default::default() });
+        let outline = plan::rect(3050.0, 4575.0, edges);
+        let walls = compile_walls(&outline).expect("the freezer outline compiles");
+        RoomSpec {
+            name: "Freezer Room".into(),
+            ext: RoomExt { w: 3050.0, l: 4575.0, h: 2590.0 },
+            wall_th: 120.0,
+            ceil_th: 120.0,
+            floor: FloorSpec { kind: FloorKind::PufSlab, th: 100.0, desc: "Puf Slab With Single Layer Tarfelt.".into(), ..Default::default() },
+            module: 1180.0,
+            corner_leg: 300.0,
+            min_panel_width: 150.0,
+            max_split_pieces: 2,
+            labels: Some(RoomLabels {
+                wall_outer: "Wall Panels (Outer)".into(),
+                wall_inner: "Wall Panels (Inner)".into(),
+                ..rules::default_labels()
+            }),
+            outline: Some(outline),
+            walls,
+            ceiling: CeilingSpec {
+                fitted: true,
+                split_axis: SplitAxis::L,
+                w_ends: [EndKind::Own, EndKind::Own],
+                l_ends: [EndKind::Own, EndKind::Own],
+            },
+            ..Default::default()
+        }
+    }
+
+    fn ante_room() -> RoomSpec {
+        let mut edges = BTreeMap::new();
+        edges.insert(0, EdgeOverride { shared: true, ..Default::default() });
+        edges.insert(1, EdgeOverride { id: Some("E".into()), ..Default::default() });
+        edges.insert(2, EdgeOverride { id: Some("S".into()), door: Some(door()), ..Default::default() });
+        edges.insert(3, EdgeOverride { id: Some("W".into()), ..Default::default() });
+        let outline = plan::rect(3050.0, 1525.0, edges);
+        let walls = compile_walls(&outline).expect("the ante outline compiles");
+        RoomSpec {
+            name: "Ante Room".into(),
+            ext: RoomExt { w: 3050.0, l: 1525.0, h: 2590.0 },
+            wall_th: 60.0,
+            ceil_th: 60.0,
+            floor: FloorSpec { kind: FloorKind::PufSlab, th: 60.0, desc: "Puf Slab With Single Layer Tarfelt.".into(), ..Default::default() },
+            module: 1180.0,
+            corner_leg: 300.0,
+            min_panel_width: 150.0,
+            max_split_pieces: 2,
+            labels: Some(RoomLabels {
+                wall_outer: "Wall Panels (Outer)".into(),
+                wall_inner: "Wall Panels (Inner)".into(),
+                ..rules::default_labels()
+            }),
+            outline: Some(outline),
+            walls,
+            ceiling: CeilingSpec {
+                fitted: true,
+                split_axis: SplitAxis::L,
+                w_ends: [EndKind::Own, EndKind::Own],
+                l_ends: [EndKind::Own, EndKind::Shared],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hi_15191_freezer_room_matches_the_engine_s_own_rule_totals() {
+        let block = build_room_block(&freezer_room(), 40.0).expect("builds");
+        assert_eq!(block.totals.panel_qty, 23);
+        assert_eq!(block.totals.ppgi_qty, 46);
+        assert!((block.totals.chem_weight - 300.97).abs() < 0.1, "{}", block.totals.chem_weight);
+        assert!((block.totals.area_sqmt - 64.73).abs() < 0.1, "{}", block.totals.area_sqmt);
+
+        // The 1180+1270 wall run splits 635/635 (a sliver balance, module given back) — the
+        // recurring pair the source repo's own `split.rs` doc comment calls out by name.
+        assert!(block.rows.iter().any(|r| r.desc.contains("Outer") && r.panel_w == Some(635.0) && r.panel_qty == Some(4)), "{:?}", block.rows);
+    }
+
+    #[test]
+    fn hi_15191_ante_room_matches_the_engine_s_own_rule_totals() {
+        let block = build_room_block(&ante_room(), 40.0).expect("builds");
+        assert_eq!(block.totals.panel_qty, 12);
+        assert_eq!(block.totals.ppgi_qty, 24);
+        assert!((block.totals.chem_weight - 58.96).abs() < 0.1, "{}", block.totals.chem_weight);
+        assert!((block.totals.area_sqmt - 24.57).abs() < 0.1, "{}", block.totals.area_sqmt);
+        // The shared edge (edge 0) drops the room to 3 walls, and the 613+613 sliver pair from
+        // the ante room's own 1273 run.
+        assert!(block.rows.iter().any(|r| r.desc.contains("Outer") && r.panel_w == Some(613.0) && r.panel_qty == Some(4)), "{:?}", block.rows);
+    }
+
+    #[test]
+    fn a_job_of_both_rooms_builds_both_blocks() {
+        let job = JobSpec { job_no: "HI-15191".into(), density: 40.0, rooms: vec![freezer_room(), ante_room()] };
+        let blocks = build_job(&job).expect("builds");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].title, "120mm (Freezer Room)");
+        assert_eq!(blocks[1].title, "60mm (Ante Room)");
+    }
+
+    #[test]
+    fn hostile_room_with_no_door_preset_thickness_errors_not_panics() {
+        let mut room = freezer_room();
+        room.wall_th = 77.0; // no DOOR_BLANK_OFFSETS entry at 77mm
+        assert!(build_room_block(&room, 40.0).is_err());
+    }
+}
