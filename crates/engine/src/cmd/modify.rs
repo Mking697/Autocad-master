@@ -2829,8 +2829,18 @@ impl Interactive for FilletM {
                         Ok(Step::Continue)
                     }
                     Some((h1, p1)) => {
-                        let r = s.doc()?.header.f64("FILLETRAD", 0.0);
-                        let cut = if self.chamfer { Some(chamfer_cut(s)?) } else { None };
+                        // Shift-select applies a sharp corner (radius/distances forced to 0)
+                        // without changing the remembered FILLETRAD/CHAMFER* settings (the
+                        // prompt advertises it: "... or shift-select to apply corner").
+                        let corner = s.shift_down;
+                        let r = if corner { 0.0 } else { s.doc()?.header.f64("FILLETRAD", 0.0) };
+                        let cut = if !self.chamfer {
+                            None
+                        } else if corner {
+                            Some(ChamferCut::Dist(0.0, 0.0))
+                        } else {
+                            Some(chamfer_cut(s)?)
+                        };
                         let before = s.state()?.doc.clone();
                         let trim = trim_mode(s);
                         match fillet_corner(s, h1, p1, h, p, r, cut, trim) {

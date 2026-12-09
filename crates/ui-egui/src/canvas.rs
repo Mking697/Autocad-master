@@ -1558,6 +1558,9 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     // deliberately does not carry modifiers through `Input`, which is UI-agnostic (see PR
     // #407's Limits note: modifiers used to be dropped on the floor at this point).
     app.session.ctrl_down = mods.ctrl;
+    // Shift, the same way (TRIM/EXTEND's shift-select swap, FILLET/CHAMFER's shift-select
+    // sharp corner).
+    app.session.shift_down = mods.shift;
     // Which device is scrolling? On macOS, trackpads (and Magic Mouse) report precise point
     // deltas; notched mouse wheels report lines. The answer is sticky because egui spreads a wheel
     // notch over several frames. Elsewhere (browsers, Wayland smooth-scroll mice) ordinary wheels

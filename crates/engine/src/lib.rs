@@ -736,6 +736,12 @@ pub struct Session {
     /// change behavior on Ctrl — currently only ARC's "hold Ctrl to switch direction" — read
     /// this instead of receiving modifiers through `Input`, which stays free of UI state.
     pub ctrl_down: bool,
+    /// Whether Shift is held right now (from the UI, overwritten every frame), the same way as
+    /// [`Session::ctrl_down`]. TRIM/EXTEND's "shift-select to extend"/"shift-select to trim"
+    /// swaps the operation for that one pick; FILLET/CHAMFER's "shift-select to apply corner"
+    /// joins the two objects with a sharp corner (radius/distances forced to 0) without changing
+    /// the remembered FILLETRAD/CHAMFERA/CHAMFERB/CHAMFERC/CHAMFERD.
+    pub shift_down: bool,
     /// Origin of the point currently being fed by `input_snapped`; never reused by typed points.
     picked_viewport: Option<snap::ViewportPoint>,
     /// The value a transparent command (currently only `'CAL`) computed, fed as the answer to
@@ -804,6 +810,7 @@ impl Session {
             cursor: Vec2::ZERO,
             cursor_deferred: None,
             ctrl_down: false,
+            shift_down: false,
             picked_viewport: None,
             transparent_result: None,
             compare: None,
