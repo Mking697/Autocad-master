@@ -479,6 +479,9 @@ impl Interactive for TrimM {
                         self.stage = Stage::Crossing(Some(p));
                         return Ok(Step::Continue);
                     };
+                    // Shift-select swaps trim <-> extend for this one pick only (the prompt
+                    // advertises it: "... or shift-select to extend"/"... to trim").
+                    let extending = extending ^ s.shift_down;
                     let r = self.step(s, |m, s| apply(s, h, p, extending, m.edges(quick, implied), quick).map(|_| ()));
                     if let Err(e) = r {
                         s.echo(e.to_string());
