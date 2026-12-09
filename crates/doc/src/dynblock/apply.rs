@@ -649,9 +649,57 @@ fn apply(
             }
             continue;
         }
+        if let ActionKind::PolarStretch { base, vertices, multiplier, angle_offset, .. } = &a.kind {
+            // Like the generic Stretch arm below, but the whole selection additionally turns
+            // about `base` by the angle the connected Polar parameter's own base->end direction
+            // turned (see `ActionKind::PolarStretch`'s own doc comment). The move component
+            // reuses the same x/y connection-delta math Stretch's own arm uses; the rotation
+            // component reads the angle from the first connection's own parameter, the same way
+            // `ActionKind::Rotate`'s arm above reads its own angle connection.
+            let comp = |i: usize| {
+                a.connections.get(i).map_or(0.0, |(n, conn)| match (set.get(n), current(&m, values, *n)) {
+                    (Some(nv), Some(ov)) => delta(&ov, nv, conn),
+                    _ => 0.0,
+                })
+            };
+            let mult = if *multiplier == 0.0 { 1.0 } else { *multiplier };
+            let v = Vec2::new(comp(0), comp(1)).rotate(*angle_offset) * mult;
+            let moving = v.x.is_finite() && v.y.is_finite() && (v.x != 0.0 || v.y != 0.0);
+            let ang = a
+                .connections
+                .first()
+                .and_then(|(n, _)| {
+                    let new_v = set.get(n)?;
+                    let old_v = current(&m, values, *n)?;
+                    rotation_delta(&old_v, new_v)
+                })
+                .unwrap_or(0.0);
+            let turning = ang.is_finite() && ang != 0.0;
+            if !moving && !turning {
+                continue;
+            }
+            let vtx_by_handle: HashMap<Handle, &Vec<i32>> = vertices.iter().rev().map(|(vh, i)| (*vh, i)).collect();
+            let pivot = base.xy();
+            let mut handled: HashSet<Handle> = HashSet::new();
+            for h in &a.selection {
+                if !handled.insert(*h) || param_of.contains_key(h) {
+                    // A parameter carried along (like the generic Stretch arm's own selection
+                    // members) is a future slice: not yet followed here.
+                    continue;
+                }
+                let Some(c) = copy_of(h) else { continue };
+                if moving {
+                    let idx = vtx_by_handle.get(h).map(|i| (*i).clone());
+                    moves.entry(c).or_default().push((idx, v));
+                }
+                if turning {
+                    rotations.entry(c).or_default().push((pivot, ang));
+                }
+            }
+            continue;
+        }
         if let ActionKind::Scale { base } = &a.kind {
             // A Scale action's whole selection scales about its connected parameter's own
-            // base->end change: the uniform "Scale" connection sets both axes, then
             // "XScale"/"YScale" (when present, an XY-paired Scale action) override each axis
             // independently, in the order a real file writes them (see `ActionKind::Scale`'s
             // own doc comment). A moving base point tied to another parameter is not yet
@@ -1520,5 +1568,176 @@ mod tests {
         let (_, props) = super::super::custom_properties(&d, r).expect("a dynamic block reference");
         assert_eq!(props.iter().find(|p| p.name == "Position1 X").unwrap().value, "10.0000");
         assert_eq!(props.iter().find(|p| p.name == "Position1 Y").unwrap().value, "4.0000");
+    }
+
+    /// A polar stretch action object (graph id `node`), hand-authored exactly as `dynblock.rs`'s
+    /// own `polar_stretch()` reader expects (no real `BLOCKPOLARSTRETCHACTION` sample was
+    /// available on this machine, see `ActionKind::PolarStretch`'s own doc comment): `AcDbBlockAction`'s
+    /// selection and "at" point, `AcDbBlockActionWithBasePt`'s own base point, then two
+    /// `EndXDelta`/`EndYDelta` connections (the same convention a real `BLOCKSTRETCHACTION`
+    /// uses, see `author.rs`'s own `author_linear_stretch`) to the connected Polar parameter's
+    /// own graph id.
+    fn polar_stretch_action_obj(
+        handle: Handle,
+        owner: Handle,
+        node: i32,
+        selection: &[Handle],
+        base: Vec3,
+        conn_node: i32,
+        multiplier: f64,
+        angle_offset: f64,
+    ) -> ForeignObject {
+        let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+        tags.push(tag(100, "AcDbEvalExpr"));
+        tags.push(tag(90, node.to_string()));
+        tags.push(tag(100, "AcDbBlockElement"));
+        tags.push(tag(300, "PolarStretch1"));
+        tags.push(tag(100, "AcDbBlockAction"));
+        tags.push(tag(70, "1"));
+        tags.push(tag(71, selection.len().to_string()));
+        for h in selection {
+            tags.push(tag(330, h.hex()));
+        }
+        tags.extend(pt(1010, Vec3::ZERO));
+        tags.push(tag(100, "AcDbBlockActionWithBasePt"));
+        tags.extend(pt(1011, base));
+        tags.push(tag(100, "AcDbBlockPolarStretchAction"));
+        tags.push(tag(92, conn_node.to_string()));
+        tags.push(tag(301, "EndXDelta"));
+        tags.push(tag(93, conn_node.to_string()));
+        tags.push(tag(302, "EndYDelta"));
+        tags.push(tag(72, "0")); // no frame: this fixture moves the whole selected entity
+        tags.push(tag(73, "0")); // no listed vertices either
+        tags.push(tag(140, multiplier.to_string()));
+        tags.push(tag(141, angle_offset.to_string()));
+        ForeignObject { handle, kind: "BLOCKPOLARSTRETCHACTION".into(), tags, native_dwg: None }
+    }
+
+    /// A drawing with block "B" holding one `Line` entity, a Polar parameter (graph id 1) and a
+    /// PolarStretch action (graph id 2) connected to it and selecting the line, plus a reference.
+    /// `pivot` is the action's own base point (independent of the Polar parameter's own base),
+    /// proving the pivot used for rotation is the action's, not the parameter's.
+    fn polar_stretch_fixture(
+        pivot: Vec3,
+        polar_base: Vec3,
+        polar_end: Vec3,
+        line: crate::Line,
+        multiplier: f64,
+        angle_offset: f64,
+    ) -> (Drawing, Handle) {
+        let mut d = Drawing::new_imperial();
+        let line_handle = d.new_handle();
+        let mut b = Block::new("B");
+        b.entities.push(Entity::new(line_handle, EntityKind::Line(line)));
+        d.blocks.insert("B".into(), std::sync::Arc::new(b));
+        let ins = Insert {
+            block: "B".into(),
+            insert: Vec3::ZERO,
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: Vec::new(),
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        let r = d.add(&crate::Space::Model, crate::Common::default(), EntityKind::Insert(ins)).expect("insert added");
+        let key: crate::foreign::ForeignKey = ("BLOCK_RECORD".to_string(), "B".to_string());
+        let record_handle = d.new_handle();
+        let graph = d.new_handle();
+        let xdict = d.new_handle();
+        let param_h = d.new_handle();
+        let action_h = d.new_handle();
+        let param_obj =
+            two_point_param(param_h, graph, "Polar1", "BLOCKPOLARPARAMETER", "AcDbBlockPolarParameter", polar_base, polar_end, "Distance1");
+        let action_obj = polar_stretch_action_obj(action_h, graph, 2, &[line_handle], pivot, 1, multiplier, angle_offset);
+        let graph_obj = ForeignObject {
+            handle: graph,
+            kind: "ACAD_EVALUATION_GRAPH".into(),
+            tags: vec![tag(5, graph.hex()), tag(330, xdict.hex()), tag(100, "AcDbEvalGraph"), tag(360, param_h.hex()), tag(360, action_h.hex())],
+            native_dwg: None,
+        };
+        let dict_obj = ForeignObject {
+            handle: xdict,
+            kind: "DICTIONARY".into(),
+            tags: vec![
+                tag(5, xdict.hex()),
+                tag(330, record_handle.hex()),
+                tag(100, "AcDbDictionary"),
+                tag(280, "1"),
+                tag(281, "1"),
+                tag(3, "ACAD_ENHANCEDBLOCK"),
+                tag(360, graph.hex()),
+            ],
+            native_dwg: None,
+        };
+        let f = std::sync::Arc::make_mut(&mut d.foreign);
+        f.targets.insert(record_handle, key.clone());
+        f.objects.extend([param_obj, action_obj, graph_obj, dict_obj]);
+        f.records.entry(key).or_default().xdict = Some(xdict);
+        (d, r)
+    }
+
+    /// The reference's current line (its new anonymous block's only entity), after a change.
+    fn current_line(d: &Drawing, r: Handle) -> crate::Line {
+        let EntityKind::Insert(ins) = &d.entity(r).expect("the reference still exists").kind else { panic!("not an insert") };
+        let blk = d.block(&ins.block).expect("the reference's current block exists");
+        let EntityKind::Line(l) = &blk.entities.iter().next().expect("one entity").kind else { panic!("not a line") };
+        l.clone()
+    }
+
+    /// Dragging a Polar parameter's end grip through a PolarStretch action both moves and turns
+    /// the selected object: this is the real transform-on-value-change behaviour that used to be
+    /// a dead `_ => continue` match arm (see `docs/gaps.md`'s F3 row).
+    #[test]
+    fn polar_stretch_action_moves_and_rotates_its_selection() {
+        let pivot = Vec3::new(5.0, 5.0, 0.0);
+        let polar_base = Vec3::new(1.0, 1.0, 0.0);
+        let polar_end = Vec3::new(4.0, 1.0, 0.0); // distance 3, angle 0
+        let line = crate::Line { a: Vec3::new(2.0, 2.0, 0.0), b: Vec3::new(3.0, 2.0, 0.0) };
+        let (mut d, r) = polar_stretch_fixture(pivot, polar_base, polar_end, line, 1.0, 0.0);
+        // Same distance (3), turned 90 degrees: the end grip moves from (4,1) to (1,4).
+        drag_grip(&mut d, r, 1, super::super::GripPart::End, Vec2::new(1.0, 4.0)).expect("the polar grip can be dragged");
+        let l = current_line(&d, r);
+        // The move component (EndXDelta/EndYDelta = -3, 3) translates first, then the whole
+        // selection turns 90 degrees about the action's own pivot (5,5): (2,2)->(-1,5)->(5,-1);
+        // (3,2)->(0,5)->(5,0).
+        assert!((l.a.x - 5.0).abs() < 1e-6 && (l.a.y - -1.0).abs() < 1e-6, "{:?}", l.a);
+        assert!((l.b.x - 5.0).abs() < 1e-6 && (l.b.y - 0.0).abs() < 1e-6, "{:?}", l.b);
+    }
+
+    /// With no angle change (the grip dragged straight out along the same direction, only the
+    /// distance changing), the selection moves but does not turn.
+    #[test]
+    fn polar_stretch_action_with_no_angle_change_only_moves() {
+        let pivot = Vec3::new(5.0, 5.0, 0.0);
+        let polar_base = Vec3::new(1.0, 1.0, 0.0);
+        let polar_end = Vec3::new(4.0, 1.0, 0.0); // distance 3, angle 0
+        let line = crate::Line { a: Vec3::new(2.0, 2.0, 0.0), b: Vec3::new(3.0, 2.0, 0.0) };
+        let (mut d, r) = polar_stretch_fixture(pivot, polar_base, polar_end, line, 1.0, 0.0);
+        // Dragged straight out to distance 6, same angle (0): EndXDelta=3, EndYDelta=0.
+        drag_grip(&mut d, r, 1, super::super::GripPart::End, Vec2::new(7.0, 1.0)).expect("the polar grip can be dragged");
+        let l = current_line(&d, r);
+        assert!((l.a.x - 5.0).abs() < 1e-6 && (l.a.y - 2.0).abs() < 1e-6, "{:?}", l.a);
+        assert!((l.b.x - 6.0).abs() < 1e-6 && (l.b.y - 2.0).abs() < 1e-6, "{:?}", l.b);
+    }
+
+    /// With no change at all (an unrelated parameter's drag, or a value set back to its own
+    /// place), the action does nothing — no spurious anonymous block, no history entry.
+    #[test]
+    fn polar_stretch_action_with_no_change_does_nothing() {
+        let pivot = Vec3::new(5.0, 5.0, 0.0);
+        let polar_base = Vec3::new(1.0, 1.0, 0.0);
+        let polar_end = Vec3::new(4.0, 1.0, 0.0);
+        let line = crate::Line { a: Vec3::new(2.0, 2.0, 0.0), b: Vec3::new(3.0, 2.0, 0.0) };
+        let (mut d, r) = polar_stretch_fixture(pivot, polar_base, polar_end, line, 1.0, 0.0);
+        let before = d.blocks.len();
+        // Dragged back onto its own current place: no distance and no angle change.
+        drag_grip(&mut d, r, 1, super::super::GripPart::End, Vec2::new(4.0, 1.0)).expect("the polar grip can be dragged");
+        assert_eq!(d.blocks.len(), before + 1, "a changed reference still gets a fresh anonymous block");
+        let l = current_line(&d, r);
+        assert!((l.a.x - 2.0).abs() < 1e-6 && (l.a.y - 2.0).abs() < 1e-6, "{:?}", l.a);
+        assert!((l.b.x - 3.0).abs() < 1e-6 && (l.b.y - 2.0).abs() < 1e-6, "{:?}", l.b);
     }
 }

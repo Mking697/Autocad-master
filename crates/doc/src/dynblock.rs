@@ -264,7 +264,26 @@ pub enum ActionKind {
     },
     Flip,
     Array,
-    PolarStretch,
+    /// Like [`ActionKind::Stretch`] (the same frame, listed vertices and distance
+    /// multiplier/angle offset), but the whole selection also turns about `base` by the angle
+    /// its connected Polar parameter's own base->end direction turned (AutoCAD's own
+    /// documentation: "A polar stretch action rotates, moves, and stretches objects a specified
+    /// angle and distance when the key point on the associated polar parameter is changed").
+    /// `base` is read the same way [`ActionKind::Rotate`]'s and [`ActionKind::Scale`]'s own base
+    /// points are (`AcDbBlockActionWithBasePt`'s current point) — a real
+    /// `BLOCKPOLARSTRETCHACTION` object was not available on this machine to check byte-for-byte
+    /// (clean-room: no AutoCAD-authored sample at hand), so its own subclass section is read with
+    /// the same group codes `AcDbBlockStretchAction` already uses, which the public Block Editor
+    /// documentation's description of the action supports; this is the best-effort shape, not a
+    /// verified one, and a real sample correcting it is welcome.
+    PolarStretch {
+        base: Vec3,
+        frame: Vec<Vec2>,
+        #[serde(serialize_with = "hex_vertices")]
+        vertices: Vec<(Handle, Vec<i32>)>,
+        multiplier: f64,
+        angle_offset: f64,
+    },
     /// An action type not modelled yet.
     Other {
         dxf_type: String,
@@ -570,7 +589,7 @@ fn action(handle: Handle, node: i32, name: String, kind: &str, secs: &[(&str, &[
         "BLOCKROTATEACTION" => rotate(secs),
         "BLOCKFLIPACTION" => flip(secs),
         "BLOCKARRAYACTION" => (Vec::new(), ActionKind::Array),
-        "BLOCKPOLARSTRETCHACTION" => (Vec::new(), ActionKind::PolarStretch),
+        "BLOCKPOLARSTRETCHACTION" => polar_stretch(secs),
         other => (Vec::new(), ActionKind::Other { dxf_type: other.to_string() }),
     };
     Action { node, handle, name, at, selection, connections, kind }
@@ -634,11 +653,12 @@ fn flip(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind) {
     (connections, ActionKind::Flip)
 }
 
-/// A stretch action: its two connections, the frame (72 count, 1011/1021 points), the objects
-/// whose vertices it moves (73 count; each a 331 handle, a 74 count and 94 vertex indices), then
-/// the distance multiplier (140) and angle offset (141).
-fn stretch(tags: &[RawTag]) -> (Vec<(i32, String)>, ActionKind) {
-    let connections = two_connections(tags);
+/// A stretch action's own frame, moved vertices and distance multiplier/angle offset, shared by
+/// [`stretch`] and [`polar_stretch`] (both read an `AcDbBlockStretchAction`-shaped section): the
+/// frame (72 count, 1011/1021 points), the objects whose vertices move (73 count; each a 331
+/// handle, a 74 count and 94 vertex indices), then the distance multiplier (140) and angle offset
+/// (141).
+fn stretch_fields(tags: &[RawTag]) -> (Vec<Vec2>, Vec<(Handle, Vec<i32>)>, f64, f64) {
     let mut c = Cursor::new(tags);
     let n = c.count(72);
     let frame = (0..n)
@@ -657,7 +677,27 @@ fn stretch(tags: &[RawTag]) -> (Vec<(i32, String)>, ActionKind) {
         .collect();
     c.next(75);
     let (multiplier, angle_offset) = (c.real(140), c.real(141));
+    (frame, vertices, multiplier, angle_offset)
+}
+
+/// A stretch action: its two connections, then the shared fields [`stretch_fields`] reads.
+fn stretch(tags: &[RawTag]) -> (Vec<(i32, String)>, ActionKind) {
+    let connections = two_connections(tags);
+    let (frame, vertices, multiplier, angle_offset) = stretch_fields(tags);
     (connections, ActionKind::Stretch { frame, vertices, multiplier, angle_offset })
+}
+
+/// A polar stretch action: the base point it also turns about (`AcDbBlockActionWithBasePt`'s
+/// current point, 1011/1021/1031 — read directly, like [`rotate`]'s and [`scale`]'s own base
+/// points, since the surrounding base-point connections are not yet followed either), its two
+/// connections and the same stretch fields [`stretch`] reads from its own subclass section (see
+/// [`ActionKind::PolarStretch`]'s own doc comment for why this shape is a best-effort one).
+fn polar_stretch(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind) {
+    let base = Cursor::new(section(secs, "AcDbBlockActionWithBasePt")).point(1011);
+    let tags = section(secs, "AcDbBlockPolarStretchAction");
+    let connections = two_connections(tags);
+    let (frame, vertices, multiplier, angle_offset) = stretch_fields(tags);
+    (connections, ActionKind::PolarStretch { base, frame, vertices, multiplier, angle_offset })
 }
 
 /// A lookup table: rows (92) and columns (93), the cells row by row (302, after a 301 header),
@@ -735,5 +775,54 @@ mod tests {
         assert_eq!(label, "Distance1");
         assert_eq!(description, "A polar distance");
         assert_eq!(ParameterKind::Polar { base, end, label, description }.label(), Some("Distance1"));
+    }
+
+    /// A polar stretch action's base point (`AcDbBlockActionWithBasePt`'s current point), its two
+    /// connections, frame, vertices and distance multiplier/angle offset all round-trip through
+    /// `polar_stretch()` (see [`ActionKind::PolarStretch`]'s own doc comment for the shape this
+    /// reads, since no real sample was available to check against byte-for-byte).
+    #[test]
+    fn polar_stretch_action_reads_base_connections_frame_and_multiplier() {
+        let tags = vec![
+            tag(100, "AcDbBlockActionWithBasePt"),
+            tag(1011, "5.0"),
+            tag(1021, "7.0"),
+            tag(1031, "0.0"),
+            tag(100, "AcDbBlockPolarStretchAction"),
+            tag(92, "1"),
+            tag(301, "Distance"),
+            tag(93, "1"),
+            tag(302, "Angle"),
+            tag(72, "1"),
+            tag(1011, "2.0"),
+            tag(1021, "3.0"),
+            tag(73, "0"),
+            tag(140, "1.5"),
+            tag(141, "0.25"),
+        ];
+        let secs = sections(&tags);
+        let (connections, kind) = polar_stretch(&secs);
+        let ActionKind::PolarStretch { base, frame, vertices, multiplier, angle_offset } = kind else { panic!("a polar stretch action") };
+        assert_eq!(base, Vec3::new(5.0, 7.0, 0.0));
+        assert_eq!(connections, vec![(1, "Distance".to_string()), (1, "Angle".to_string())]);
+        assert_eq!(frame, vec![Vec2::new(2.0, 3.0)]);
+        assert!(vertices.is_empty());
+        assert_eq!(multiplier, 1.5);
+        assert_eq!(angle_offset, 0.25);
+    }
+
+    /// Hostile counts on a polar stretch action's own frame/vertices stay linear in the record's
+    /// size, the same guarantee [`hostile_counts_with_missing_groups_stay_linear`] already proves
+    /// for a plain stretch action (both share [`stretch_fields`]).
+    #[test]
+    fn hostile_polar_stretch_counts_stay_linear() {
+        let n = 20_000;
+        let mut tags = vec![tag(100, "AcDbBlockPolarStretchAction"), tag(73, &n.to_string())];
+        tags.extend((0..n).flat_map(|_| [tag(331, "1F"), tag(74, &n.to_string())]));
+        let secs = sections(&tags);
+        let (_, kind) = polar_stretch(&secs);
+        let ActionKind::PolarStretch { vertices, .. } = kind else { panic!("a polar stretch action") };
+        let ints: usize = vertices.iter().map(|(_, v)| v.len()).sum();
+        assert!(ints <= 16 * tags.len() + 1024, "{ints}");
     }
 }
