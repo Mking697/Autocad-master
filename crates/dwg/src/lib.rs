@@ -157,7 +157,10 @@ mod native {
             let (s, were) = if orphans == 1 { ("", "was") } else { ("s", "were") };
             notes.push(format!("DWG: {orphans} DGN line style component{s} that no line style definition uses {were} left out"));
         }
-        let native = capture_native(&doc);
+        let (native, native_truncated) = capture_native(&doc);
+        if let Some(note) = native_truncation_note(native_truncated) {
+            notes.push(note);
+        }
         let mut out = CappedWriter { buf: Vec::new(), limit: limits.max_dxf_bytes, exceeded: false };
         let written = std::panic::catch_unwind(AssertUnwindSafe(|| acadrust::DxfWriter::new(&doc).write_to_writer(&mut out)))
             .map_err(|_| "the DWG→DXF conversion failed on this file".to_string())?;
@@ -198,19 +201,23 @@ mod native {
     /// (see its `UnknownEntity`/`ObjectType::Unknown` doc comments), which this crate's DXF text
     /// bridge otherwise has no way to carry further. Capped at [`super::MAX_NATIVE`]
     /// records: a hostile file with unbounded unknown records keeps this bounded rather than an
-    /// unlimited memory copy of the whole file's payloads.
-    fn capture_native(doc: &acadrust::CadDocument) -> super::NativePayloads {
+    /// unlimited memory copy of the whole file's payloads. The second value is how many more
+    /// otherwise-eligible records were left out past that cap, so the caller can tell the user
+    /// instead of the save silently losing them later (#528/FF1).
+    fn capture_native(doc: &acadrust::CadDocument) -> (super::NativePayloads, usize) {
         use acadrust::entities::EntityType;
         use acadrust::objects::ObjectType;
         let mut out = super::NativePayloads::new();
+        let mut truncated = 0usize;
         for e in doc.entities() {
-            if out.len() >= super::MAX_NATIVE {
-                break;
-            }
             if let EntityType::Unknown(u) = e
                 && let Some(data) = u.raw_dwg_data.as_ref()
                 && let Some(version) = u.dwg_source_version.and_then(version_code)
             {
+                if out.len() >= super::MAX_NATIVE {
+                    truncated += 1;
+                    continue;
+                }
                 out.insert(
                     u.common.handle.value(),
                     super::NativePayload {
@@ -223,19 +230,38 @@ mod native {
             }
         }
         for o in doc.objects.values() {
-            if out.len() >= super::MAX_NATIVE {
-                break;
-            }
             if let ObjectType::Unknown { handle, raw_dwg_data: Some(data), raw_dwg_handle_bits, raw_dwg_version: Some(version), .. } = o
                 && let Some(version) = version_code(*version)
             {
+                if out.len() >= super::MAX_NATIVE {
+                    truncated += 1;
+                    continue;
+                }
                 out.insert(
                     handle.value(),
                     super::NativePayload { type_code: 0, handle_bits: *raw_dwg_handle_bits, version: version.to_string(), data: data.clone() },
                 );
             }
         }
-        out
+        (out, truncated)
+    }
+
+    /// The user-facing note on records with preservable raw bytes that [`capture_native`] left
+    /// out past [`super::MAX_NATIVE`] (`truncated` is its second return value), or `None` when
+    /// nothing was left out. Pushed into [`dwg_to_dxf_noted_native`]'s notes the same way the
+    /// DGN line style and skipped-record notes are, so a save over the original file losing
+    /// these bytes is told to the user instead of happening silently (#528/FF1).
+    fn native_truncation_note(truncated: usize) -> Option<String> {
+        if truncated == 0 {
+            return None;
+        }
+        let (s, were, them) = if truncated == 1 { ("", "was", "it") } else { ("s", "were", "them") };
+        Some(format!(
+            "DWG: this file has more than {} entities or objects with raw bytes worth preserving for a lossless \
+             save back to DWG; the {truncated} record{s} past that limit {were} left out and saving over the \
+             original file would lose {them}",
+            super::MAX_NATIVE
+        ))
     }
 
     /// Reattaches `native`'s raw bytes (by handle) onto `doc`'s matching unknown entities and
@@ -750,6 +776,58 @@ mod native {
             if others.contains(&c.owner_handle) {
                 c.entity_mode = Some(0);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use acadrust::entities::{EntityType, UnknownEntity};
+
+        /// #528/FF1 limitation 2: a document with more unmodelled records carrying preservable
+        /// raw bytes than [`super::super::MAX_NATIVE`] has the excess silently dropped instead of
+        /// just capped — wired to the same notes mechanism as the DGN line style and skipped-
+        /// record notes so the user is told, instead of a save quietly losing bytes past the cap.
+        #[test]
+        fn native_capture_past_the_cap_is_reported_not_silent() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032;
+            let extra = 7;
+            for _ in 0..(super::super::MAX_NATIVE + extra) {
+                let mut u = UnknownEntity::new("ACAD_PROXY_ENTITY");
+                u.dwg_type_code = 500;
+                u.raw_dwg_data = Some(vec![1, 2, 3, 4]);
+                u.dwg_source_version = Some(doc.version);
+                doc.add_entity(EntityType::Unknown(u)).expect("add_entity");
+            }
+            assert_eq!(doc.entities().count(), super::super::MAX_NATIVE + extra, "the fixture doesn't have the entities we just added");
+
+            // capture_native itself still caps at MAX_NATIVE, and now also counts what it left out.
+            let (native, truncated) = capture_native(&doc);
+            assert_eq!(native.len(), super::super::MAX_NATIVE, "the cap itself must still hold");
+            assert_eq!(truncated, extra, "every record past the cap must be counted, not just dropped");
+
+            // The exact composition dwg_to_dxf_noted_native runs: capture_native's truncated
+            // count reaches a real, specific user-facing note instead of nothing at all.
+            let note = native_truncation_note(truncated).expect("a note must be produced when records are truncated");
+            assert!(note.starts_with("DWG:"), "{note}");
+            assert!(note.contains(&extra.to_string()) && note.to_ascii_lowercase().contains("left out"), "{note}");
+        }
+
+        /// No records truncated ([`capture_native`]'s normal, non-hostile case) must produce no
+        /// note at all: a save under the cap is not told it lost anything, because it didn't.
+        #[test]
+        fn native_truncation_note_is_silent_when_nothing_was_truncated() {
+            assert_eq!(native_truncation_note(0), None);
+        }
+
+        /// Singular vs plural wording, so the note reads naturally for exactly one record left out.
+        #[test]
+        fn native_truncation_note_wording_matches_count() {
+            let one = native_truncation_note(1).expect("a note");
+            assert!(one.contains("1 record ") && !one.contains("1 records"), "{one}");
+            let many = native_truncation_note(3).expect("a note");
+            assert!(many.contains("3 records "), "{many}");
         }
     }
 }
