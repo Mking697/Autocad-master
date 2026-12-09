@@ -897,6 +897,34 @@ fn parse_ratio(t: &str) -> Option<f64> {
     (v.is_finite() && v > 0.0).then_some(v)
 }
 
+/// The Scale row's preset list (paper units per drawing unit), the common ratios offered by
+/// AutoCAD's own Plot/Page Setup scale dropdown, smallest to largest, 1:1 in the middle; "Custom"
+/// (not a list entry) covers any ratio the text field beside it holds that isn't one of these.
+const SCALE_LIST: &[(&str, f64)] = &[
+    ("1:100", 0.01),
+    ("1:50", 0.02),
+    ("1:40", 0.025),
+    ("1:30", 1.0 / 30.0),
+    ("1:25", 0.04),
+    ("1:20", 0.05),
+    ("1:16", 0.0625),
+    ("1:10", 0.1),
+    ("1:8", 0.125),
+    ("1:5", 0.2),
+    ("1:4", 0.25),
+    ("1:2", 0.5),
+    ("1:1", 1.0),
+    ("2:1", 2.0),
+    ("4:1", 4.0),
+    ("10:1", 10.0),
+    ("100:1", 100.0),
+];
+
+/// `scale`'s [`SCALE_LIST`] label, or `"Custom"` when it matches none of them.
+fn scale_list_label(scale: f64) -> &'static str {
+    SCALE_LIST.iter().find(|(_, v)| (*v - scale).abs() <= scale.max(1.0) * 1e-9).map_or("Custom", |(n, _)| n)
+}
+
 /// The page-setup rows (device, paper, orientation, plot area, fit, scale, center, lineweights,
 /// transparency, plot style table) shared by the Page Setup Manager and the Plot dialog, inside a
 /// two-column grid. Returns the setting the user changed as a `pagesetup` parameter (`device`,
@@ -1003,9 +1031,20 @@ fn page_rows(
     if rows.scale {
         let label = ui.label("Scale");
         ui.add_enabled_ui(!page.scale_to_fit, |ui| {
-            if let Some(v) = expr_field(ui, salt.with("scale"), &fmt_num(page.scale), Some(label.id)).and_then(|t| parse_ratio(&t)) {
-                change = Some(("scale", json!(v)));
-            }
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(salt.with("scale_list")).selected_text(scale_list_label(page.scale)).width(90.0).show_ui(ui, |ui| {
+                    for (name, ratio) in SCALE_LIST {
+                        if ui.selectable_label(scale_list_label(page.scale) == *name, *name).clicked() && page.scale != *ratio {
+                            change = Some(("scale", json!(*ratio)));
+                        }
+                    }
+                    ui.selectable_label(scale_list_label(page.scale) == "Custom", "Custom")
+                        .on_hover_text("Type any ratio in the field beside this list");
+                });
+                if let Some(v) = expr_field(ui, salt.with("scale"), &fmt_num(page.scale), Some(label.id)).and_then(|t| parse_ratio(&t)) {
+                    change = Some(("scale", json!(v)));
+                }
+            });
         })
         .response
         .on_hover_text("Paper units per drawing unit, or a ratio such as 1:50");
@@ -1817,6 +1856,52 @@ mod plot_dialog_tests {
         plot_window_resume(&mut app, &ctx);
         assert_eq!(app.ui.dialog.as_deref(), Some("plot"));
         assert_eq!(temp::<PlotState>(&ctx, "plot_state").unwrap().window, [2.0, 3.0, 12.0, 9.0]);
+    }
+
+    #[test]
+    fn scale_list_label_matches_presets_and_falls_back_to_custom() {
+        for (name, ratio) in SCALE_LIST {
+            assert_eq!(scale_list_label(*ratio), *name, "{name} should self-match");
+        }
+        assert_eq!(scale_list_label(1.0 / 30.0), "1:30", "a non-terminating ratio still matches its preset");
+        assert_eq!(scale_list_label(0.0333), "Custom", "close to, but not, 1:30");
+        assert_eq!(scale_list_label(1.23456), "Custom");
+    }
+
+    #[test]
+    fn picking_a_scale_list_preset_sets_the_exact_ratio_and_reaches_plot_params() {
+        // Start from a page whose scale is a hand-typed ratio that matches none of the presets.
+        // Model space is the one target whose scale isn't forced by a layout's own fit setting.
+        let mut st = state("Model");
+        st.page.scale_to_fit = false;
+        apply_page_change(&mut st.page, "scale", &json!(0.0333));
+        assert_eq!(scale_list_label(st.page.scale), "Custom");
+        assert_eq!(plot_params(&st, None)["scale"], json!(0.0333));
+
+        // Picking "1:30" from the list (what the Scale combo box sends) lands on the exact ratio,
+        // not an approximation of what was typed, and the preview sees the same value.
+        let exact = SCALE_LIST.iter().find(|(n, _)| *n == "1:30").map(|(_, v)| *v).unwrap();
+        apply_page_change(&mut st.page, "scale", &json!(exact));
+        assert_eq!(scale_list_label(st.page.scale), "1:30");
+        assert_eq!(plot_params(&st, None)["scale"], json!(exact));
+        assert_eq!(plot_params(&st, Some(150.0))["scale"], json!(exact));
+    }
+
+    #[test]
+    fn plot_dialog_renders_the_scale_row_with_its_preset_list_and_free_text_field() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.session.execute("point", &json!({ "at": [0.0, 0.0] })).unwrap();
+        let ctx = egui::Context::default();
+        let mut open = true;
+        // A layout plots at a fixed scale (not "fit to paper"), so the Scale row is enabled and
+        // rendered; this must not panic and must show the preset list's own selected-text label
+        // next to a free-text field holding the same ratio.
+        set_temp(&ctx, "plot_state", state("Layout1"));
+        ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "plot", &mut open)).drop_without_applying_deltas();
+        assert!(open);
+        let st = temp::<PlotState>(&ctx, "plot_state").unwrap();
+        assert!(!st.page.scale_to_fit, "Layout1's default page setup plots at a fixed scale");
+        assert_eq!(scale_list_label(st.page.scale), "1:1", "the default scale (1.0) is a listed preset");
     }
 }
 
