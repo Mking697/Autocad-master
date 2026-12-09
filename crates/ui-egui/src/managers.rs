@@ -1627,7 +1627,11 @@ mod publish_dialog_tests {
     #[test]
     fn clear_all_disables_publish_until_a_sheet_is_checked_again() {
         assert!(ensure_plot_hook(), "another test installed hooks without a plotter first");
-        let (mut app, asked) = app_with_picker(Some("ignored.pdf".into()));
+        // A real path (not a bare relative name): PUBLISH writes one real file per checked
+        // sheet, and a relative name would land wherever the test process's cwd happens to be
+        // (the crate source directory under `cargo test`) instead of a disposable temp file.
+        let (mut app, asked) =
+            app_with_picker(Some(std::env::temp_dir().join("cadcraft-publish-clear-all-test.pdf").to_string_lossy().to_string()));
         app.session.execute("point", &json!({ "at": [0.0, 0.0] })).unwrap();
         app.ui.dialog = Some("publish".into());
         let ctx = egui::Context::default();
