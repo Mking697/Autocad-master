@@ -7,6 +7,7 @@ mod array;
 mod audit;
 pub(crate) mod blocks;
 mod boq;
+mod boqpuf;
 pub mod clipboard;
 pub mod constraints;
 mod draw;
@@ -201,6 +202,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(props::specs());
         v.extend(inquiry::specs());
         v.extend(boq::specs());
+        v.extend(boqpuf::specs());
         v.extend(settings::specs());
         v.extend(options::specs());
         v.extend(utility::specs());

@@ -345,6 +345,7 @@ pub struct BoqRow {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BoqTotals {
     pub panel_qty: u32,
     pub ppgi_qty: u32,

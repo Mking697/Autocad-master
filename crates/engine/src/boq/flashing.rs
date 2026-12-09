@@ -11,7 +11,8 @@ use super::plan::compile_walls;
 use super::rules::{FLASHING_PROFILE_INNER, FLASHING_PROFILE_OUTER, default_skin, round2, u_flashing_profile};
 use super::types::{ExtraFlashing, JobSpec, Mm, RoomSpec, SkinSpec};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum FlashingKind {
     Inner,
     Outer,
@@ -19,7 +20,8 @@ pub enum FlashingKind {
     Extra,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FlashingRow {
     pub kind: FlashingKind,
     pub source: &'static str,
@@ -33,7 +35,8 @@ pub struct FlashingRow {
     pub note: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RoomFlashing {
     pub room: String,
     pub rows: Vec<FlashingRow>,
