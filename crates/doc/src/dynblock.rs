@@ -27,9 +27,10 @@ pub use edit::{edited_action_fields, edited_action_selection, edited_parameter_f
 mod reference;
 pub use apply::{drag_grip, set_property};
 pub use author::{
-    AlignmentParam, FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam, ScaleAction, StretchAction,
-    VisibilityParam, VisibilityStateDef, XyParam, author_alignment, author_flip_flip, author_linear_scale, author_linear_stretch, author_point_move,
-    author_polar_move, author_rotation_rotate, author_visibility, author_xy_move,
+    AlignmentParam, ArrayAction, BasePointParam, FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam,
+    ScaleAction, StretchAction, VisibilityParam, VisibilityStateDef, XyParam, author_alignment, author_base_point, author_flip_flip,
+    author_linear_scale, author_linear_stretch, author_point_move, author_polar_move, author_rotation_rotate, author_visibility, author_xy_array,
+    author_xy_move,
 };
 pub use grips::{DynGrip, GripPart, GripShape, grips};
 pub use reference::{CustomProperty, Reference, Value, custom_properties, reference};
@@ -263,7 +264,36 @@ pub enum ActionKind {
         base: Vec3,
     },
     Flip,
-    Array,
+    /// Repeats the selection in a line along the connected Point or XY parameter's own position
+    /// change: `AcDbBlockArrayAction` (checked against a real, MIT-licensed `BlockArrayAction.cs`
+    /// from `DomCR/ACadSharp` on GitHub — the repository's licence was confirmed through the
+    /// GitHub API as MIT before this file was read, clean-room; LibreDWG/FreeCAD/QCAD/SolveSpace
+    /// and any other (L)GPL source were never consulted) has no `AcDbBlockActionWithBasePt` base
+    /// point of its own, unlike [`ActionKind::Rotate`]/[`ActionKind::Scale`]/
+    /// [`ActionKind::PolarStretch`] — instead four `EvalConnection`s (`BaseConnection`/
+    /// `EndConnection`/`UpdatedBaseConnection`/`UpdatedEndConnection`) tie it to the connected
+    /// parameter's own base/end/updated-base/updated-end properties, and `RowOffset` (140) and
+    /// `ColumnOffset` (141) give its own cell spacing. `EvalConnection`'s own shared constants
+    /// include `DisplacementX`/`DisplacementY`, which this build uses for the two connections it
+    /// reads/writes (the same two-connection convention [`ActionKind::Stretch`]/
+    /// [`ActionKind::Move`] already use for their own `EndXDelta`/`EndYDelta`). No real
+    /// `BLOCKARRAYACTION` object authored by AutoCAD was available on this machine to confirm
+    /// the exact connection layout byte-for-byte (the same caveat [`ActionKind::PolarStretch`]'s
+    /// own doc comment carries) — this is the best-effort shape, not a verified one.
+    ///
+    /// **Simplification disclosed here:** a real array action tiles a full 2D grid (columns and
+    /// rows, with `RowOffset` driving a second, independent count). This build makes a *1D
+    /// rectangular repeat only*: the selection is copied along the connected parameter's own
+    /// position-change direction, `column_spacing` (`ColumnOffset`) apart, as many times as that
+    /// displacement divides into whole spacings (the same round-to-nearest-whole-count math
+    /// `crates/engine/src/cmd/array/grip.rs`'s `rounded_count` already uses for a finished
+    /// array's own count grips, re-derived here rather than called directly — `cargo xtask
+    /// layers` forbids this crate depending on the engine crate). `row_offset` is read for
+    /// round-trip fidelity with a real file but not acted on; a full 2D grid is a future slice.
+    Array {
+        column_spacing: f64,
+        row_offset: f64,
+    },
     /// Like [`ActionKind::Stretch`] (the same frame, listed vertices and distance
     /// multiplier/angle offset), but the whole selection also turns about `base` by the angle
     /// its connected Polar parameter's own base->end direction turned (AutoCAD's own
@@ -588,7 +618,7 @@ fn action(handle: Handle, node: i32, name: String, kind: &str, secs: &[(&str, &[
         "BLOCKSCALEACTION" => scale(secs),
         "BLOCKROTATEACTION" => rotate(secs),
         "BLOCKFLIPACTION" => flip(secs),
-        "BLOCKARRAYACTION" => (Vec::new(), ActionKind::Array),
+        "BLOCKARRAYACTION" => array_action(secs),
         "BLOCKPOLARSTRETCHACTION" => polar_stretch(secs),
         other => (Vec::new(), ActionKind::Other { dxf_type: other.to_string() }),
     };
@@ -698,6 +728,22 @@ fn polar_stretch(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind)
     let connections = two_connections(tags);
     let (frame, vertices, multiplier, angle_offset) = stretch_fields(tags);
     (connections, ActionKind::PolarStretch { base, frame, vertices, multiplier, angle_offset })
+}
+
+/// An array action: the two `DisplacementX`/`DisplacementY` connections (the same two-connection
+/// shape [`two_connections`] already reads for Stretch/Move/PolarStretch — see
+/// [`ActionKind::Array`]'s own doc comment for why only the first two of a real file's four
+/// connections are read here), then `RowOffset` (140, kept but not acted on) and `ColumnOffset`
+/// (141, this build's own repeat spacing). Each field is read with its own fresh cursor (like
+/// `two_connections`'s own lookups), so it is found wherever it sits in the file regardless of
+/// the connections' and the two numeric fields' relative order, which was not possible to confirm
+/// from a real sample (clean-room).
+fn array_action(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind) {
+    let tags = section(secs, "AcDbBlockArrayAction");
+    let connections = two_connections(tags);
+    let row_offset = Cursor::new(tags).real(140);
+    let column_spacing = Cursor::new(tags).real(141);
+    (connections, ActionKind::Array { column_spacing, row_offset })
 }
 
 /// A lookup table: rows (92) and columns (93), the cells row by row (302, after a 301 header),

@@ -144,6 +144,18 @@ fn visibility_has_no_paired_action_and_refuses_interactive_without_changing_json
     assert_eq!(format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param), before);
 }
 
+#[test]
+fn base_point_has_no_paired_action_and_refuses_interactive_without_changing_json_defaults() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "basepoint", "at": [2, 0]})).unwrap();
+    let before = format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param);
+    let err = s.start("bactiontool").expect_err("BasePoint pairs with no action");
+    assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
+    assert!(err.to_string().contains("BasePoint"), "{err}");
+    assert!(s.running.is_none());
+    assert_eq!(format!("{:?}", s.state().unwrap().block_edit.as_ref().unwrap().pending_param), before);
+}
+
 /// Window-select the swing line and confirm it with Enter, for a select-only action tool (no
 /// frame stage follows, unlike Stretch's own `select_swing` above).
 fn select_swing_only(s: &mut Session) {

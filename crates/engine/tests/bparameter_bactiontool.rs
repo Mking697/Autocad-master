@@ -376,6 +376,52 @@ fn bparameter_visibility_bsave_round_trips_through_dxf_and_set_property_hides_th
 }
 
 #[test]
+fn bparameter_basepoint_bsave_round_trips_through_dxf_and_the_grip_moves() {
+    use cadcraft_geom::Vec2;
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    // Edit the block: author a BasePoint parameter at the swing's corner (2, 0). It pairs with
+    // no action (same as Visibility and Alignment; the interactive BACTIONTOOL factory refuses
+    // it, see `bactiontool_interactive.rs`'s own equivalent test for Visibility).
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let r = s.execute("bparameter", &json!({ "type": "basepoint", "at": [2.0, 0.0] })).unwrap();
+    assert_eq!(r["node"], 1);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // In the same session, it already reads as a dynamic block with no paired action.
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is now a dynamic block");
+    assert_eq!(m.parameters.len(), 1);
+    assert_eq!(m.actions.len(), 0, "a BasePoint parameter authors with no paired action");
+    let p = &m.parameters[0];
+    let dynblock::ParameterKind::BasePoint { at } = &p.kind else { panic!("{p:?}") };
+    assert_eq!((at.x, at.y), (2.0, 0.0));
+    assert!(p.kind.label().is_none(), "BasePoint shows no Properties-palette entry");
+
+    // The real proof: write it to DXF bytes and reparse them, exactly as a saved file reopens.
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    assert_eq!(m2.parameters.len(), 1);
+    assert_eq!(m2.actions.len(), 0);
+    let p2 = &m2.parameters[0];
+    let dynblock::ParameterKind::BasePoint { at } = &p2.kind else { panic!("{p2:?}") };
+    assert_eq!((at.x, at.y), (2.0, 0.0));
+
+    // Its grip shows at the reference's position (base at (100,0), parameter at (2,0)), and
+    // dragging it to a new world position moves the grip itself (there is no paired action).
+    let g = dynblock::grips(&reopened, reference);
+    let grip = g.iter().find(|g| g.part == GripPart::At).expect("the base point grip is shown");
+    assert_eq!((grip.at.x, grip.at.y), (102.0, 0.0));
+
+    let mut reopened = reopened;
+    dynblock::drag_grip(&mut reopened, reference, grip.node, GripPart::At, Vec2::new(110.0, 5.0)).unwrap();
+    let g = dynblock::grips(&reopened, reference);
+    let moved = g.iter().find(|g| g.part == GripPart::At).expect("the base point grip is shown after the drag");
+    assert_eq!((moved.at.x, moved.at.y), (110.0, 5.0), "the base point grip moved to the dragged position");
+}
+
+#[test]
 fn bparameter_rotation_bactiontool_rotate_bsave_round_trips_through_dxf_and_the_grip_works() {
     let (mut s, reference, _swing_in_block) = door_block();
 

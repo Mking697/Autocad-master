@@ -6,8 +6,8 @@
 
 use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
-    AlignmentParam, FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam, ScaleAction, StretchAction,
-    ValueSet, VisibilityParam, VisibilityStateDef, XyParam,
+    AlignmentParam, BasePointParam, FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam, ScaleAction,
+    StretchAction, ValueSet, VisibilityParam, VisibilityStateDef, XyParam,
 };
 use cadcraft_geom::Vec2;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Parameter", "Linear"])
             .alias(&["param"])
             .params(
-                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" | \"polar\" | \"alignment\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); {type: \"polar\", base: [x,y], end: [x,y] (sets the starting distance and angle), label? (default \"Distance1\"), description?} for polar (shown on a reference as one combined distance+angle stretch grip; native interoperability unverified); {type: \"alignment\", base: [x,y], end: [x,y] (the alignment direction)} for alignment (pairs with no action; shows no Properties-palette entry, matching real AutoCAD; dragging its grip and the geometry-snap behaviour are not acted on yet); existing-graph metadata/geometry/value-set edit: {node: integer, label?: string, description?: string, base?: [x,y], end?: [x,y], at?: [x,y], minimum?/maximum?/increment?: number, list?: [number,…]} (Linear/Rotation/Point/Flip only; base/end for two-point kinds, at for Point, minimum/maximum/increment/list for Linear/Rotation only — degrees for Rotation, same convention as fresh authoring; value-set editing refuses if the stored data isn't exactly this build's own canonical layout; no other structural changes) → {node}",
+                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" | \"polar\" | \"alignment\" | \"basepoint\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); {type: \"polar\", base: [x,y], end: [x,y] (sets the starting distance and angle), label? (default \"Distance1\"), description?} for polar (shown on a reference as one combined distance+angle stretch grip; native interoperability unverified); {type: \"alignment\", base: [x,y], end: [x,y] (the alignment direction)} for alignment (pairs with no action; shows no Properties-palette entry, matching real AutoCAD; dragging its grip and the geometry-snap behaviour are not acted on yet); {type: \"basepoint\", at: [x,y]} for basepoint (moves the block's own base point; pairs with no action; shows no Properties-palette entry, matching real AutoCAD); existing-graph metadata/geometry/value-set edit: {node: integer, label?: string, description?: string, base?: [x,y], end?: [x,y], at?: [x,y], minimum?/maximum?/increment?: number, list?: [number,…]} (Linear/Rotation/Point/Flip only; base/end for two-point kinds, at for Point, minimum/maximum/increment/list for Linear/Rotation only — degrees for Rotation, same convention as fresh authoring; value-set editing refuses if the stored data isn't exactly this build's own canonical layout; no other structural changes) → {node}",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
@@ -74,6 +74,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                     Some(PendingParam::Flip(_)) => Ok(Box::new(SelectOnlyActionM::new("flip"))),
                     Some(PendingParam::Visibility(_)) => Err(bad("bactiontool", "A Visibility parameter pairs with no action.")),
                     Some(PendingParam::Alignment(_)) => Err(bad("bactiontool", "An Alignment parameter pairs with no action.")),
+                    Some(PendingParam::BasePoint(_)) => Err(bad("bactiontool", "A BasePoint parameter pairs with no action.")),
                     None => Err(bad("bactiontool", "Add a parameter first (BPARAMETER).")),
                 }
             }),
@@ -808,10 +809,13 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`base` and `end` must not be the same point"));
         }
         PendingParam::Alignment(AlignmentParam { base: v3(base), end: v3(end) })
+    } else if kind.eq_ignore_ascii_case("basepoint") {
+        let at = point_req(cmd, p, "at")?;
+        PendingParam::BasePoint(BasePointParam { at: v3(at) })
     } else {
         return Err(bad(
             cmd,
-            "`type` must be \"linear\", \"point\", \"visibility\", \"rotation\", \"flip\", \"xy\", \"polar\" or \"alignment\" (the only types this build can author)",
+            "`type` must be \"linear\", \"point\", \"visibility\", \"rotation\", \"flip\", \"xy\", \"polar\", \"alignment\" or \"basepoint\" (the only types this build can author)",
         ));
     };
     let st = s.state_mut()?;
