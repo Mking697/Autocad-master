@@ -11,6 +11,7 @@
 
 pub mod build;
 pub mod flashing;
+pub mod from_drawing;
 pub mod layout;
 pub mod plan;
 pub mod rules;
@@ -19,6 +20,7 @@ pub mod types;
 
 pub use build::{build_job, build_room_block};
 pub use flashing::{JobFlashing, RoomFlashing, job_flashing, room_flashing};
+pub use from_drawing::{DrawingRoomParams, FromDrawingError, room_from_drawing};
 pub use layout::{RoomLayout, layout_room};
 pub use plan::{PlanError, compile_walls};
 pub use types::*;

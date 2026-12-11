@@ -1,0 +1,449 @@
+//! Reads a room's plan geometry from the drawing itself — closes the gap `plan/STATUS.md`/
+//! `docs/gaps.md` flagged: previously a [`RoomSpec`] had to be hand-typed as JSON even when the
+//! room was already drawn. There is no AutoCAD convention for this (BOQ itself is a CADCraft
+//! original, see `crate::cmd::boq`'s own doc comment), so this is CADCraft's own, documented here
+//! rather than guessed at silently:
+//!
+//! - The room's external envelope is one closed LWPOLYLINE (`boundary`); its vertices are read
+//!   directly as [`RoomOutline::points`], in the drawing's own linear units times `scale` (mm per
+//!   drawing unit — the default, 1, assumes the room was drawn in mm, CADCraft's own convention
+//!   elsewhere in this engine).
+//! - Room-level numbers a 2D outline cannot carry (wall/ceiling thickness, panel module, corner
+//!   leg, room height, …) come from an attributed block reference (`meta`) placed anywhere in the
+//!   drawing — the same mechanism real drafters already use to tag equipment, not a new drawing
+//!   feature. One ATTRIB per field, tag names case-insensitive: `NAME`, `H`, `WALLTH`, `CEILTH`,
+//!   `MODULE`, `CORNERLEG`, `MINPANELWIDTH`, `MAXSPLITPIECES` are required; `BALANCEPIECES`,
+//!   `LCUT` (`"true"`/`"false"`), `BOQGROUP`, `FLOORTH`, `FLOORDESC` are optional.
+//! - Doors are attributed block references placed on the wall they open through: `CLEARW`,
+//!   `CLEARH` and `MODULEW` are required; `LABEL` (defaults to the block name), `TYPE`, `CORE`,
+//!   `HAND`, `SWING` (`"IN"`/`"OUT"`), `FROMLEFT`, `FROMRIGHT`, `FRAME`, `CHQHEIGHT`,
+//!   `LIFTABOVEFLOOR`, `LIFTABOVEGROUND` are optional. Given explicitly (`doors`) or
+//!   auto-detected: with no explicit list, every INSERT in the boundary's own space that carries
+//!   a `CLEARW` attribute is a candidate, matched to its nearest wall edge; a candidate further
+//!   than `door_tol` from every edge is refused rather than silently dropped or guessed onto the
+//!   wrong wall. `FROMLEFT` defaults to the door's own projected distance along that edge from
+//!   its start vertex when not stated.
+//!
+//! Not read from the drawing in this first slice (state these in the returned [`RoomSpec`]'s
+//! `outline.edges`/`outline.vertices` afterward, same as a hand-written room, since no drawing
+//! convention is agreed for them yet): shared walls, butt joints, cut (non-90°) corners, the
+//! through-wall choice at a re-entrant corner, per-edge panel splits.
+
+use std::collections::BTreeMap;
+
+use cadcraft_doc::{Drawing, Entity, EntityKind, Handle, Space};
+use cadcraft_geom::{Line, Vec2};
+
+use super::plan::{PlanError, compile_walls};
+use super::types::{DoorSpec, EdgeOverride, RoomExt, RoomOutline, RoomSpec, Swing};
+
+/// Hostile-input cap: a boundary with more vertices than this is refused (mirrors
+/// `plan::MAX_POINTS`, kept independent since this module doesn't depend on `plan`'s private const).
+const MAX_VERTICES: usize = 10_000;
+/// Hostile-input cap: more entities than this in the boundary's own space is refused rather than
+/// scanned for door candidates.
+const MAX_DOOR_CANDIDATES: usize = 50_000;
+/// Default auto-detected-door match tolerance, mm.
+const DEFAULT_DOOR_TOL: f64 = 500.0;
+
+#[derive(Debug, thiserror::Error)]
+pub enum FromDrawingError {
+    #[error("no such entity {0:?}")]
+    NoEntity(Handle),
+    #[error("`boundary` {0:?} must be a closed LWPOLYLINE, found {1}")]
+    NotClosedPolyline(Handle, &'static str),
+    #[error("`boundary` {0:?} has more than {MAX_VERTICES} vertices")]
+    TooManyVertices(Handle),
+    #[error("`meta` (an attributed block reference with the room's numbers) is required")]
+    NoMeta,
+    #[error("{0:?} must be a block reference (INSERT), found {1}")]
+    NotInsert(Handle, &'static str),
+    #[error("{0:?} has no `{1}` attribute")]
+    MissingAttrib(Handle, &'static str),
+    #[error("{handle:?}'s `{tag}` attribute {value:?} is not a valid number")]
+    BadNumber { handle: Handle, tag: &'static str, value: String },
+    #[error("door {0:?} is not within `doorTol` ({1}mm) of any wall edge")]
+    DoorNotOnWall(Handle, f64),
+    #[error("more than {MAX_DOOR_CANDIDATES} entities in the boundary's own space")]
+    TooManyCandidates,
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+}
+
+type FResult<T> = std::result::Result<T, FromDrawingError>;
+
+/// What to read from the drawing, and how.
+#[derive(Clone, Debug, Default)]
+pub struct DrawingRoomParams {
+    /// A closed LWPOLYLINE: the room's external envelope.
+    pub boundary: Handle,
+    /// An attributed block reference carrying the room-level numbers (required).
+    pub meta: Option<Handle>,
+    /// Door block references, given explicitly; `None` auto-detects every attributed INSERT in
+    /// the boundary's own space that carries a `CLEARW` attribute.
+    pub doors: Option<Vec<Handle>>,
+    /// Match tolerance for auto-detected doors, mm (default 500).
+    pub door_tol: Option<f64>,
+    /// Drawing-units-to-mm multiplier (default 1 — draw in mm).
+    pub scale: Option<f64>,
+}
+
+fn get_entity(doc: &Drawing, h: Handle) -> FResult<&Entity> {
+    doc.entity(h).map(|e| &**e).ok_or(FromDrawingError::NoEntity(h))
+}
+
+fn attrib<'e>(e: &'e Entity, tag: &str) -> Option<&'e str> {
+    match &e.kind {
+        EntityKind::Insert(ins) => ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).map(|a| a.text.value.as_str()),
+        _ => None,
+    }
+}
+
+fn num_attrib(h: Handle, e: &Entity, tag: &'static str) -> FResult<f64> {
+    let v = attrib(e, tag).ok_or(FromDrawingError::MissingAttrib(h, tag))?;
+    v.trim().parse::<f64>().ok().filter(|f| f.is_finite()).ok_or_else(|| FromDrawingError::BadNumber { handle: h, tag, value: v.to_string() })
+}
+
+fn opt_num_attrib(e: &Entity, tag: &str) -> Option<f64> {
+    attrib(e, tag).and_then(|v| v.trim().parse::<f64>().ok()).filter(|f| f.is_finite())
+}
+
+fn boundary_points(doc: &Drawing, h: Handle, scale: f64) -> FResult<Vec<(f64, f64)>> {
+    let e = get_entity(doc, h)?;
+    match &e.kind {
+        EntityKind::LwPolyline(pl) if pl.closed => {
+            if pl.vertices.len() > MAX_VERTICES {
+                return Err(FromDrawingError::TooManyVertices(h));
+            }
+            Ok(pl.vertices.iter().map(|v| (v.p.x * scale, v.p.y * scale)).collect())
+        }
+        EntityKind::LwPolyline(_) => Err(FromDrawingError::NotClosedPolyline(h, "an open LWPOLYLINE")),
+        other => Err(FromDrawingError::NotClosedPolyline(h, other.type_name())),
+    }
+}
+
+/// Build a [`RoomSpec`] from the drawing per `p`. The result still needs `compile_walls` done (it
+/// already is: `outline` and `walls` are both populated), so it can go straight into a `BOQPUF`
+/// job/room.
+pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSpec> {
+    let scale = p.scale.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+    let points = boundary_points(doc, p.boundary, scale)?;
+
+    let (min_x, max_x) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), pt| (mn.min(pt.0), mx.max(pt.0)));
+    let (min_y, max_y) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), pt| (mn.min(pt.1), mx.max(pt.1)));
+    let (w, l) = (max_x - min_x, max_y - min_y);
+
+    let meta_h = p.meta.ok_or(FromDrawingError::NoMeta)?;
+    let meta_e = get_entity(doc, meta_h)?;
+    if !matches!(meta_e.kind, EntityKind::Insert(_)) {
+        return Err(FromDrawingError::NotInsert(meta_h, meta_e.kind.type_name()));
+    }
+    let name = attrib(meta_e, "NAME").unwrap_or_default().to_string();
+    let h_room = num_attrib(meta_h, meta_e, "H")?;
+    let wall_th = num_attrib(meta_h, meta_e, "WALLTH")?;
+    let ceil_th = num_attrib(meta_h, meta_e, "CEILTH")?;
+    let module = num_attrib(meta_h, meta_e, "MODULE")?;
+    let corner_leg = num_attrib(meta_h, meta_e, "CORNERLEG")?;
+    let min_panel_width = num_attrib(meta_h, meta_e, "MINPANELWIDTH")?;
+    let max_split_pieces = num_attrib(meta_h, meta_e, "MAXSPLITPIECES")? as u32;
+    let balance_pieces = opt_num_attrib(meta_e, "BALANCEPIECES").map(|v| v as u32);
+    let l_cut = attrib(meta_e, "LCUT").map(|v| v.eq_ignore_ascii_case("true"));
+    let boq_group = attrib(meta_e, "BOQGROUP").map(str::to_string);
+    let floor_th = opt_num_attrib(meta_e, "FLOORTH").unwrap_or(0.0);
+    let floor_desc = attrib(meta_e, "FLOORDESC").unwrap_or_default().to_string();
+
+    let n = points.len();
+    let edge_lines: Vec<Line> =
+        (0..n).map(|i| Line::new(Vec2::new(points[i].0, points[i].1), Vec2::new(points[(i + 1) % n].0, points[(i + 1) % n].1))).collect();
+
+    let door_tol = p.door_tol.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(DEFAULT_DOOR_TOL);
+    let candidates: Vec<Handle> = match &p.doors {
+        Some(hs) => hs.clone(),
+        None => {
+            let space = doc.space_of(p.boundary).unwrap_or(Space::Model);
+            let store = doc.space(&space).ok_or(FromDrawingError::NoEntity(p.boundary))?;
+            if store.len() > MAX_DOOR_CANDIDATES {
+                return Err(FromDrawingError::TooManyCandidates);
+            }
+            store
+                .iter()
+                .filter(|e| matches!(&e.kind, EntityKind::Insert(ins) if ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case("CLEARW"))))
+                .map(|e| e.handle)
+                .collect()
+        }
+    };
+
+    let mut edges: BTreeMap<usize, EdgeOverride> = BTreeMap::new();
+    for dh in candidates {
+        let de = get_entity(doc, dh)?;
+        let ins = match &de.kind {
+            EntityKind::Insert(ins) => ins,
+            other => return Err(FromDrawingError::NotInsert(dh, other.type_name())),
+        };
+        let pt = Vec2::new(ins.insert.x * scale, ins.insert.y * scale);
+
+        let (mut best_i, mut best_d) = (0usize, f64::INFINITY);
+        for (i, edge) in edge_lines.iter().enumerate() {
+            let d = edge.dist(pt);
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        if !best_d.is_finite() || best_d > door_tol {
+            return Err(FromDrawingError::DoorNotOnWall(dh, door_tol));
+        }
+
+        let clear_w = num_attrib(dh, de, "CLEARW")?;
+        let clear_h = num_attrib(dh, de, "CLEARH")?;
+        let module_w = num_attrib(dh, de, "MODULEW")?;
+        let label = attrib(de, "LABEL").map(str::to_string).unwrap_or_else(|| ins.block.clone());
+        let hand = attrib(de, "HAND").map(str::to_string);
+        let swing = attrib(de, "SWING").and_then(|v| match v.to_ascii_uppercase().as_str() {
+            "IN" => Some(Swing::In),
+            "OUT" => Some(Swing::Out),
+            _ => None,
+        });
+        let edge = &edge_lines[best_i];
+        let from_left = opt_num_attrib(de, "FROMLEFT").or_else(|| Some((edge.param_of(pt).clamp(0.0, 1.0) * edge.len()).round()));
+
+        let door = DoorSpec {
+            label,
+            r#type: attrib(de, "TYPE").map(str::to_string),
+            core: attrib(de, "CORE").map(str::to_string),
+            hand,
+            swing,
+            skin: None,
+            clear_w,
+            clear_h,
+            module_w,
+            from_left,
+            from_right: opt_num_attrib(de, "FROMRIGHT"),
+            frame: opt_num_attrib(de, "FRAME"),
+            chq_height: opt_num_attrib(de, "CHQHEIGHT"),
+            lift_above_floor: opt_num_attrib(de, "LIFTABOVEFLOOR"),
+            lift_above_ground: opt_num_attrib(de, "LIFTABOVEGROUND"),
+        };
+        edges.entry(best_i).or_default().door = Some(door);
+    }
+
+    let outline = RoomOutline { points, edges, vertices: BTreeMap::new() };
+    let walls = compile_walls(&outline)?;
+
+    Ok(RoomSpec {
+        name,
+        ext: RoomExt { w, l, h: h_room },
+        wall_th,
+        ceil_th,
+        module,
+        corner_leg,
+        min_panel_width,
+        max_split_pieces,
+        balance_pieces,
+        l_cut,
+        boq_group,
+        floor: super::types::FloorSpec { th: floor_th, desc: floor_desc, ..Default::default() },
+        outline: Some(outline),
+        walls,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadcraft_doc::{Attrib, Insert, LwPolyline, Text};
+    use cadcraft_geom::{PolyVertex, Vec3};
+
+    fn attrib(tag: &str, value: &str) -> Attrib {
+        Attrib {
+            tag: tag.into(),
+            text: Text { insert: Vec3::ZERO, align_pt: None, height: 2.5, value: value.into(), ..zero_text() },
+            invisible: false,
+            constant: false,
+            prompt: String::new(),
+            props: Default::default(),
+            multiline: None,
+            modes: Default::default(),
+        }
+    }
+    fn zero_text() -> Text {
+        Text {
+            insert: Vec3::ZERO,
+            align_pt: None,
+            height: 2.5,
+            value: String::new(),
+            rotation: 0.0,
+            width_factor: 1.0,
+            oblique: 0.0,
+            style: "Standard".into(),
+            halign: Default::default(),
+            valign: Default::default(),
+        }
+    }
+
+    /// A plain 3050x4575 rectangle, a meta block with the HI-15191 freezer room's own numbers,
+    /// and one door insert sitting on the north wall (edge 0, from (0,0) to (3050,0)).
+    fn fixture() -> (Drawing, Handle, Handle, Handle) {
+        let mut doc = Drawing::default();
+        let outline = Entity::new(
+            doc.new_handle(),
+            EntityKind::LwPolyline(LwPolyline {
+                vertices: vec![
+                    PolyVertex { p: Vec2::new(0.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3050.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3050.0, 4575.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(0.0, 4575.0), ..Default::default() },
+                ],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }),
+        );
+        let boundary_h = outline.handle;
+        doc.model.push(outline);
+
+        let meta = Entity::new(
+            doc.new_handle(),
+            EntityKind::Insert(Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![
+                    attrib("NAME", "Freezer Room"),
+                    attrib("H", "2590"),
+                    attrib("WALLTH", "120"),
+                    attrib("CEILTH", "120"),
+                    attrib("MODULE", "1180"),
+                    attrib("CORNERLEG", "300"),
+                    attrib("MINPANELWIDTH", "150"),
+                    attrib("MAXSPLITPIECES", "2"),
+                ],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        let meta_h = meta.handle;
+        doc.model.push(meta);
+
+        let door = Entity::new(
+            doc.new_handle(),
+            EntityKind::Insert(Insert {
+                block: "PUF_DOOR".into(),
+                insert: Vec3::new(2600.0, 0.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![attrib("LABEL", "Flush Door (LHS) PP"), attrib("CLEARW", "860"), attrib("CLEARH", "1980"), attrib("MODULEW", "1180")],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        let door_h = door.handle;
+        doc.model.push(door);
+
+        (doc, boundary_h, meta_h, door_h)
+    }
+
+    #[test]
+    fn reads_outline_meta_and_auto_detected_door() {
+        let (doc, boundary, meta, _door) = fixture();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        assert_eq!(room.name, "Freezer Room");
+        assert_eq!(room.ext.w, 3050.0);
+        assert_eq!(room.ext.l, 4575.0);
+        assert_eq!(room.ext.h, 2590.0);
+        assert_eq!(room.wall_th, 120.0);
+        assert_eq!(room.walls.len(), 4);
+        let north = room.outline.as_ref().unwrap().edges.get(&0).expect("door edge recorded");
+        let door = north.door.as_ref().expect("door read");
+        assert_eq!(door.clear_w, 860.0);
+        assert_eq!(door.from_left, Some(2600.0));
+    }
+
+    #[test]
+    fn explicit_door_list_is_honored_over_auto_detect() {
+        let (doc, boundary, meta, door) = fixture();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: Some(vec![door]), door_tol: None, scale: None };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        assert!(room.outline.unwrap().edges.get(&0).unwrap().door.is_some());
+    }
+
+    #[test]
+    fn missing_meta_is_a_clear_error_not_a_panic() {
+        let (doc, boundary, _meta, _door) = fixture();
+        let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::NoMeta)));
+    }
+
+    #[test]
+    fn meta_missing_a_required_attribute_is_a_clear_error() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(meta, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.attribs.retain(|a| a.tag != "WALLTH");
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::MissingAttrib(h, "WALLTH")) if h == meta));
+    }
+
+    #[test]
+    fn boundary_must_be_closed() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(boundary, |e| {
+            if let EntityKind::LwPolyline(pl) = &mut e.kind {
+                pl.closed = false;
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::NotClosedPolyline(..))));
+    }
+
+    #[test]
+    fn a_door_too_far_from_any_wall_is_refused_not_silently_dropped() {
+        let (mut doc, boundary, meta, door) = fixture();
+        // Move the fixture's door well off every wall (room interior, 3050x4575) so no
+        // tolerance below ~1500mm can match it to an edge.
+        doc.modify_entity(door, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.insert = Vec3::new(1500.0, 2000.0, 0.0);
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: Some(vec![door]), door_tol: Some(1.0), scale: None };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::DoorNotOnWall(..))));
+    }
+
+    #[test]
+    fn a_broken_outline_surfaces_the_plan_error_not_a_panic() {
+        let mut doc = Drawing::default();
+        let outline = Entity::new(
+            doc.new_handle(),
+            EntityKind::LwPolyline(LwPolyline {
+                vertices: vec![
+                    PolyVertex { p: Vec2::new(0.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(1.0, 0.0), ..Default::default() },
+                ],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }),
+        );
+        let boundary = outline.handle;
+        doc.model.push(outline);
+        let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::NoMeta)));
+    }
+}

@@ -514,12 +514,20 @@ a phase is fine.
       closed; resuming Phase 1/2/3 work below
 
 ### Pending owner requirements (blocked on the owner, not sized yet)
-- [ ] BOQ (Bill of Quantities) custom workflow: owner wants a specific method for generating BOQ
-      from a drawing, to be described in the next session (2026-11-24). The existing `boq` command
-      (`crates/engine/src/cmd/boq.rs`) already does layer-wise length/area/block-count takeoff with
-      optional rates, cost totals and CSV export (demoed live on `cadcraft-cli sample floorplan`:
-      16 entities, 4 layers costed, CSV exported — see `plan/STATUS.md`'s pending section for the
-      numbers). Don't redesign or extend this until the owner's method is in hand.
+- [x] BOQ (Bill of Quantities) custom workflow: owner's method landed as the `crates/engine/src/boq/`
+      PUF sandwich-panel fabrication engine (port of the owner's own `Palen-Suite` repo) plus the
+      `BOQPUF` command (`aafb1cf1`, `e24b9d9d`). The remaining "no drawing-geometry reader" gap —
+      a room's outline/doors still had to be hand-typed as JSON even when already drawn — is closed
+      by `crates/engine/src/boq/from_drawing.rs` (2026-12-11): `BOQPUF`'s `room`/`job.rooms[i]` JSON
+      accepts `fromDrawing: {boundary, meta?, doors?, doorTol?, scale?}` to read the outline from a
+      closed LWPOLYLINE and the room/door numbers from attributed block references, auto-detecting
+      doors by proximity to a wall edge when not given explicitly; any other key alongside
+      `fromDrawing` still overrides that one field. See that file's own doc comment for the full
+      drawing convention (CADCraft's own — BOQ has no AutoCAD equivalent to follow). Not yet read
+      from the drawing: shared walls, butt joints, cut corners, per-edge panel splits — state those
+      in the returned `RoomSpec`'s `outline.edges`/`vertices` same as a hand-written room. This is
+      the original (generic layer-wise) `boq` command's own separate, pre-existing area and is
+      unaffected.
 
 ### Phase 1 — small alpha-adjacent stubs (≈1–5h each, no new subsystem)
 - [x] F1 (colour books only): -LAYER/-ATTEDIT Colorbook keyword (`48cea109`)

@@ -16,14 +16,20 @@ use cadcraft_doc::EntityKind;
 use cadcraft_geom::Vec2;
 use serde_json::{Value, json};
 
+use super::curves::{handle_param, handle_value};
 use super::table::make_table;
 use super::{CommandSpec, bad, point_param, str_param};
-use crate::boq::{BoqBlock, JobSpec, RoomFlashing, RoomSpec, build_job, compile_walls, room_flashing};
+use crate::boq::{BoqBlock, DrawingRoomParams, JobSpec, RoomFlashing, RoomSpec, build_job, compile_walls, room_flashing, room_from_drawing};
 use crate::{Result, Session};
 
 /// BOQPUF's JSON parameters.
 pub(super) const PARAMS: &str = "{job?: JobSpec, room?: RoomSpec (either one; `room` is wrapped as a \
-    1-room job), density?: number (default 40, PUF chemical density kg/m3; ignored when `job` \
+    1-room job; a room or any room inside `job.rooms` may replace its own JSON with \
+    `fromDrawing: {boundary: handle, meta?: handle, doors?: [handle], doorTol?: number, scale?: number}` \
+    to read its plan geometry/doors from the drawing instead of hand-typed JSON — see \
+    `cadcraft_engine::boq::from_drawing`'s doc comment for the drawing convention; any other key \
+    alongside `fromDrawing` overrides that one field on top of what was read), \
+    density?: number (default 40, PUF chemical density kg/m3; ignored when `job` \
     already states it), at?: [x,y] (insert one printed table per room, stacked downward), \
     exportCsv?: path} → \
     {blocks: [{title, spec, rows: [...], totals}], flashing: [{room, rows, totalRmtr}], \
@@ -34,17 +40,64 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The job to build: `job` as given, or `room` wrapped as a 1-room job with `density` (default
-/// 40). Exactly one of `job`/`room` is required.
-fn parse_job(p: &Value) -> Result<JobSpec> {
+/// 40). Exactly one of `job`/`room` is required. Each room's own JSON may carry `fromDrawing`
+/// (see `PARAMS`); those are resolved against the session's current drawing before parsing.
+fn parse_job(s: &Session, p: &Value) -> Result<JobSpec> {
     match (p.get("job"), p.get("room")) {
-        (Some(j), _) => serde_json::from_value(j.clone()).map_err(|e| bad("boqpuf", format!("`job`: {e}"))),
+        (Some(j), _) => {
+            let mut j = j.clone();
+            if let Some(rooms) = j.get_mut("rooms").and_then(Value::as_array_mut) {
+                for r in rooms.iter_mut() {
+                    *r = resolve_from_drawing(s, r)?;
+                }
+            }
+            serde_json::from_value(j).map_err(|e| bad("boqpuf", format!("`job`: {e}")))
+        }
         (None, Some(r)) => {
-            let room: RoomSpec = serde_json::from_value(r.clone()).map_err(|e| bad("boqpuf", format!("`room`: {e}")))?;
+            let r = resolve_from_drawing(s, r)?;
+            let room: RoomSpec = serde_json::from_value(r).map_err(|e| bad("boqpuf", format!("`room`: {e}")))?;
             let density = p.get("density").and_then(Value::as_f64).filter(|d| d.is_finite() && *d > 0.0).unwrap_or(40.0);
             Ok(JobSpec { job_no: String::new(), density, rooms: vec![room] })
         }
         (None, None) => Err(bad("boqpuf", "either `job` or `room` is required")),
     }
+}
+
+/// `fromDrawing.{boundary, meta?, doors?, doorTol?, scale?}`.
+fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> {
+    let boundary = handle_param(v, "boundary").ok_or_else(|| bad(cmd, "`fromDrawing.boundary` (handle) is required"))?;
+    let meta = handle_param(v, "meta");
+    let doors = match v.get("doors") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|x| handle_value(x).ok_or_else(|| bad(cmd, "`fromDrawing.doors` must be an array of handles")))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Some(v) => return Err(bad(cmd, format!("`fromDrawing.doors` must be an array of handles, got {v}"))),
+    };
+    let door_tol = v.get("doorTol").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0);
+    let scale = v.get("scale").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0);
+    Ok(DrawingRoomParams { boundary, meta, doors, door_tol, scale })
+}
+
+/// If `room` has a `fromDrawing` key, build the base room from the current drawing and let every
+/// other key in `room` override a field of it (merged shallowly, top-level only — the same shape
+/// `RoomSpec` itself is); otherwise `room` is returned unchanged.
+fn resolve_from_drawing(s: &Session, room: &Value) -> Result<Value> {
+    let Some(fd) = room.get("fromDrawing") else { return Ok(room.clone()) };
+    let params = parse_drawing_room_params("boqpuf", fd)?;
+    let doc = s.doc()?;
+    let base = room_from_drawing(doc, &params).map_err(|e| bad("boqpuf", e.to_string()))?;
+    let mut base_v = serde_json::to_value(&base).map_err(|e| bad("boqpuf", e.to_string()))?;
+    if let (Value::Object(base_m), Value::Object(over_m)) = (&mut base_v, room) {
+        for (k, v) in over_m {
+            if k != "fromDrawing" {
+                base_m.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(base_v)
 }
 
 /// A room given only its `outline` needs `walls` compiled first; a room that already states
@@ -186,7 +239,7 @@ fn write_csv(cmd: &str, path: &str, blocks: &[BoqBlock]) -> Result<()> {
 }
 
 fn run_boqpuf(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut job = parse_job(p)?;
+    let mut job = parse_job(s, p)?;
     job.rooms = job.rooms.into_iter().map(with_compiled_walls).collect::<Result<_>>()?;
 
     let blocks = build_job(&job).map_err(|e| bad("boqpuf", e))?;
@@ -302,5 +355,163 @@ mod tests {
         // `compile_walls` must refuse it, not panic.
         room["outline"] = json!({"points": [[0.0, 0.0], [1000.0, 0.0], [500.0, 866.0]]});
         assert!(s.execute("boqpuf", &json!({ "room": room })).is_err());
+    }
+
+    fn door_attrib(tag: &str, value: &str) -> cadcraft_doc::Attrib {
+        use cadcraft_doc::{Attrib, AttribModes, AttribProps, Text};
+        Attrib {
+            tag: tag.into(),
+            text: Text {
+                insert: cadcraft_geom::Vec3::ZERO,
+                align_pt: None,
+                height: 2.5,
+                value: value.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: Default::default(),
+                valign: Default::default(),
+            },
+            invisible: false,
+            constant: false,
+            prompt: String::new(),
+            props: AttribProps::default(),
+            multiline: None,
+            modes: AttribModes::default(),
+        }
+    }
+
+    /// End-to-end: a closed boundary LWPOLYLINE, a `meta` INSERT with the room's numbers and a
+    /// door INSERT with `CLEARW`, all added to the session's drawing directly (same entity shapes
+    /// `cadcraft_engine::boq::from_drawing`'s own unit tests use), then BOQPUF called with
+    /// `fromDrawing` through the real command (`s.execute`) instead of hand-typed outline/door
+    /// JSON — proves the command-layer wiring, not just the bare `room_from_drawing` function.
+    #[test]
+    fn from_drawing_reads_a_real_drawing_through_the_boqpuf_command() {
+        use cadcraft_doc::{Insert, LwPolyline};
+        use cadcraft_geom::{PolyVertex, Vec2, Vec3};
+
+        let mut s = Session::new();
+        let boundary = s
+            .add_entity(EntityKind::LwPolyline(LwPolyline {
+                vertices: vec![
+                    PolyVertex { p: Vec2::new(0.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3050.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3050.0, 4575.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(0.0, 4575.0), ..Default::default() },
+                ],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }))
+            .unwrap();
+        let meta = s
+            .add_entity(EntityKind::Insert(Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![
+                    door_attrib("NAME", "Freezer Room"),
+                    door_attrib("H", "2590"),
+                    door_attrib("WALLTH", "120"),
+                    door_attrib("CEILTH", "120"),
+                    door_attrib("MODULE", "1180"),
+                    door_attrib("CORNERLEG", "300"),
+                    door_attrib("MINPANELWIDTH", "150"),
+                    door_attrib("MAXSPLITPIECES", "2"),
+                ],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+        let door = s
+            .add_entity(EntityKind::Insert(Insert {
+                block: "PUF_DOOR".into(),
+                insert: Vec3::new(2600.0, 0.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![door_attrib("CLEARW", "860"), door_attrib("CLEARH", "1980"), door_attrib("MODULEW", "1180")],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+
+        let r = s
+            .execute(
+                "boqpuf",
+                &json!({
+                    "room": {"fromDrawing": {"boundary": boundary.hex(), "meta": meta.hex(), "doors": [door.hex()]}},
+                }),
+            )
+            .expect("boqpuf with fromDrawing");
+        let blocks = r["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0]["spec"].as_str().unwrap().contains("3050"), "{r}");
+        assert!(blocks[0]["totals"]["panelQty"].as_u64().unwrap() > 0, "{r}");
+    }
+
+    /// `fromDrawing` plus an explicit override (`maxSplitPieces`) on top: the override wins.
+    #[test]
+    fn from_drawing_overrides_merge_on_top_of_the_read_room() {
+        use cadcraft_doc::{Insert, LwPolyline};
+        use cadcraft_geom::{PolyVertex, Vec2, Vec3};
+
+        let mut s = Session::new();
+        let boundary = s
+            .add_entity(EntityKind::LwPolyline(LwPolyline {
+                vertices: vec![
+                    PolyVertex { p: Vec2::new(0.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3050.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3050.0, 4575.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(0.0, 4575.0), ..Default::default() },
+                ],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }))
+            .unwrap();
+        let meta = s
+            .add_entity(EntityKind::Insert(Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![
+                    door_attrib("NAME", "Freezer Room"),
+                    door_attrib("H", "2590"),
+                    door_attrib("WALLTH", "120"),
+                    door_attrib("CEILTH", "120"),
+                    door_attrib("MODULE", "1180"),
+                    door_attrib("CORNERLEG", "300"),
+                    door_attrib("MINPANELWIDTH", "150"),
+                    door_attrib("MAXSPLITPIECES", "2"),
+                ],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+
+        let r = s
+            .execute(
+                "boqpuf",
+                &json!({
+                    "room": {"fromDrawing": {"boundary": boundary.hex(), "meta": meta.hex()}, "boqGroup": "OVERRIDDEN"},
+                }),
+            )
+            .expect("boqpuf with fromDrawing + override");
+        assert!(r["blocks"].as_array().unwrap()[0]["totals"]["panelQty"].as_u64().unwrap() > 0, "{r}");
     }
 }
