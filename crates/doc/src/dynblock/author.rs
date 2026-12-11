@@ -138,6 +138,24 @@ pub struct PolarParam {
     pub description: String,
 }
 
+/// An Array action paired with the XY parameter: moving its position grip in a straight line
+/// repeats `selection`'s objects along that same line, `column_spacing` apart (see
+/// [`super::ActionKind::Array`]'s own doc comment for the 1D simplification this build makes
+/// and the disclosed best-effort connection shape — no real `BLOCKARRAYACTION` object authored
+/// by AutoCAD was available on this machine to check byte-for-byte, clean-room). Unlike Move,
+/// there is no base point: the repeat direction and distance come entirely from how far the
+/// connected parameter's own position has moved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrayAction {
+    /// The entities it repeats.
+    pub selection: Vec<Handle>,
+    /// The distance between copies (`AcDbBlockArrayAction`'s own `ColumnOffset`, 141); must be
+    /// a positive, finite number.
+    pub column_spacing: f64,
+    /// Shown in the block editor ("Array1").
+    pub name: String,
+}
+
 /// A Rotation parameter to author: an angle about `base`, `end` giving its current angle and
 /// radius (`AcDbBlock2PtParameter` + `AcDbBlockRotationParameter`).
 #[derive(Clone, Debug, PartialEq)]
@@ -755,6 +773,72 @@ pub fn author_xy_move(d: &mut Drawing, name: &str, param: &XyParam, action: Opti
     if let Some(a) = action {
         let action_h = d.new_handle();
         objects.push(move_object(action_h, graph, param.base, a));
+        members.push(action_h);
+    }
+    finish(d, key, record_handle, graph, objects, members);
+    Ok(())
+}
+
+/// An Array action: two `DisplacementX`/`DisplacementY` connections (the same two-connection
+/// shape [`move_object`] writes for its own "PosXDelta"/"PosYDelta"), then
+/// `AcDbBlockArrayAction`'s own `RowOffset` (140, written `0`: this build makes no second, row
+/// axis, see [`super::ActionKind::Array`]'s own doc comment) and `ColumnOffset` (141, the
+/// action's own repeat spacing). No `AcDbBlockActionWithBasePt` base point: unlike
+/// `rotate_object`/`scale_object`, a real `AcDbBlockArrayAction` doesn't carry one (confirmed
+/// from `BlockArrayAction.cs`'s own field list, see the module's own doc comment).
+fn array_object(handle: Handle, owner: Handle, at: Vec3, a: &ArrayAction) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, ACTION_NODE.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, a.name.clone()));
+    tags.push(tag(100, "AcDbBlockAction"));
+    tags.push(tag(70, "0"));
+    tags.push(tag(71, a.selection.len().to_string()));
+    for h in &a.selection {
+        tags.push(tag(330, h.hex()));
+    }
+    tags.extend(point_tags(1010, at));
+    tags.push(tag(100, "AcDbBlockArrayAction"));
+    tags.push(tag(92, PARAM_NODE.to_string()));
+    tags.push(tag(301, "DisplacementX"));
+    tags.push(tag(93, PARAM_NODE.to_string()));
+    tags.push(tag(302, "DisplacementY"));
+    tags.push(tag(140, "0")); // row offset: no second (row) axis in this build
+    tags.push(tag(141, a.column_spacing.to_string()));
+    ForeignObject { handle, kind: "BLOCKARRAYACTION".into(), tags, native_dwg: None }
+}
+
+/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
+/// dynamic-block data, pairing an XY parameter with an Array action: moving its position grip
+/// in a straight line repeats `action`'s selection along that same line, `column_spacing` apart
+/// (see [`super::ActionKind::Array`]'s own doc comment for the 1D simplification and disclosed
+/// best-effort connection shape this makes). An error, changing nothing, when the block already
+/// has dynamic-block data, `base` and `end` are the same point, `action` has an empty
+/// selection, or its `column_spacing` is not a positive, finite number.
+pub fn author_xy_array(d: &mut Drawing, name: &str, param: &XyParam, action: Option<&ArrayAction>) -> Result<(), String> {
+    if let Some(why) = refusal(d, name) {
+        return Err(why);
+    }
+    if param.base.xy().near(param.end.xy(), 1e-9) {
+        return Err("The XY parameter's base and end points must not be the same point.".into());
+    }
+    if let Some(a) = action {
+        if a.selection.is_empty() {
+            return Err("The Array action needs at least one selected object.".into());
+        }
+        if !(a.column_spacing.is_finite() && a.column_spacing > 0.0) {
+            return Err("The Array action's column spacing must be a positive, finite number.".into());
+        }
+    }
+    let (record_handle, key) = record_and_key(d, name);
+    let graph = d.new_handle();
+    let param_h = d.new_handle();
+    let mut members = vec![param_h];
+    let mut objects = vec![xy_object(param_h, graph, param)];
+    if let Some(a) = action {
+        let action_h = d.new_handle();
+        objects.push(array_object(action_h, graph, param.base, a));
         members.push(action_h);
     }
     finish(d, key, record_handle, graph, objects, members);

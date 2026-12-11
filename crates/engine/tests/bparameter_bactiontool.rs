@@ -627,6 +627,128 @@ fn hostile_value_set_params_refuse_bparameter_without_changing_pending_authoring
     assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_param.is_some());
 }
 
+/// BPARAMETER + BACTIONTOOL type:"array" + BSAVE + BCLOSE: a Xy parameter paired with an Array
+/// action (`docs/gaps.md`'s F3 row — Array closes one of the two remaining un-authored action
+/// types, Lookup is the other). The DXF byte round trip proves the written bytes, not just the
+/// in-memory structures; then setting the paired Xy parameter's own "Position X" property on the
+/// reopened reference moves its position, and the regenerated copy count/positions are checked
+/// directly — this build's own 1D simplification derives the column count from how far that
+/// position moved divided by the action's own `columnSpacing` (see `ActionKind::Array`'s own doc
+/// comment), there being no separate literal "column count" property on a real array action
+/// either (a real BLOCKARRAYACTION's own grip count is likewise derived from a drag distance).
+#[test]
+fn bparameter_xy_bactiontool_array_bsave_round_trips_through_dxf_and_regenerates_copies() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    // Edit the block: author an Xy parameter (Position, base (0,0), end (2,0)) and pair an
+    // Array action, 2 units apart, that repeats the swing line (the leaf's own width line is
+    // not in the selection, so it never multiplies).
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    let r = s.execute("bparameter", &json!({ "type": "xy", "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Position" })).unwrap();
+    assert_eq!(r["node"], 1);
+    let r =
+        s.execute("bactiontool", &json!({ "type": "array", "handles": [swing_in_editor.hex()], "columnSpacing": 2.0, "name": "Array1" })).unwrap();
+    assert_eq!(r["node"], 2);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // In the same session, it already reads as a dynamic block with an Array action.
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is now a dynamic block");
+    assert_eq!(m.parameters.len(), 1);
+    assert_eq!(m.actions.len(), 1);
+    let a = &m.actions[0];
+    let dynblock::ActionKind::Array { column_spacing, row_offset } = &a.kind else { panic!("{a:?}") };
+    assert_eq!((*column_spacing, *row_offset), (2.0, 0.0));
+
+    // The real proof: write it to DXF bytes and reparse them, exactly as a saved file reopens.
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    assert_eq!(m2.parameters.len(), 1);
+    assert_eq!(m2.actions.len(), 1);
+    let p = &m2.parameters[0];
+    let dynblock::ParameterKind::Xy { base, end, label, .. } = &p.kind else { panic!("{p:?}") };
+    assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 2.0, 0.0));
+    assert_eq!(label, "Position");
+    let a2 = &m2.actions[0];
+    assert_eq!(a2.connections, [(p.node, "DisplacementX".to_string()), (p.node, "DisplacementY".to_string())]);
+    let dynblock::ActionKind::Array { column_spacing, .. } = &a2.kind else { panic!("{a2:?}") };
+    assert_eq!(*column_spacing, 2.0);
+
+    // Before any change: only one copy of the swing line exists (no displacement yet).
+    let count_of = |d: &cadcraft_doc::Drawing| -> usize {
+        let EntityKind::Insert(ins) = &d.entity(reference).unwrap().kind else { panic!("not a reference") };
+        d.block(&ins.block).unwrap().entities.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).count()
+    };
+    assert_eq!(count_of(&reopened), 1, "no displacement yet: the action makes no extra copies");
+
+    // Setting "Position X" to 8 moves the parameter's end from (2,0) to (8,0): a displacement
+    // of 6 along the x axis, which at 2 units apart rounds to 4 copies in all (round(6/2)+1).
+    dynblock::set_property(&mut reopened, reference, "Position X", "8").unwrap();
+    assert_eq!(count_of(&reopened), 4, "6 units of displacement at 2 apart makes 4 copies");
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let b = reopened.block(&ins.block).unwrap();
+    let mut xs: Vec<f64> =
+        b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { (l.a.y != l.b.y).then_some(l.a.x) } else { None }).collect();
+    xs.sort_by(f64::total_cmp);
+    // The original swing line (x=2) plus 3 more, 2 units apart along +x (the parameter's own
+    // position-change direction): x = 2, 4, 6, 8.
+    for (got, want) in xs.iter().zip([2.0, 4.0, 6.0, 8.0]) {
+        assert!((got - want).abs() < 1e-9, "{xs:?}");
+    }
+    // The leaf's own width line (not selected) never multiplies and stays exactly where it was.
+    let width_copies = b.entities.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y == 0.0 && l.b.y == 0.0)).count();
+    assert_eq!(width_copies, 1, "the un-selected width line is never repeated");
+}
+
+/// A hostile `columnSpacing` (zero, negative, non-finite, or omitted-but-defaulted-then-overridden
+/// to something invalid) refuses BACTIONTOOL outright — the same defensive shape every other
+/// `bactiontool` input validation already has (#never-crash: no panic, no silent corruption).
+#[test]
+fn hostile_array_column_spacing_refuses_bactiontool_without_changing_pending_authoring() {
+    let (mut s, _reference, _) = door_block();
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let selected = s.doc().unwrap().model.iter().next().unwrap().handle;
+    s.execute("bparameter", &json!({ "type": "xy", "base": [0.0, 0.0], "end": [2.0, 0.0] })).unwrap();
+    for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let err = s
+            .execute("bactiontool", &json!({ "type": "array", "handles": [selected.hex()], "columnSpacing": spacing }))
+            .expect_err("hostile column spacing");
+        assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)), "{err}");
+        assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+    }
+    // A valid spacing still works afterwards: the earlier refusals didn't corrupt any state.
+    s.execute("bactiontool", &json!({ "type": "array", "handles": [selected.hex()], "columnSpacing": 1.5 })).unwrap();
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_some());
+}
+
+/// A huge displacement never allocates unbounded memory (`MAX_ARRAY_ACTION_COPIES`, #never-crash
+/// / CWE-400): the regenerated copy count is capped rather than growing with the drag distance.
+#[test]
+fn hostile_array_displacement_caps_the_regenerated_copy_count() {
+    let (mut s, reference, _) = door_block();
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    s.execute("bparameter", &json!({ "type": "xy", "base": [0.0, 0.0], "end": [2.0, 0.0] })).unwrap();
+    // A tiny spacing with a huge displacement would otherwise ask for billions of copies.
+    s.execute("bactiontool", &json!({ "type": "array", "handles": [swing_in_editor.hex()], "columnSpacing": 1e-9 })).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    dynblock::set_property(s.doc_mut().unwrap(), reference, "Position1 X", "1000000").unwrap();
+    let EntityKind::Insert(ins) = &s.doc().unwrap().entity(reference).unwrap().kind else { panic!("not a reference") };
+    let n = s.doc().unwrap().block(&ins.block).unwrap().entities.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).count();
+    assert!(n <= 1000, "{n} copies: the cap must bound memory regardless of the drag distance");
+}
+
 /// BPARAMETER's Rotation type also now authors real value-set limits (the same follow-up as
 /// Linear's own, `docs/gaps.md`'s F3 entry), given in degrees like every other angle this
 /// command line takes, converted to radians before storage since `allowed()`'s own clamping

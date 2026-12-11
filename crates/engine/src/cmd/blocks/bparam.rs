@@ -6,8 +6,8 @@
 
 use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
-    AlignmentParam, FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam, ScaleAction, StretchAction,
-    ValueSet, VisibilityParam, VisibilityStateDef, XyParam,
+    AlignmentParam, ArrayAction, FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam, ScaleAction,
+    StretchAction, ValueSet, VisibilityParam, VisibilityStateDef, XyParam,
 };
 use cadcraft_geom::Vec2;
 use serde_json::{Value, json};
@@ -61,7 +61,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
             .params(
-                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\")}; saved-action edit: {node: integer, base?: [x,y,z?], handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, frames or vertex restrictions; native base-point modes are not modeled) → {node}",
+                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" | \"array\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales/repeats, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"/\"array\"), columnSpacing? (number > 0, default 1; \"array\" only: the repeat distance along the paired Xy parameter's own position-change direction, see cadcraft_doc::dynblock::ActionKind::Array's own doc comment for the 1D simplification), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\"/\"Array1\")}; saved-action edit: {node: integer, base?: [x,y,z?], handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, frames or vertex restrictions; native base-point modes are not modeled) → {node}",
             )
             .enabled(has_parameter)
             .interactive(|s| {
@@ -906,8 +906,21 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
     } else if kind.eq_ignore_ascii_case("scale") {
         let name = str_param(p, "name").unwrap_or("Scale1").trim().to_string();
         PendingAction::Scale(ScaleAction { selection, name })
+    } else if kind.eq_ignore_ascii_case("array") {
+        let name = str_param(p, "name").unwrap_or("Array1").trim().to_string();
+        let column_spacing = match p.get("columnSpacing") {
+            None => 1.0,
+            Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`columnSpacing` must be a positive, finite number"))?,
+        };
+        if column_spacing <= 0.0 {
+            return Err(bad(cmd, "`columnSpacing` must be a positive, finite number"));
+        }
+        PendingAction::Array(ArrayAction { selection, column_spacing, name })
     } else {
-        return Err(bad(cmd, "`type` must be \"stretch\", \"move\", \"rotate\", \"flip\" or \"scale\" (the only types this build can author)"));
+        return Err(bad(
+            cmd,
+            "`type` must be \"stretch\", \"move\", \"rotate\", \"flip\", \"scale\" or \"array\" (the only types this build can author)",
+        ));
     };
     let st = s.state_mut()?;
     let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;

@@ -72,6 +72,8 @@ pub enum PendingAction {
     Rotate(cadcraft_doc::dynblock::RotateAction),
     Flip(cadcraft_doc::dynblock::FlipAction),
     Scale(cadcraft_doc::dynblock::ScaleAction),
+    /// Pairs with an Xy parameter (see [`cadcraft_doc::dynblock::author_xy_array`]).
+    Array(cadcraft_doc::dynblock::ArrayAction),
 }
 
 /// The Block Editor open in a drawing.
@@ -193,25 +195,30 @@ impl BlockEdit {
                 (PendingParam::Flip(p), Some(PendingAction::Flip(a))) => cadcraft_doc::dynblock::author_flip_flip(&mut d, &record, p, Some(a)),
                 (PendingParam::Xy(p), None) => cadcraft_doc::dynblock::author_xy_move(&mut d, &record, p, None),
                 (PendingParam::Xy(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_xy_move(&mut d, &record, p, Some(a)),
+                (PendingParam::Xy(p), Some(PendingAction::Array(a))) => cadcraft_doc::dynblock::author_xy_array(&mut d, &record, p, Some(a)),
                 (PendingParam::Polar(p), None) => cadcraft_doc::dynblock::author_polar_move(&mut d, &record, p, None),
                 (PendingParam::Polar(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_polar_move(&mut d, &record, p, Some(a)),
                 (PendingParam::Alignment(p), None) => cadcraft_doc::dynblock::author_alignment(&mut d, &record, p),
                 (PendingParam::Linear(_), Some(PendingAction::Move(_)))
                 | (PendingParam::Linear(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Linear(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Linear(_), Some(PendingAction::Array(_)))
                 | (PendingParam::Point(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Point(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Point(_), Some(PendingAction::Flip(_)))
                 | (PendingParam::Point(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Point(_), Some(PendingAction::Array(_)))
                 | (PendingParam::Visibility(_), Some(_))
                 | (PendingParam::Rotation(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Rotation(_), Some(PendingAction::Move(_)))
                 | (PendingParam::Rotation(_), Some(PendingAction::Flip(_)))
                 | (PendingParam::Rotation(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Rotation(_), Some(PendingAction::Array(_)))
                 | (PendingParam::Flip(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Flip(_), Some(PendingAction::Move(_)))
                 | (PendingParam::Flip(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Flip(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Flip(_), Some(PendingAction::Array(_)))
                 | (PendingParam::Xy(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Xy(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Xy(_), Some(PendingAction::Flip(_)))
@@ -220,6 +227,7 @@ impl BlockEdit {
                 | (PendingParam::Polar(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Polar(_), Some(PendingAction::Flip(_)))
                 | (PendingParam::Polar(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Polar(_), Some(PendingAction::Array(_)))
                 | (PendingParam::Alignment(_), Some(_)) => Err("That action type doesn't pair with the authored parameter type.".into()),
             };
             outcome.map_err(EngineError::Other)?;

@@ -24,6 +24,12 @@ use crate::{Block, Drawing, Entity, EntityKind, Handle, RawTag};
 const ETAG: &str = "AcDbBlockRepETag";
 /// Xdata application naming an anonymous block's dynamic block.
 const BTAG: &str = "AcDbBlockRepBTag";
+/// Most copies one Array action generates for one selected object (`ActionKind::Array`'s own 1D
+/// repeat): bounds the memory a hostile/huge connected-parameter displacement could otherwise
+/// make this eagerly-materialized anonymous block allocate (CWE-400), unlike the much larger
+/// [`cadcraft_doc::array::MAX_ARRAY_ITEMS`] an *associative* array's lazily-evaluated items can
+/// afford.
+const MAX_ARRAY_ACTION_COPIES: usize = 1000;
 
 fn tag(code: i32, value: impl Into<String>) -> RawTag {
     RawTag { code, value: value.into() }
@@ -593,6 +599,9 @@ fn apply(
     let mut rotations: HashMap<Handle, Vec<(Vec2, f64)>> = HashMap::new();
     let mut flips: HashMap<Handle, Vec<(Vec2, Vec2)>> = HashMap::new();
     let mut scales: HashMap<Handle, Vec<(Vec2, f64, f64)>> = HashMap::new();
+    // Array action: (direction, spacing, count) of extra copies to make for each selected
+    // object's own already-moved/rotated/scaled copy, once `b.entities` is built below.
+    let mut array_copies: HashMap<Handle, (Vec2, f64, usize)> = HashMap::new();
     let param_of: HashMap<Handle, i32> = m.parameters.iter().map(|p| (p.handle, p.node)).collect();
     for a in &m.actions {
         let changed: Vec<&(i32, String)> = a.connections.iter().filter(|(n, _)| set.contains_key(n)).collect();
@@ -738,6 +747,45 @@ fn apply(
             }
             continue;
         }
+        if let ActionKind::Array { column_spacing, .. } = &a.kind {
+            // 1D repeat: the two connections give the connected parameter's own position
+            // change (x, y) — the same `comp`/`delta` reading the generic Stretch/Move arm
+            // below uses for its own two connections, just re-purposed here into a repeat
+            // direction and distance instead of a single translation (see `ActionKind::Array`'s
+            // own doc comment for the disclosed 1D simplification).
+            let comp = |i: usize| {
+                a.connections.get(i).map_or(0.0, |(n, conn)| match (set.get(n), current(&m, values, *n)) {
+                    (Some(nv), Some(ov)) => delta(&ov, nv, conn),
+                    _ => 0.0,
+                })
+            };
+            let v = Vec2::new(comp(0), comp(1));
+            let dist = v.len();
+            if !dist.is_finite() || dist < 1e-9 {
+                continue;
+            }
+            let spacing = if column_spacing.abs() < 1e-9 { 1.0 } else { column_spacing.abs() };
+            let dir = v * (1.0 / dist);
+            // The same round-to-nearest-whole-count formula `array/grip.rs`'s own
+            // `rounded_count` uses for a finished array's count grips, re-derived here (see
+            // `ActionKind::Array`'s own doc comment for why it can't be called directly) and
+            // capped against hostile/huge displacements or near-zero spacing (CWE-400).
+            let raw = (dist / spacing).round() + 1.0;
+            let count = if raw.is_finite() { (raw.clamp(1.0, MAX_ARRAY_ACTION_COPIES as f64)) as usize } else { MAX_ARRAY_ACTION_COPIES };
+            if count <= 1 {
+                continue;
+            }
+            let mut handled: HashSet<Handle> = HashSet::new();
+            for h in &a.selection {
+                if !handled.insert(*h) || param_of.contains_key(h) {
+                    continue;
+                }
+                if let Some(c) = copy_of(h) {
+                    array_copies.insert(c, (dir, spacing, count));
+                }
+            }
+            continue;
+        }
         let (mult, angle, frame, vertices): (f64, f64, &[Vec2], &[(Handle, Vec<i32>)]) = match &a.kind {
             ActionKind::Stretch { frame, vertices, multiplier, angle_offset } => (*multiplier, *angle_offset, frame, vertices),
             ActionKind::Move { multiplier, angle_offset } => (*multiplier, *angle_offset, &[], &[]),
@@ -857,6 +905,20 @@ fn apply(
         if let EntityKind::Hatch(h) = &mut c.kind {
             for l in &mut h.loops {
                 l.sources = l.sources.iter().map(|s| copies.get(s).copied().unwrap_or(*s)).collect();
+            }
+        }
+        // Array action: `count` copies of this object in all (instead of just `c` itself),
+        // `spacing` apart along `dir` — made from `c` after every other action's own
+        // move/rotate/flip/scale above, so an Array action composes with them (see
+        // `ActionKind::Array`'s own doc comment for the disclosed 1D simplification, and
+        // `MAX_ARRAY_ACTION_COPIES` for the hostile-input cap). Keyed by `e.handle` (the source
+        // entity's own handle), the same key `moves`/`rotations`/`flips`/`scales` already use.
+        if let Some((dir, spacing, count)) = array_copies.get(&e.handle) {
+            for i in 1..*count {
+                let mut extra = c.clone();
+                extra.handle = d.new_handle();
+                extra.kind.transform(&Mat3::translate(*dir * (*spacing * i as f64)));
+                b.entities.push(extra);
             }
         }
         b.entities.push(c);
