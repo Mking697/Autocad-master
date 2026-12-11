@@ -24,10 +24,13 @@
 //!   wrong wall. `FROMLEFT` defaults to the door's own projected distance along that edge from
 //!   its start vertex when not stated.
 //!
-//! Not read from the drawing in this first slice (state these in the returned [`RoomSpec`]'s
-//! `outline.edges`/`outline.vertices` afterward, same as a hand-written room, since no drawing
+//! Not read from the drawing (state these as `edgeOverrides`/`vertexOverrides` in `fromDrawing`
+//! itself — see [`DrawingRoomParams`] — rather than redrawing anything, since no drawing
 //! convention is agreed for them yet): shared walls, butt joints, cut (non-90°) corners, the
-//! through-wall choice at a re-entrant corner, per-edge panel splits.
+//! through-wall choice at a re-entrant corner, per-edge panel splits. These merge onto whatever
+//! the boundary/doors already produced (a stated `shared`/`buttJoint` sets that flag; a stated
+//! `door` on an edge overrides what auto-detection found there; edges/vertices are addressed by
+//! their index in `boundary`'s own vertex order, same as a hand-written `RoomOutline`).
 
 use std::collections::BTreeMap;
 
@@ -35,7 +38,7 @@ use cadcraft_doc::{Drawing, Entity, EntityKind, Handle, Space};
 use cadcraft_geom::{Line, Vec2};
 
 use super::plan::{PlanError, compile_walls};
-use super::types::{DoorSpec, EdgeOverride, RoomExt, RoomOutline, RoomSpec, Swing};
+use super::types::{DoorSpec, EdgeOverride, RoomExt, RoomOutline, RoomSpec, Swing, VertexOverride};
 
 /// Hostile-input cap: a boundary with more vertices than this is refused (mirrors
 /// `plan::MAX_POINTS`, kept independent since this module doesn't depend on `plan`'s private const).
@@ -86,6 +89,13 @@ pub struct DrawingRoomParams {
     pub door_tol: Option<f64>,
     /// Drawing-units-to-mm multiplier (default 1 — draw in mm).
     pub scale: Option<f64>,
+    /// Per-edge overrides merged onto what the boundary/doors produced, keyed by edge index
+    /// (edge `i` runs `boundary`'s vertex `i` to vertex `i+1`): shared walls, butt joints,
+    /// per-edge panel splits, or an explicit door that overrides auto-detection for that edge.
+    pub edge_overrides: Option<BTreeMap<usize, EdgeOverride>>,
+    /// Per-vertex overrides (corner on/off, through-wall choice, cut corners, custom corner leg),
+    /// keyed by vertex index in `boundary`'s own order.
+    pub vertex_overrides: Option<BTreeMap<usize, VertexOverride>>,
 }
 
 fn get_entity(doc: &Drawing, h: Handle) -> FResult<&Entity> {
@@ -227,7 +237,34 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
         edges.entry(best_i).or_default().door = Some(door);
     }
 
-    let outline = RoomOutline { points, edges, vertices: BTreeMap::new() };
+    // Edge/vertex overrides merge field-by-field onto what the boundary/doors already produced
+    // (a stated flag only ever turns on; a stated `door` replaces what auto-detection found for
+    // that edge; everything else not given is left as the auto-detected/default value).
+    if let Some(overrides) = &p.edge_overrides {
+        for (&i, ov) in overrides {
+            let entry = edges.entry(i).or_default();
+            if ov.id.is_some() {
+                entry.id = ov.id.clone();
+            }
+            entry.shared |= ov.shared;
+            if ov.door.is_some() {
+                entry.door = ov.door.clone();
+            }
+            if ov.skin.is_some() {
+                entry.skin = ov.skin.clone();
+            }
+            entry.butt_joint |= ov.butt_joint;
+            if ov.equal_pieces.is_some() {
+                entry.equal_pieces = ov.equal_pieces;
+            }
+            if ov.panels.is_some() {
+                entry.panels = ov.panels.clone();
+            }
+        }
+    }
+    let vertices = p.vertex_overrides.clone().unwrap_or_default();
+
+    let outline = RoomOutline { points, edges, vertices };
     let walls = compile_walls(&outline)?;
 
     Ok(RoomSpec {
@@ -355,7 +392,7 @@ mod tests {
     #[test]
     fn reads_outline_meta_and_auto_detected_door() {
         let (doc, boundary, meta, _door) = fixture();
-        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None };
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
         let room = room_from_drawing(&doc, &p).expect("builds a room");
         assert_eq!(room.name, "Freezer Room");
         assert_eq!(room.ext.w, 3050.0);
@@ -372,7 +409,7 @@ mod tests {
     #[test]
     fn explicit_door_list_is_honored_over_auto_detect() {
         let (doc, boundary, meta, door) = fixture();
-        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: Some(vec![door]), door_tol: None, scale: None };
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: Some(vec![door]), door_tol: None, scale: None, ..Default::default() };
         let room = room_from_drawing(&doc, &p).expect("builds a room");
         assert!(room.outline.unwrap().edges.get(&0).unwrap().door.is_some());
     }
@@ -380,7 +417,7 @@ mod tests {
     #[test]
     fn missing_meta_is_a_clear_error_not_a_panic() {
         let (doc, boundary, _meta, _door) = fixture();
-        let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None };
+        let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None, ..Default::default() };
         assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::NoMeta)));
     }
 
@@ -393,7 +430,7 @@ mod tests {
             }
         })
         .unwrap();
-        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None };
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
         assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::MissingAttrib(h, "WALLTH")) if h == meta));
     }
 
@@ -406,7 +443,7 @@ mod tests {
             }
         })
         .unwrap();
-        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None };
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
         assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::NotClosedPolyline(..))));
     }
 
@@ -421,7 +458,7 @@ mod tests {
             }
         })
         .unwrap();
-        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: Some(vec![door]), door_tol: Some(1.0), scale: None };
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: Some(vec![door]), door_tol: Some(1.0), scale: None, ..Default::default() };
         assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::DoorNotOnWall(..))));
     }
 
@@ -443,7 +480,82 @@ mod tests {
         );
         let boundary = outline.handle;
         doc.model.push(outline);
-        let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None };
+        let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None, ..Default::default() };
         assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::NoMeta)));
+    }
+
+    #[test]
+    fn edge_override_marks_a_wall_shared_without_touching_the_auto_detected_door() {
+        let (doc, boundary, meta, _door) = fixture();
+        let mut edge_overrides = BTreeMap::new();
+        // West wall (edge 3: (0,4575) -> (0,0)) is a neighbour's wall; the north door (edge 0)
+        // was auto-detected and must survive untouched.
+        edge_overrides.insert(3, EdgeOverride { shared: true, ..Default::default() });
+        let p = DrawingRoomParams { boundary, meta: Some(meta), edge_overrides: Some(edge_overrides), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        let outline = room.outline.as_ref().unwrap();
+        assert!(outline.edges.get(&3).unwrap().shared);
+        assert!(outline.edges.get(&0).unwrap().door.is_some(), "auto-detected door must survive the edge override merge");
+        // A shared edge drops a wall from compile_walls's output (4 -> 3).
+        assert_eq!(room.walls.len(), 3);
+    }
+
+    #[test]
+    fn vertex_override_resolves_a_reentrant_corner() {
+        let mut doc = Drawing::default();
+        // An L-shaped outline: vertex 3 is re-entrant and needs a stated `through`.
+        let points = [(0.0, 0.0), (3000.0, 0.0), (3000.0, 2000.0), (1500.0, 2000.0), (1500.0, 4000.0), (0.0, 4000.0)].map(|(x, y)| Vec2::new(x, y));
+        let outline = Entity::new(
+            doc.new_handle(),
+            EntityKind::LwPolyline(LwPolyline {
+                vertices: points.iter().map(|&p| PolyVertex { p, ..Default::default() }).collect(),
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }),
+        );
+        let boundary = outline.handle;
+        doc.model.push(outline);
+
+        let meta_attribs = vec![
+            attrib("NAME", "L Room"),
+            attrib("H", "2590"),
+            attrib("WALLTH", "120"),
+            attrib("CEILTH", "120"),
+            attrib("MODULE", "1180"),
+            attrib("CORNERLEG", "300"),
+            attrib("MINPANELWIDTH", "150"),
+            attrib("MAXSPLITPIECES", "2"),
+        ];
+        let meta = Entity::new(
+            doc.new_handle(),
+            EntityKind::Insert(Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1000.0, 1000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: meta_attribs,
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        let meta_h = meta.handle;
+        doc.model.push(meta);
+
+        // Without the override: refused, same as a hand-written RoomOutline would be.
+        let p_bare = DrawingRoomParams { boundary, meta: Some(meta_h), ..Default::default() };
+        assert!(matches!(room_from_drawing(&doc, &p_bare), Err(FromDrawingError::Plan(PlanError::ReentrantNoThrough(3)))));
+
+        // With it: compiles, and the override actually took effect (not silently ignored).
+        let mut vertex_overrides = BTreeMap::new();
+        vertex_overrides.insert(3, VertexOverride { through: Some(super::super::types::Through::Next), ..Default::default() });
+        let p = DrawingRoomParams { boundary, meta: Some(meta_h), vertex_overrides: Some(vertex_overrides), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("compiles once the through-wall is stated");
+        assert_eq!(room.walls.len(), 6);
+        assert!(room.walls.iter().any(|w| w.butt_end) || room.walls.iter().any(|w| w.butt_start));
     }
 }

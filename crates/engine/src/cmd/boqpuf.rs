@@ -25,8 +25,12 @@ use crate::{Result, Session};
 /// BOQPUF's JSON parameters.
 pub(super) const PARAMS: &str = "{job?: JobSpec, room?: RoomSpec (either one; `room` is wrapped as a \
     1-room job; a room or any room inside `job.rooms` may replace its own JSON with \
-    `fromDrawing: {boundary: handle, meta?: handle, doors?: [handle], doorTol?: number, scale?: number}` \
-    to read its plan geometry/doors from the drawing instead of hand-typed JSON — see \
+    `fromDrawing: {boundary: handle, meta?: handle, doors?: [handle], doorTol?: number, scale?: number, \
+    edgeOverrides?: {idx: EdgeOverride}, vertexOverrides?: {idx: VertexOverride}}` \
+    to read its plan geometry/doors from the drawing instead of hand-typed JSON (edgeOverrides/ \
+    vertexOverrides state what the drawing can't yet: shared walls, butt joints, cut corners, \
+    through-wall choice, per-edge splits — merged onto what the boundary/doors produced, keyed by \
+    edge/vertex index in the boundary polyline's own vertex order) — see \
     `cadcraft_engine::boq::from_drawing`'s doc comment for the drawing convention; any other key \
     alongside `fromDrawing` overrides that one field on top of what was read), \
     density?: number (default 40, PUF chemical density kg/m3; ignored when `job` \
@@ -63,7 +67,7 @@ fn parse_job(s: &Session, p: &Value) -> Result<JobSpec> {
     }
 }
 
-/// `fromDrawing.{boundary, meta?, doors?, doorTol?, scale?}`.
+/// `fromDrawing.{boundary, meta?, doors?, doorTol?, scale?, edgeOverrides?, vertexOverrides?}`.
 fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> {
     let boundary = handle_param(v, "boundary").ok_or_else(|| bad(cmd, "`fromDrawing.boundary` (handle) is required"))?;
     let meta = handle_param(v, "meta");
@@ -78,7 +82,15 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
     };
     let door_tol = v.get("doorTol").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0);
     let scale = v.get("scale").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0);
-    Ok(DrawingRoomParams { boundary, meta, doors, door_tol, scale })
+    let edge_overrides = match v.get("edgeOverrides") {
+        None | Some(Value::Null) => None,
+        Some(ov) => Some(serde_json::from_value(ov.clone()).map_err(|e| bad(cmd, format!("`fromDrawing.edgeOverrides`: {e}")))?),
+    };
+    let vertex_overrides = match v.get("vertexOverrides") {
+        None | Some(Value::Null) => None,
+        Some(ov) => Some(serde_json::from_value(ov.clone()).map_err(|e| bad(cmd, format!("`fromDrawing.vertexOverrides`: {e}")))?),
+    };
+    Ok(DrawingRoomParams { boundary, meta, doors, door_tol, scale, edge_overrides, vertex_overrides })
 }
 
 /// If `room` has a `fromDrawing` key, build the base room from the current drawing and let every
