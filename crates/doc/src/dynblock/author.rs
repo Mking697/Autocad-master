@@ -220,6 +220,25 @@ pub struct FlipAction {
     pub name: String,
 }
 
+/// A BasePoint parameter to author: moving the block's own base point
+/// (`AcDbBlock1PtParameter` + `AcDbBlockBasepointParameter`). Pairs with no action: dragging its
+/// grip only changes the stored value `dynblock::apply`'s own `ParameterKind::BasePoint` grip
+/// arm already reads back (see that module's `GripPart::At` match) — `author_base_point` is the
+/// missing write side. Unlike Point, a real `AcDbBlockBasepointParameter` carries no label or
+/// description group codes and exposes no property in a reference's Properties palette, the
+/// same as Alignment (see [`super::ParameterKind::BasePoint`]'s own doc comment), and after the
+/// 1-point parameter's own point (1010, which also carries the parameter's grip id, 93) it
+/// writes two further points (1011, 1012; group codes checked against ACadSharp's MIT-licensed
+/// `BlockBasePointParameter`/its DWG reader's `readBlockBasePointParameter`, for the group-code
+/// numbers only, no text copied: `Point1011`/`Point1012` following the base `AcDbBlock1PtParameter`
+/// read). This build's reader does not read them back; they are written only because other
+/// programs' readers expect the groups to be present (the same conservative choice
+/// `rotate_object`/`scale_object` make for their own base-point placeholders).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BasePointParam {
+    pub at: Vec3,
+}
+
 /// A named set of visible objects, part of a [`VisibilityParam`]: the state's name and which of
 /// the parameter's `controlled` objects are shown in it (the rest are hidden). This slice leaves
 /// a state's "active" list (other parameters/actions shown only in this state) empty — every
@@ -622,6 +641,27 @@ fn visibility_object(handle: Handle, owner: Handle, p: &VisibilityParam) -> Fore
     ForeignObject { handle, kind: "BLOCKVISIBILITYPARAMETER".into(), tags, native_dwg: None }
 }
 
+/// `at` written three times: once in `AcDbBlock1PtParameter` (1010, the draggable point) and
+/// twice more in `AcDbBlockBasepointParameter` (1011, 1012) — see [`BasePointParam`]'s own doc
+/// comment for why. Grip id `80` (after the `rotate`/`polar`/`flip`/`alignment` ids this module
+/// already uses: `40`, `60`, `50`, `70`) is a CADCraft-internal choice, not a native value.
+fn base_point_object(handle: Handle, owner: Handle, p: &BasePointParam) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, "Basepoint"));
+    tags.push(tag(100, "AcDbBlockParameter"));
+    tags.push(tag(280, "0")); // no Properties entry, confirmed real behaviour
+    tags.push(tag(100, "AcDbBlock1PtParameter"));
+    tags.extend(point_tags(1010, p.at));
+    tags.push(tag(93, "80")); // the base-point grip id
+    tags.push(tag(100, "AcDbBlockBasepointParameter"));
+    tags.extend(point_tags(1011, p.at));
+    tags.extend(point_tags(1012, p.at));
+    ForeignObject { handle, kind: "BLOCKBASEPOINTPARAMETER".into(), tags, native_dwg: None }
+}
+
 fn graph_object(handle: Handle, owner: Handle, members: &[Handle]) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex()), tag(100, "AcDbEvalGraph")];
     tags.extend(members.iter().map(|m| tag(360, m.hex())));
@@ -980,6 +1020,21 @@ pub fn author_flip_flip(d: &mut Drawing, name: &str, param: &FlipParam, action: 
         members.push(action_h);
     }
     finish(d, key, record_handle, graph, objects, members);
+    Ok(())
+}
+
+/// Author `param` (graph id 1, no paired action — see [`BasePointParam`]'s own doc comment)
+/// into block `name`'s dynamic-block data. An error, changing nothing, when the block already
+/// has dynamic-block data.
+pub fn author_base_point(d: &mut Drawing, name: &str, param: &BasePointParam) -> Result<(), String> {
+    if let Some(why) = refusal(d, name) {
+        return Err(why);
+    }
+    let (record_handle, key) = record_and_key(d, name);
+    let graph = d.new_handle();
+    let param_h = d.new_handle();
+    let objects = vec![base_point_object(param_h, graph, param)];
+    finish(d, key, record_handle, graph, objects, vec![param_h]);
     Ok(())
 }
 
@@ -1459,6 +1514,70 @@ mod tests {
         let action = StretchAction { selection: vec![h2], frame: vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, 2.0)], name: "Stretch1".into() };
         author_linear_stretch(&mut d, "B", &param, Some(&action)).unwrap();
         let err = author_alignment(&mut d, "B", &AlignmentParam { base: Vec3::ZERO, end: Vec3::new(1.0, 0.0, 0.0) }).unwrap_err();
+        assert!(err.contains("already has dynamic-block data"), "{err}");
+    }
+
+    #[test]
+    fn authored_base_point_data_reads_back_with_no_action_and_no_property() {
+        use super::super::GripPart;
+        let (mut d, h1, h2, r) = fixture();
+        let _ = (h1, h2);
+        let param = BasePointParam { at: Vec3::new(2.0, 0.0, 0.0) };
+        author_base_point(&mut d, "B", &param).unwrap();
+
+        let m = super::super::dynamic_block(&d, "B").expect("B is now a dynamic block");
+        assert_eq!(m.parameters.len(), 1);
+        assert_eq!(m.actions.len(), 0, "a BasePoint parameter authors with no paired action");
+        let p = &m.parameters[0];
+        assert_eq!((p.node, p.element.as_str(), p.show_properties), (1, "Basepoint", false));
+        let super::super::ParameterKind::BasePoint { at } = &p.kind else { panic!("{p:?}") };
+        assert_eq!((at.x, at.y), (2.0, 0.0));
+
+        // No Properties-palette entry at all (`label()` returns `None`, the same as Alignment):
+        // `custom_properties` lists nothing for it.
+        assert!(p.kind.label().is_none());
+        let (_, props) = super::super::custom_properties(&d, r).expect("a dynamic block reference");
+        assert!(props.is_empty(), "BasePoint shows no custom property");
+
+        // Its grip is shown and reads back at the authored point.
+        let g = super::super::grips(&d, r);
+        let grip = g.iter().find(|g| g.node == 1 && g.part == GripPart::At).expect("the base point grip is shown");
+        assert_eq!((grip.at.x, grip.at.y), (2.0, 0.0));
+    }
+
+    #[test]
+    fn dragging_the_base_point_grip_updates_its_own_reported_position() {
+        use super::super::GripPart;
+        let (mut d, h1, h2, r) = fixture();
+        let _ = (h1, h2);
+        let param = BasePointParam { at: Vec3::new(2.0, 0.0, 0.0) };
+        author_base_point(&mut d, "B", &param).unwrap();
+
+        let g = super::super::grips(&d, r);
+        let grip = g.iter().find(|g| g.node == 1 && g.part == GripPart::At).expect("the base point grip is shown");
+        assert_eq!((grip.at.x, grip.at.y), (2.0, 0.0));
+
+        // No paired action: dragging only changes the parameter's own stored value, not geometry.
+        super::super::drag_grip(&mut d, r, 1, GripPart::At, Vec2::new(7.0, 4.0)).unwrap();
+        let g = super::super::grips(&d, r);
+        let grip = g.iter().find(|g| g.node == 1 && g.part == GripPart::At).expect("the base point grip is shown after the drag");
+        assert_eq!((grip.at.x, grip.at.y), (7.0, 4.0));
+    }
+
+    #[test]
+    fn a_block_with_dynamic_block_data_refuses_authoring_a_base_point_parameter() {
+        let (mut d, _h1, h2, _r) = fixture();
+        let param = LinearParam {
+            base: Vec3::new(0.0, 0.0, 0.0),
+            end: Vec3::new(2.0, 0.0, 0.0),
+            label: "Distance1".into(),
+            description: String::new(),
+            from_midpoint: false,
+            values: ValueSet::default(),
+        };
+        let action = StretchAction { selection: vec![h2], frame: vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, 2.0)], name: "Stretch1".into() };
+        author_linear_stretch(&mut d, "B", &param, Some(&action)).unwrap();
+        let err = author_base_point(&mut d, "B", &BasePointParam { at: Vec3::ZERO }).unwrap_err();
         assert!(err.contains("already has dynamic-block data"), "{err}");
     }
 }

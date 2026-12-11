@@ -60,6 +60,8 @@ pub enum PendingParam {
     Polar(cadcraft_doc::dynblock::PolarParam),
     /// Pairs with no action (see [`cadcraft_doc::dynblock::author_alignment`]).
     Alignment(cadcraft_doc::dynblock::AlignmentParam),
+    /// Pairs with no action (see [`cadcraft_doc::dynblock::author_base_point`]).
+    BasePoint(cadcraft_doc::dynblock::BasePointParam),
 }
 
 /// An action authored in this session (BACTIONTOOL), paired with [`PendingParam`]: a Stretch or
@@ -199,6 +201,7 @@ impl BlockEdit {
                 (PendingParam::Polar(p), None) => cadcraft_doc::dynblock::author_polar_move(&mut d, &record, p, None),
                 (PendingParam::Polar(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_polar_move(&mut d, &record, p, Some(a)),
                 (PendingParam::Alignment(p), None) => cadcraft_doc::dynblock::author_alignment(&mut d, &record, p),
+                (PendingParam::BasePoint(p), None) => cadcraft_doc::dynblock::author_base_point(&mut d, &record, p),
                 (PendingParam::Linear(_), Some(PendingAction::Move(_)))
                 | (PendingParam::Linear(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Linear(_), Some(PendingAction::Flip(_)))
@@ -228,7 +231,8 @@ impl BlockEdit {
                 | (PendingParam::Polar(_), Some(PendingAction::Flip(_)))
                 | (PendingParam::Polar(_), Some(PendingAction::Scale(_)))
                 | (PendingParam::Polar(_), Some(PendingAction::Array(_)))
-                | (PendingParam::Alignment(_), Some(_)) => Err("That action type doesn't pair with the authored parameter type.".into()),
+                | (PendingParam::Alignment(_), Some(_))
+                | (PendingParam::BasePoint(_), Some(_)) => Err("That action type doesn't pair with the authored parameter type.".into()),
             };
             outcome.map_err(EngineError::Other)?;
         }
