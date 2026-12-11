@@ -11,14 +11,22 @@
 //! The state is [`Drawing::refedit`]: it travels with undo, is never written to a file (files
 //! are written from [`Drawing::committed`]) and ends with the drawing it belongs to.
 //!
-//! Not yet: external references (their source drawing would have to be written back),
-//! annotative scale contexts and attribute synchronisation. Picking a reference nested inside
+//! An xref reference can be edited too: its block's objects came from the xref's own source
+//! file, with their layer/linetype/style/block names renamed `xref|name` on import
+//! ([`super::xref::load::import`]). REFCLOSE Save reverses that renaming and writes the edited
+//! objects back into that same source file on disk (never anywhere else, and never on Discard),
+//! through the atomic-write helper every other on-disk write in this engine uses; the host's own
+//! cached copy of the xref's block updates the same way an ordinary block's does, so every other
+//! reference shows the change at once (XREF Reload picks up the saved file in any other drawing
+//! that references it). Not yet: annotative scale contexts. Picking a reference nested inside
 //! another one is handled: the interactive command lists every nesting level under the pick
 //! point (outermost first, as AutoCAD's Reference Edit dialog's Reference Name box does) and
 //! lets the user choose one; the JSON form takes a world `point` and an optional 1-based
-//! `level` (default 1, the outermost — unchanged from before nested picking existed).
+//! `level` (default 1, the outermost — unchanged from before nested picking existed). Nesting
+//! never descends into an xref: only a direct pick of the xref reference itself can be edited.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cadcraft_doc::{Block, Drawing, Entity, EntityKind, EntityStore, Handle, MAX_BLOCK_DEPTH, RefEdit, Space, Transparency, WorkItem};
@@ -28,7 +36,8 @@ use serde_json::{Value, json};
 use super::super::curves::{handle_value, pick_aperture};
 use super::super::machines::{SelOutcome, SelectPhase};
 use super::attribs::{attdefs, sync_except};
-use super::references_block;
+use super::xref::load;
+use super::{referenced_block, references_block};
 use crate::cmd::{CommandSpec, bad, bool_or, has_doc, str_param, targets};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 
@@ -221,17 +230,17 @@ fn finish_edit(s: &mut Session, ih: Handle, space: Space, levels: Vec<ChainLevel
     let chosen = levels.get(idx).ok_or_else(|| bad("refedit", "select a block reference"))?;
     let blk = chosen.block.clone();
     let to_world = chosen.to_world;
-    if blk.xref_path.is_some() {
-        return Err(bad(
-            "refedit",
-            format!(
-                "\"{}\" is an external reference: editing it in place would write its source drawing, which is not available yet. Open it with XOPEN, edit and save it, then reload.",
-                blk.name
-            ),
-        ));
-    }
     if blk.name.starts_with('*') || blk.array.is_some() {
         return Err(bad("refedit", format!("\"{}\" is generated geometry and can't be edited in place", blk.name)));
+    }
+    if let Some(xref_path) = blk.xref_path.clone() {
+        // Checked here too (not just at REFCLOSE Save) so a dead or unreachable xref is caught
+        // before the user invests any editing effort into something that can't be saved back.
+        let host = s.state()?.path.clone();
+        load::find(&xref_path, host.as_deref().map(Path::new), false).map_err(|m| match m {
+            load::Missing::NotFound => bad("refedit", format!("\"{}\": its source file \"{xref_path}\" was not found", blk.name)),
+            load::Missing::Refused(r) => bad("refedit", format!("\"{}\": its source file \"{xref_path}\" is not opened, {r}", blk.name)),
+        })?;
     }
     if !uniform_scale_ok(&to_world) {
         return Err(bad("refedit", "the reference must be scaled equally in X and Y (and not flat) to be edited in place"));
@@ -435,10 +444,18 @@ fn close(s: &mut Session, save: bool) -> Result<Value> {
     let mut nd: Drawing = s.doc()?.clone();
     let mut objects = 0;
     let mut attrs_changed = false;
+    let mut xref_file: Option<PathBuf> = None;
     if save {
         let (n, changed) = commit_block(&mut nd, &r)?;
         objects = n;
         attrs_changed = changed;
+        // An xref: write the new objects back into its own source file on disk before anything
+        // here touches the live document, so a failure (missing file, permission denied, a
+        // malformed or concurrently changed source) leaves both the file and the drawing exactly
+        // as they were — the user still has REFCLOSE Discard.
+        if let Some(blk) = nd.block(&r.block).cloned() {
+            xref_file = writeback_xref(&*s, &blk)?;
+        }
     }
     nd.end_refedit_discard(&r);
     *s.doc_mut()? = nd;
@@ -458,7 +475,68 @@ fn close(s: &mut Session, save: bool) -> Result<Value> {
     {
         o.insert("synced".into(), json!(n));
     }
+    if let Some(f) = &xref_file
+        && let Some(o) = out.as_object_mut()
+    {
+        o.insert("xrefFile".into(), json!(f.to_string_lossy()));
+    }
     Ok(out)
+}
+
+/// Undo the `"key|name"` renaming [`super::xref::load::import`] gave `e`'s layer, linetype,
+/// style, dimstyle, mleader style, table style and block references on import, putting them back
+/// in the xref source file's own namespace (names that import left alone — layer "0", the
+/// built-in linetypes — are left alone here too).
+fn unprefix_xref_refs(key: &str, e: &mut Entity) {
+    let prefix = format!("{key}|");
+    load::rename_refs(e, &|_, n| load::has_prefix(n, &prefix).then(|| n[prefix.len()..].to_string()));
+}
+
+/// If `blk` is an xref, write its new entities back into the very file they were read from
+/// (never anywhere else), reversing the `"key|name"` symbol renaming import gave them, and
+/// leaving that file completely untouched when anything here fails — REFCLOSE Discard is still
+/// available, and the host drawing keeps its unsaved edit too (the caller hasn't committed `nd`
+/// yet). Returns the file written to, or `None` when `blk` is an ordinary block.
+fn writeback_xref(s: &Session, blk: &Block) -> Result<Option<PathBuf>> {
+    let Some(xref_path) = blk.xref_path.clone() else { return Ok(None) };
+    let host = s.state()?.path.clone();
+    let file = load::find(&xref_path, host.as_deref().map(Path::new), false).map_err(|m| match m {
+        load::Missing::NotFound => bad("refclose", format!("\"{}\": its source file \"{xref_path}\" was not found; use REFCLOSE Discard", blk.name)),
+        load::Missing::Refused(r) => {
+            bad("refclose", format!("\"{}\": its source file \"{xref_path}\" is not opened, {r}; use REFCLOSE Discard", blk.name))
+        }
+    })?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = file;
+        Err(bad("refclose", "external references can't be saved on the web; use REFCLOSE Discard"))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut xd = load::read_source(&file).map_err(|e| bad("refclose", format!("{}: {e}; use REFCLOSE Discard", file.to_string_lossy())))?;
+        let mut store = EntityStore::new();
+        for e in blk.entities.iter() {
+            let mut c = (**e).clone();
+            unprefix_xref_refs(&blk.name, &mut c);
+            if let Some(refd) = referenced_block(&c)
+                && xd.block(&refd).is_none()
+            {
+                return Err(bad(
+                    "refclose",
+                    format!(
+                        "\"{refd}\" is not defined in {}: this edit references something the xref's own file doesn't have, and can't be saved to it. Use REFCLOSE Discard.",
+                        file.to_string_lossy()
+                    ),
+                ));
+            }
+            xd.ensure_layer(&c.common.layer);
+            store.push(c);
+        }
+        xd.model = store;
+        let bytes = load::write_bytes(&xd, &file).map_err(|e| bad("refclose", format!("{}: {e}", file.to_string_lossy())))?;
+        crate::atomic_write::write_atomic(&file, &bytes).map_err(|e| bad("refclose", format!("{}: {e}", file.to_string_lossy())))?;
+        Ok(Some(file))
+    }
 }
 
 /// Replace the block's objects by the working set (and move the drawing objects added to it
