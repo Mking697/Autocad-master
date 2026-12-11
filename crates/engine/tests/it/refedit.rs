@@ -279,7 +279,7 @@ fn interactive_refedit_refset_and_refclose() {
 }
 
 #[test]
-fn xrefs_are_refused_with_a_message() {
+fn an_xref_with_an_unresolvable_source_file_is_refused_with_a_clear_message() {
     let mut s = Session::new();
     s.doc_mut().unwrap().blocks.insert(
         "X".into(),
@@ -290,8 +290,11 @@ fn xrefs_are_refused_with_a_message() {
         }),
     );
     let x = insert(&mut s, "X", (0.0, 0.0), 1.0, 0.0);
+    // No host drawing path and no such file on disk: the source can't be found, so REFEDIT
+    // refuses up front rather than let the user invest editing effort it can't save back.
     let e = s.execute("refedit", &json!({ "handle": x })).unwrap_err();
-    assert!(e.to_string().contains("external reference"), "{e}");
+    assert!(e.to_string().contains("source file"), "{e}");
+    assert!(e.to_string().contains("not found"), "{e}");
 }
 
 // ---------------- nested reference picking ----------------

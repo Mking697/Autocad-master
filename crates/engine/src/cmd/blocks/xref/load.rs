@@ -253,6 +253,22 @@ fn read(file: &Path, cx: &mut Ctx) -> Result<Drawing, String> {
     }
 }
 
+/// Read the drawing referenced as `path` on its own, outside a host's normal load (REFEDIT's
+/// write-back re-reads an xref's source file this way, with its own one-file byte budget rather
+/// than sharing the nested-load totals in [`Ctx`]).
+pub(crate) fn read_source(file: &Path) -> Result<Drawing, String> {
+    let mut cx = Ctx::new(None);
+    read(file, &mut cx)
+}
+
+/// Write `d` to bytes in the format `path`'s extension says (DXF/DWG), through the host's io
+/// hooks — the same hooks [`read`] uses, so an xref's source file is written back exactly as it
+/// would be read.
+pub(crate) fn write_bytes(d: &Drawing, path: &Path) -> Result<Vec<u8>, String> {
+    let hooks = super::super::super::file::io().ok_or_else(|| "file formats are not available in this build".to_string())?;
+    (hooks.write)(d, &path.to_string_lossy())
+}
+
 /// Load every xref of `d` that isn't unloaded from the paths saved in it; `host` is the drawing's
 /// own path.
 pub(crate) fn load_all(d: &mut Drawing, host: Option<&str>) -> Vec<Outcome> {
