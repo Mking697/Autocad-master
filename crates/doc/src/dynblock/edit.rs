@@ -187,7 +187,8 @@ fn apply_metadata(
         ParameterKind::Flip { .. } => ("AcDbBlockFlipParameter", 305, 306),
         ParameterKind::Xy { .. } => ("AcDbBlockXYParameter", 305, 306),
         ParameterKind::Polar { .. } => ("AcDbBlockPolarParameter", 305, 306),
-        _ => return Err("Metadata editing is available for Linear, Rotation, Point, Flip, Xy and Polar parameters only.".into()),
+        ParameterKind::Lookup { .. } => ("AcDbBlockLookupParameter", 303, 304),
+        _ => return Err("Metadata editing is available for Linear, Rotation, Point, Flip, Xy, Polar and Lookup parameters only.".into()),
     };
     let (start, end) = subclass_bounds(object, subclass)?;
     if let Some(label) = label {
@@ -200,10 +201,13 @@ fn apply_metadata(
 }
 
 /// Prepare an edit to a saved parameter's own definition geometry (`base`/`end` for Linear,
-/// Rotation, Flip, Xy and Polar; `at` for Point) — the same change dragging the parameter's
-/// grip inside a real Block Editor makes, not a reference's own recorded override value (a
-/// separate XRECORD elsewhere, untouched here). Same no-regeneration guarantee as
-/// [`apply_metadata`].
+/// Rotation, Flip, Xy, Polar and Alignment; `at` for Point, Lookup and BasePoint) — the same
+/// change dragging the parameter's grip inside a real Block Editor makes, not a reference's
+/// own recorded override value (a separate XRECORD elsewhere, untouched here). Same
+/// no-regeneration guarantee as [`apply_metadata`]. A BasePoint parameter's `at` is written
+/// three times in the raw graph (`AcDbBlock1PtParameter`'s own 1010, then
+/// `AcDbBlockBasepointParameter`'s 1011/1012 — see `author::base_point_object`'s own doc
+/// comment for why); all three are kept in sync here so no stale duplicate is ever left behind.
 fn apply_geometry(
     parameter: &super::Parameter,
     object: &mut ForeignObject,
@@ -221,13 +225,16 @@ fn apply_geometry(
             | ParameterKind::Flip { .. }
             | ParameterKind::Xy { .. }
             | ParameterKind::Polar { .. }
+            | ParameterKind::Alignment { .. }
     );
-    let one_point = matches!(parameter.kind, ParameterKind::Point { .. });
+    let one_point = matches!(parameter.kind, ParameterKind::Point { .. } | ParameterKind::Lookup { .. } | ParameterKind::BasePoint { .. });
     if !two_point && !one_point {
-        return Err("Geometry editing is available for Linear, Rotation, Point, Flip, Xy and Polar parameters only.".into());
+        return Err(
+            "Geometry editing is available for Linear, Rotation, Point, Flip, Xy, Polar, Alignment, Lookup and BasePoint parameters only.".into()
+        );
     }
     if at.is_some() && !one_point {
-        return Err("`at` only applies to a Point parameter.".into());
+        return Err("`at` only applies to a one-point parameter.".into());
     }
     if (base.is_some() || end.is_some()) && !two_point {
         return Err("`base`/`end` only apply to a two-point parameter.".into());
@@ -249,6 +256,11 @@ fn apply_geometry(
     }
     if let Some(at) = at {
         overwrite_point(object, start, end_idx, 1010, at)?;
+        if matches!(parameter.kind, ParameterKind::BasePoint { .. }) {
+            let (bp_start, bp_end) = subclass_bounds(object, "AcDbBlockBasepointParameter")?;
+            overwrite_point(object, bp_start, bp_end, 1011, at)?;
+            overwrite_point(object, bp_start, bp_end, 1012, at)?;
+        }
     }
     if two_point {
         let (existing_base, existing_end) = match &parameter.kind {
@@ -256,7 +268,8 @@ fn apply_geometry(
             | ParameterKind::Rotation { base, end, .. }
             | ParameterKind::Flip { base, end, .. }
             | ParameterKind::Xy { base, end, .. }
-            | ParameterKind::Polar { base, end, .. } => (*base, *end),
+            | ParameterKind::Polar { base, end, .. }
+            | ParameterKind::Alignment { base, end, .. } => (*base, *end),
             _ => (Vec3::ZERO, Vec3::ZERO),
         };
         let b = base.unwrap_or(existing_base);

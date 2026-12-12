@@ -419,3 +419,90 @@ fn rejected_metadata_edits_leave_editor_identity_and_dirty_state_unchanged() {
         assert!(!s.state().unwrap().block_unsaved());
     }
 }
+
+/// Alignment pairs with no action (unlike every other two-point kind in `editor_for`), so its
+/// own small fixture: author one directly, BSAVE/BCLOSE, reopen, then edit its `base`/`end`
+/// through BPARAMETER's existing-node form exactly as Linear/Rotation/etc already proved.
+#[test]
+fn existing_alignment_parameter_geometry_edit_round_trips() {
+    let mut s = Session::new();
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "EDIT", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "EDIT", "at": [10, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "EDIT"})).unwrap();
+    s.execute("bparameter", &json!({"type": "alignment", "base": [0, 0], "end": [2, 0]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    s.execute("bedit", &json!({"name": "EDIT"})).unwrap();
+    assert!(dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap().parameters[0].kind.label().is_none(), "Alignment shows no Properties entry");
+    s.execute("bparameter", &json!({"node": 1, "base": [0, 0], "end": [0, 5]})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+    let ParameterKind::Alignment { base, end } = &graph.parameters[0].kind else { panic!("alignment") };
+    assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 0.0, 5.0));
+}
+
+/// BasePoint's own `at` is written three times in the raw graph (`author::base_point_object`'s
+/// own doc comment); an edit must keep all three copies in sync, never just the one
+/// `authoring_grips`/`edited_parameter_fields` read back from.
+#[test]
+fn existing_basepoint_parameter_geometry_edit_keeps_both_raw_copies_in_sync() {
+    let mut s = Session::new();
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "EDIT", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "EDIT", "at": [10, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "EDIT"})).unwrap();
+    s.execute("bparameter", &json!({"type": "basepoint", "at": [2, 0]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    s.execute("bedit", &json!({"name": "EDIT"})).unwrap();
+    s.execute("bparameter", &json!({"node": 1, "at": [7, 9]})).unwrap();
+    let handle = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap().parameters[0].handle;
+    let object = s.doc().unwrap().foreign.objects.iter().find(|o| o.handle == handle).unwrap().clone();
+    let points: Vec<(i32, f64)> = object.tags.iter().filter(|t| matches!(t.code, 1010..=1012)).map(|t| (t.code, t.value.parse().unwrap())).collect();
+    for (code, x) in &points {
+        assert_eq!(*x, 7.0, "code {code}'s x must also move to the new point");
+    }
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+    let ParameterKind::BasePoint { at } = &graph.parameters[0].kind else { panic!("basepoint") };
+    assert_eq!((at.x, at.y), (7.0, 9.0));
+}
+
+/// Lookup's own geometry (`at`) and metadata (`label`/`description`) edit through the same
+/// existing-node BPARAMETER form, independent of its paired input Linear parameter and the
+/// lookup table action (both left exactly as authored).
+#[test]
+fn existing_lookup_parameter_geometry_and_metadata_edit_round_trips() {
+    let mut s = Session::new();
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "EDIT", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "EDIT", "at": [10, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "EDIT"})).unwrap();
+    let r = s.execute("bparameter", &json!({"type": "lookup", "at": [2.0, 1.0], "label": "Size1"})).unwrap();
+    let node = r["node"].as_i64().unwrap() as i32;
+    s.execute(
+        "bactiontool",
+        &json!({"type": "lookup", "input": {"base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width"}, "rows": [["2", "Small"]], "unmatched": "Custom", "name": "Lookup1"}),
+    )
+    .unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    s.execute("bedit", &json!({"name": "EDIT"})).unwrap();
+    s.execute("bparameter", &json!({"node": node, "at": [9, 4], "label": "Size2", "description": "Revised"})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+    assert_eq!((graph.parameters.len(), graph.actions.len()), (2, 1), "the paired input parameter and lookup table are untouched");
+    let lookup = graph.parameters.iter().find(|p| matches!(p.kind, ParameterKind::Lookup { .. })).unwrap();
+    let ParameterKind::Lookup { at, label, description } = &lookup.kind else { unreachable!() };
+    assert_eq!((at.x, at.y, label.as_str(), description.as_str()), (9.0, 4.0, "Size2", "Revised"));
+    let input = graph.parameters.iter().find(|p| matches!(p.kind, ParameterKind::Linear { .. })).unwrap();
+    let ParameterKind::Linear { base, end, label, .. } = &input.kind else { unreachable!() };
+    assert_eq!((base.x, end.x, label.as_str()), (0.0, 2.0, "Width"), "the paired input parameter is untouched");
+}

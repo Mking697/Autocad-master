@@ -206,6 +206,39 @@ pub fn authoring_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
                     choices: Vec::new(),
                 });
             }
+            ParameterKind::Lookup { at, label, .. } => {
+                // The saved parameter's own placement, not the reference-side choice list
+                // `grips()` shows for a live reference's Lookup grip (a different, already
+                // separately editable thing: `blocks.reference.set` picks a row) — same
+                // single-square Point shape Point's own authoring grip above uses.
+                out.push(DynGrip {
+                    node: p.node,
+                    part: GripPart::At,
+                    shape: GripShape::Point,
+                    at: at.xy() - shift,
+                    dir: Vec2::ZERO,
+                    property: label.clone(),
+                    choices: Vec::new(),
+                });
+            }
+            ParameterKind::BasePoint { at } => {
+                // Same shape and empty `property` `grips()` draws for a reference's own
+                // BasePoint grip (it has no label; see `ParameterKind::BasePoint`'s own doc
+                // comment).
+                out.push(DynGrip {
+                    node: p.node,
+                    part: GripPart::At,
+                    shape: GripShape::Point,
+                    at: at.xy() - shift,
+                    dir: Vec2::ZERO,
+                    property: String::new(),
+                    choices: Vec::new(),
+                });
+            }
+            // Alignment pairs with no action and shows no grip of its own on a live reference
+            // either (see `ParameterKind::Alignment`'s own doc comment: dragging it and its
+            // geometry-snap behaviour are a future increment, not just an authoring-canvas
+            // gap) — no established shape to mirror here yet, so it draws none.
             _ => {}
         }
         if out.len() >= MAX_GRIPS {

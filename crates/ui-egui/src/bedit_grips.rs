@@ -17,9 +17,10 @@
 //! `crates/engine/src/cmd/blocks/bparam.rs`'s `edit_existing_parameter` already has (see its
 //! `bparameter_existing.rs` test fixtures' own close+reopen). A grip shows, and drags, for any
 //! parameter the editor's current `state().doc` can already read a saved graph node for. Linear,
-//! Rotation, Point, Flip, Xy and Polar parameters get a grip (the kinds `authoring_grips`/
-//! `edited_parameter_fields` support); paired actions (a Stretch frame…) are not drawn or
-//! editable through this slice, only the parameter's own grip.
+//! Rotation, Point, Flip, Xy, Polar, Lookup and BasePoint parameters get a grip (the kinds
+//! `authoring_grips`/`edited_parameter_fields` support); Visibility and Alignment, and every
+//! action type, still have none; paired actions (a Stretch frame…) are not drawn or editable
+//! through this slice either, only the parameter's own grip.
 
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
 use serde_json::json;
@@ -244,5 +245,52 @@ mod tests {
             let moved = of_editor(&app).into_iter().find(|g| g.part == GripPart::End).unwrap();
             assert_eq!((moved.at.x, moved.at.y), (8.0, 3.0), "{kind}");
         }
+    }
+
+    /// BasePoint parameters get one draggable grip too (`GripPart::At`, like Point), and
+    /// dragging it edits the saved parameter's own `at` — same backend path, newly extended.
+    #[test]
+    fn basepoint_parameter_gets_one_draggable_grip() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.run("bedit", j!({"name": "B", "create": true})).unwrap();
+        app.run("bparameter", j!({"type": "basepoint", "at": [5.0, 0.0]})).unwrap();
+        app.run("bsave", j!({})).unwrap();
+        app.run("bclose", j!({"save": true})).unwrap();
+        app.run("bedit", j!({"name": "B"})).unwrap();
+        let grips = of_editor(&app);
+        assert_eq!(grips.len(), 1, "{grips:?}");
+        let g = grips[0].clone();
+        assert_eq!(g.part, GripPart::At);
+        assert_eq!((g.at.x, g.at.y), (5.0, 0.0));
+        start(&mut app, g);
+        finish(&mut app, Some(Vec2::new(2.0, 7.0)));
+        let moved = of_editor(&app).into_iter().find(|g| g.part == GripPart::At).unwrap();
+        assert_eq!((moved.at.x, moved.at.y), (2.0, 7.0));
+    }
+
+    /// Lookup parameters get one draggable grip too (`GripPart::At`, like Point), independent
+    /// of its paired input Linear parameter and lookup table, both authored in the same call.
+    #[test]
+    fn lookup_parameter_gets_one_draggable_grip_independent_of_its_paired_action() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.run("bedit", j!({"name": "B", "create": true})).unwrap();
+        app.run("bparameter", j!({"type": "lookup", "at": [5.0, 0.0], "label": "Size1"})).unwrap();
+        app.run(
+            "bactiontool",
+            j!({"type": "lookup", "input": {"base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width"}, "rows": [["2", "Small"]], "unmatched": "X", "name": "Lookup1"}),
+        )
+        .unwrap();
+        app.run("bsave", j!({})).unwrap();
+        app.run("bclose", j!({"save": true})).unwrap();
+        app.run("bedit", j!({"name": "B"})).unwrap();
+        // The paired Linear input parameter gets its own two grips too (unrelated to this test).
+        let grips = of_editor(&app);
+        let g = grips.iter().find(|g| g.property == "Size1").cloned().unwrap();
+        assert_eq!(g.part, GripPart::At);
+        assert_eq!((g.at.x, g.at.y), (5.0, 0.0));
+        start(&mut app, g);
+        finish(&mut app, Some(Vec2::new(1.0, 1.0)));
+        let moved = of_editor(&app).into_iter().find(|g| g.property == "Size1").unwrap();
+        assert_eq!((moved.at.x, moved.at.y), (1.0, 1.0));
     }
 }
