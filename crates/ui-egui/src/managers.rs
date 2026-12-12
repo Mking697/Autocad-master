@@ -19,6 +19,9 @@ use crate::theme::Tokens;
 mod battman;
 /// BOQ Check & Export — the live `boq` table preview + CSV/XLSX export button.
 mod boq;
+/// BOQPUF Check & Export — classifies the current selection into room geometry, then the same
+/// live preview + CSV/XLSX export pattern as `boq`.
+mod boqpuf;
 mod matchprop;
 
 /// Open the dialog for a typed or menu-invoked command. `None` if `id` has no dialog here or the
@@ -37,10 +40,12 @@ pub fn route(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value,
         "dimstyle" | "d" | "dst" | "ddim" => "dimstyle",
         "pagesetup" => "pagesetup",
         "constraintsettings" | "csettings" => "csettings",
-        // BOQ (and its menu entry "Tools ▸ Bill of Quantities") opens a live preview+export
-        // dialog instead of just running the bare report; BOQPUF keeps its JSON-only workflow
-        // (it needs a room/meta/door setup first, not a one-click table).
+        // BOQ/BOQPUF (and their menu entries "Tools ▸ Bill of Quantities"/"PUF Panel BOQ...")
+        // open a live preview+export dialog instead of just running the bare report. BOQPUF's
+        // dialog needs the room's boundary+meta (+door) entities selected on canvas first (see
+        // `boqpuf::classify`) — it can't run with zero input the way `boq` does.
         "boq" => "boq",
+        "boqpuf" => "boqpuf",
         "plot" | "print" => {
             PLOT_GEN.fetch_add(1, Ordering::Relaxed);
             "plot"
@@ -72,6 +77,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
         "csettings" => constraint_settings(app, ctx, open),
         "matchprop" => matchprop::dialog(app, ctx, open),
         "boq" => boq::dialog(app, ctx, open),
+        "boqpuf" => boqpuf::dialog(app, ctx, open),
         "plot" => plot(app, ctx, open),
         "publish" => publish_dialog(app, ctx, open),
         _ => {

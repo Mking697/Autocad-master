@@ -595,6 +595,15 @@ a phase is fine.
       workflow (it needs a room/meta/door setup first, not a one-click table); its own CSV/XLSX
       export columns are unchanged otherwise. No AutoCAD precedent for this dialog (BOQ itself has
       none) — original UI, no clean-room citation needed.
+- [x] BOQPUF got the same Check & Export dialog (2026-12-12): Tools ▸ PUF Panel BOQ... (and typing
+      bare `BOQPUF`) now opens a dialog too, but it cannot run with zero input the way `boq` does
+      (a room needs its boundary/meta/door entities first) — it classifies the CURRENT SELECTION
+      by entity shape instead (the one closed LWPOLYLINE is `boundary`, the one INSERT with a
+      `WALLTH` attribute is `meta`, every other INSERT with a `CLEARW` attribute is a door),
+      same AutoCAD convention as "select objects, then run the command". Shows the real shop
+      table per block (desc/panel/blank W×L/qty/PPGI/PLY/thk/area/chem weight/skin, same columns
+      `insert_tables`/CSV print) and the same Export row as `boq`'s dialog
+      (`crates/ui-egui/src/managers/boqpuf.rs`).
 
 ### Phase 1 — small alpha-adjacent stubs (≈1–5h each, no new subsystem)
 - [x] F1 (colour books only): -LAYER/-ATTEDIT Colorbook keyword (`48cea109`)
