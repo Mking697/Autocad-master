@@ -235,6 +235,21 @@ pub fn authoring_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
                     choices: Vec::new(),
                 });
             }
+            ParameterKind::Visibility { at, label, .. } => {
+                // The saved parameter's own placement, not the reference-side state-choice
+                // list `grips()` shows for a live reference's Visibility grip (a different,
+                // already separately editable thing: `blocks.reference.set` picks a state) —
+                // same single-square Point shape Lookup's own authoring grip above uses.
+                out.push(DynGrip {
+                    node: p.node,
+                    part: GripPart::At,
+                    shape: GripShape::Point,
+                    at: at.xy() - shift,
+                    dir: Vec2::ZERO,
+                    property: label.clone(),
+                    choices: Vec::new(),
+                });
+            }
             // Alignment pairs with no action and shows no grip of its own on a live reference
             // either (see `ParameterKind::Alignment`'s own doc comment: dragging it and its
             // geometry-snap behaviour are a future increment, not just an authoring-canvas

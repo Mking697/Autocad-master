@@ -506,3 +506,34 @@ fn existing_lookup_parameter_geometry_and_metadata_edit_round_trips() {
     let ParameterKind::Linear { base, end, label, .. } = &input.kind else { unreachable!() };
     assert_eq!((base.x, end.x, label.as_str()), (0.0, 2.0, "Width"), "the paired input parameter is untouched");
 }
+
+/// Visibility's own geometry (`at`) and metadata (`label`/`description`) edit through the same
+/// existing-node BPARAMETER form, independent of its controlled objects and named states (both
+/// left exactly as authored).
+#[test]
+fn existing_visibility_parameter_geometry_and_metadata_edit_round_trips() {
+    let mut s = Session::new();
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    let h = line["handles"][0].as_str().unwrap().to_string();
+    s.execute("block", &json!({"name": "EDIT", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "EDIT", "at": [10, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "EDIT"})).unwrap();
+    s.execute(
+        "bparameter",
+        &json!({"type": "visibility", "at": [2.0, 1.0], "label": "State1", "handles": [h], "states": [{"name": "On", "visible": [h]}, {"name": "Off", "visible": []}]}),
+    )
+    .unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    s.execute("bedit", &json!({"name": "EDIT"})).unwrap();
+    s.execute("bparameter", &json!({"node": 1, "at": [9, 4], "label": "State2", "description": "Revised"})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+    assert_eq!(graph.parameters.len(), 1);
+    let ParameterKind::Visibility { at, label, description, controlled, states } = &graph.parameters[0].kind else { panic!("visibility") };
+    assert_eq!((at.x, at.y, label.as_str(), description.as_str()), (9.0, 4.0, "State2", "Revised"));
+    assert_eq!(controlled.len(), 1, "the controlled-objects list is untouched");
+    assert_eq!(states.len(), 2, "the named states are untouched");
+}
