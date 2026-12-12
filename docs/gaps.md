@@ -604,6 +604,17 @@ a phase is fine.
       table per block (desc/panel/blank W×L/qty/PPGI/PLY/thk/area/chem weight/skin, same columns
       `insert_tables`/CSV print) and the same Export row as `boq`'s dialog
       (`crates/ui-egui/src/managers/boqpuf.rs`).
+- [x] Multi-room/combined BOQPUF (owner: "Jitne rooms ya panels hone, ya combined rooms, to
+      sbka bnna chahiye" — whatever rooms/panels exist, combined, must all be in the BOQ):
+      the dialog now pairs EVERY closed-polyline boundary in the selection with its own meta
+      block (point-in-polygon, nearest centroid as a fallback) and builds one `job.rooms[]` with
+      one room per pair — selecting 1, 2 or 20 rooms together produces one combined BOQ across
+      all of them (one `blocks[]` entry per room, same as the engine always did for `job`; only
+      the dialog's room-discovery was single-room before). A boundary with no matching meta (or
+      vice versa) is reported by count, not silently dropped. Doors are never read from the
+      selection at all now — `fromDrawing`'s own per-room proximity auto-detect already finds
+      the right doors for every room independently, which is simpler and more robust than
+      requiring door blocks in the selection too.
 
 ### Phase 1 — small alpha-adjacent stubs (≈1–5h each, no new subsystem)
 - [x] F1 (colour books only): -LAYER/-ATTEDIT Colorbook keyword (`48cea109`)
