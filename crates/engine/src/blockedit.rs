@@ -62,6 +62,11 @@ pub enum PendingParam {
     Alignment(cadcraft_doc::dynblock::AlignmentParam),
     /// Pairs with no action (see [`cadcraft_doc::dynblock::author_base_point`]).
     BasePoint(cadcraft_doc::dynblock::BasePointParam),
+    /// Pairs with exactly one action, [`PendingAction::Lookup`] — which also carries the
+    /// separate input parameter a real Lookup table needs (see
+    /// [`cadcraft_doc::dynblock::LookupParam`]'s own doc comment for why that lives on the
+    /// action rather than needing this enum to hold two parameters at once).
+    Lookup(cadcraft_doc::dynblock::LookupParam),
 }
 
 /// An action authored in this session (BACTIONTOOL), paired with [`PendingParam`]: a Stretch or
@@ -76,6 +81,10 @@ pub enum PendingAction {
     Scale(cadcraft_doc::dynblock::ScaleAction),
     /// Pairs with an Xy parameter (see [`cadcraft_doc::dynblock::author_xy_array`]).
     Array(cadcraft_doc::dynblock::ArrayAction),
+    /// Pairs with the Lookup parameter: also carries the separate input Linear parameter a real
+    /// Lookup table needs (see [`PendingParam::Lookup`] and
+    /// [`cadcraft_doc::dynblock::LookupParam`]'s own doc comment).
+    Lookup(cadcraft_doc::dynblock::LookupAction),
 }
 
 /// The Block Editor open in a drawing.
@@ -202,6 +211,10 @@ impl BlockEdit {
                 (PendingParam::Polar(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_polar_move(&mut d, &record, p, Some(a)),
                 (PendingParam::Alignment(p), None) => cadcraft_doc::dynblock::author_alignment(&mut d, &record, p),
                 (PendingParam::BasePoint(p), None) => cadcraft_doc::dynblock::author_base_point(&mut d, &record, p),
+                (PendingParam::Lookup(p), Some(PendingAction::Lookup(a))) => cadcraft_doc::dynblock::author_lookup(&mut d, &record, &a.input, p, a),
+                (PendingParam::Lookup(_), None) => {
+                    Err("A Lookup parameter needs its paired Lookup action (BACTIONTOOL), which also carries the input parameter.".into())
+                }
                 (PendingParam::Linear(_), Some(PendingAction::Move(_)))
                 | (PendingParam::Linear(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Linear(_), Some(PendingAction::Flip(_)))
@@ -232,7 +245,21 @@ impl BlockEdit {
                 | (PendingParam::Polar(_), Some(PendingAction::Scale(_)))
                 | (PendingParam::Polar(_), Some(PendingAction::Array(_)))
                 | (PendingParam::Alignment(_), Some(_))
-                | (PendingParam::BasePoint(_), Some(_)) => Err("That action type doesn't pair with the authored parameter type.".into()),
+                | (PendingParam::BasePoint(_), Some(_))
+                | (PendingParam::Lookup(_), Some(PendingAction::Stretch(_)))
+                | (PendingParam::Lookup(_), Some(PendingAction::Move(_)))
+                | (PendingParam::Lookup(_), Some(PendingAction::Rotate(_)))
+                | (PendingParam::Lookup(_), Some(PendingAction::Flip(_)))
+                | (PendingParam::Lookup(_), Some(PendingAction::Scale(_)))
+                | (PendingParam::Lookup(_), Some(PendingAction::Array(_)))
+                | (PendingParam::Linear(_), Some(PendingAction::Lookup(_)))
+                | (PendingParam::Point(_), Some(PendingAction::Lookup(_)))
+                | (PendingParam::Rotation(_), Some(PendingAction::Lookup(_)))
+                | (PendingParam::Flip(_), Some(PendingAction::Lookup(_)))
+                | (PendingParam::Xy(_), Some(PendingAction::Lookup(_)))
+                | (PendingParam::Polar(_), Some(PendingAction::Lookup(_))) => {
+                    Err("That action type doesn't pair with the authored parameter type.".into())
+                }
             };
             outcome.map_err(EngineError::Other)?;
         }

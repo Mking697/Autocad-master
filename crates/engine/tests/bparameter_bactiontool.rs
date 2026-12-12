@@ -421,6 +421,86 @@ fn bparameter_basepoint_bsave_round_trips_through_dxf_and_the_grip_moves() {
     assert_eq!((moved.at.x, moved.at.y), (110.0, 5.0), "the base point grip moved to the dragged position");
 }
 
+/// Lookup: the one remaining parameter/action type with no authoring support (see
+/// `crates/doc/src/dynblock/author.rs`'s `LookupParam`/`LookupAction`/`author_lookup` own doc
+/// comments for the model-limitation decision this closes — the input Linear parameter's
+/// definition travels inside the `bactiontool` call rather than needing `BlockEdit` to hold two
+/// pending parameters at once). A single-input ("Width"), single-output ("Size1") table: Width
+/// 2 -> "Small", Width 5 -> "Large". This is the real end-to-end proof the prior 2026-11-27c
+/// attempt couldn't get past: the input parameter genuinely selects the table row, not a
+/// vacuous zero-input match that always picks the first row regardless of what's set.
+#[test]
+fn bparameter_lookup_bactiontool_bsave_round_trips_through_dxf_and_the_table_follows_the_input() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    // Edit the block: author a Lookup parameter (Size1) and, in the same BACTIONTOOL call, its
+    // paired input Linear parameter (Width, base (0,0)-end (2,0)) and the lookup table itself.
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let r = s.execute("bparameter", &json!({ "type": "lookup", "at": [2.0, 1.0], "label": "Size1" })).unwrap();
+    assert_eq!(r["node"], 2);
+    let r = s
+        .execute(
+            "bactiontool",
+            &json!({
+                "type": "lookup",
+                "input": { "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width" },
+                "rows": [["2", "Small"], ["5", "Large"]],
+                "unmatched": "Custom",
+                "name": "Lookup1",
+            }),
+        )
+        .unwrap();
+    assert_eq!(r["node"], 3);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // In the same session: two parameters (input Linear + Lookup) and one Lookup action.
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is now a dynamic block");
+    assert_eq!(m.parameters.len(), 2, "the input parameter and the Lookup parameter are both real graph members");
+    assert_eq!(m.actions.len(), 1);
+
+    // The real proof: write it to DXF bytes and reparse them, exactly as a saved file reopens.
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    assert_eq!(m2.parameters.len(), 2);
+    assert_eq!(m2.actions.len(), 1);
+    let input_param = m2.parameters.iter().find(|p| matches!(p.kind, dynblock::ParameterKind::Linear { .. })).expect("the input parameter");
+    let dynblock::ParameterKind::Linear { base, end, label, .. } = &input_param.kind else { unreachable!() };
+    assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 2.0, 0.0));
+    assert_eq!(label, "Width");
+    let lookup_param = m2.parameters.iter().find(|p| matches!(p.kind, dynblock::ParameterKind::Lookup { .. })).expect("the Lookup parameter");
+    let dynblock::ParameterKind::Lookup { label, .. } = &lookup_param.kind else { unreachable!() };
+    assert_eq!(label, "Size1");
+    let a = &m2.actions[0];
+    let dynblock::ActionKind::Lookup { columns, rows } = &a.kind else { panic!("{a:?}") };
+    assert_eq!(rows, &[vec!["2".to_string(), "Small".to_string()], vec!["5".to_string(), "Large".to_string()]]);
+    assert_eq!(columns.len(), 2);
+    assert!(columns.iter().any(|c| c.node == input_param.node && !c.lookup));
+    assert!(columns.iter().any(|c| c.node == lookup_param.node && c.lookup && c.unmatched == "Custom"));
+
+    // The real behaviour the prior (reverted) attempt couldn't prove: the reopened reference's
+    // Width starts at 2 (the row 1 input), so Size1 already reads "Small" with no further
+    // changes — the match is real, not the vacuous "always row 1" bug a zero-input table had.
+    let (_, props) = dynblock::custom_properties(&reopened, reference).expect("custom properties");
+    let size1 = props.iter().find(|p| p.name == "Size1").expect("Size1 is shown");
+    assert_eq!(size1.value, "Small");
+
+    // Setting the input parameter's own property (Width) to 5 changes the Lookup's own output
+    // to the matching row's value ("Large") — the geometry/property change this test exists to
+    // prove, not just the absence of an error.
+    dynblock::set_property(&mut reopened, reference, "Width", "5").unwrap();
+    let (_, props) = dynblock::custom_properties(&reopened, reference).expect("custom properties");
+    let size1 = props.iter().find(|p| p.name == "Size1").expect("Size1 is shown");
+    assert_eq!(size1.value, "Large", "Size1 follows the input parameter's new value to the matching row");
+
+    // A Width with no matching row reads the table's own "no match" name.
+    dynblock::set_property(&mut reopened, reference, "Width", "9").unwrap();
+    let (_, props) = dynblock::custom_properties(&reopened, reference).expect("custom properties");
+    let size1 = props.iter().find(|p| p.name == "Size1").expect("Size1 is shown");
+    assert_eq!(size1.value, "Custom", "no row matches Width 9");
+}
+
 #[test]
 fn bparameter_rotation_bactiontool_rotate_bsave_round_trips_through_dxf_and_the_grip_works() {
     let (mut s, reference, _swing_in_block) = door_block();

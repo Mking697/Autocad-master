@@ -6,8 +6,8 @@
 
 use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
-    AlignmentParam, ArrayAction, BasePointParam, FlipAction, FlipParam, LinearParam, MoveAction, PointParam, PolarParam, RotateAction, RotationParam,
-    ScaleAction, StretchAction, ValueSet, VisibilityParam, VisibilityStateDef, XyParam,
+    AlignmentParam, ArrayAction, BasePointParam, FlipAction, FlipParam, LinearParam, LookupAction, LookupParam, MoveAction, PointParam, PolarParam,
+    RotateAction, RotationParam, ScaleAction, StretchAction, ValueSet, VisibilityParam, VisibilityStateDef, XyParam,
 };
 use cadcraft_geom::Vec2;
 use serde_json::{Value, json};
@@ -75,6 +75,9 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                     Some(PendingParam::Visibility(_)) => Err(bad("bactiontool", "A Visibility parameter pairs with no action.")),
                     Some(PendingParam::Alignment(_)) => Err(bad("bactiontool", "An Alignment parameter pairs with no action.")),
                     Some(PendingParam::BasePoint(_)) => Err(bad("bactiontool", "A BasePoint parameter pairs with no action.")),
+                    Some(PendingParam::Lookup(_)) => {
+                        Err(bad("bactiontool", "A Lookup action needs its input parameter and table (JSON only); no interactive prompt is available yet."))
+                    }
                     None => Err(bad("bactiontool", "Add a parameter first (BPARAMETER).")),
                 }
             }),
@@ -812,18 +815,30 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     } else if kind.eq_ignore_ascii_case("basepoint") {
         let at = point_req(cmd, p, "at")?;
         PendingParam::BasePoint(BasePointParam { at: v3(at) })
+    } else if kind.eq_ignore_ascii_case("lookup") {
+        let at = point_req(cmd, p, "at")?;
+        PendingParam::Lookup(LookupParam {
+            at: v3(at),
+            label: str_param(p, "label").unwrap_or("Lookup1").trim().to_string(),
+            description: str_param(p, "description").unwrap_or("").to_string(),
+        })
     } else {
         return Err(bad(
             cmd,
-            "`type` must be \"linear\", \"point\", \"visibility\", \"rotation\", \"flip\", \"xy\", \"polar\", \"alignment\" or \"basepoint\" (the only types this build can author)",
+            "`type` must be \"linear\", \"point\", \"visibility\", \"rotation\", \"flip\", \"xy\", \"polar\", \"alignment\", \"basepoint\" or \"lookup\" (the only types this build can author)",
         ));
     };
     let st = s.state_mut()?;
     let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    let is_lookup = matches!(pending, PendingParam::Lookup(_));
     be.pending_param = Some(pending);
     // A redefined parameter invalidates a previously authored action's connections (graph id 1
     // stays the same here, but the pairing is re-made explicitly by a fresh BACTIONTOOL call).
     be.pending_action = None;
+    if is_lookup {
+        s.echo("Lookup parameter added; BACTIONTOOL (type \"lookup\") supplies its input parameter and table, BSAVE keeps all three.");
+        return Ok(json!({ "node": 2 }));
+    }
     s.echo("Parameter added; BACTIONTOOL pairs an action with it, BSAVE keeps both.");
     Ok(json!({ "node": 1 }))
 }
@@ -884,9 +899,61 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
         Some(PendingParam::Point(_) | PendingParam::Xy(_) | PendingParam::Polar(_)) => "move",
         Some(PendingParam::Rotation(_)) => "rotate",
         Some(PendingParam::Flip(_)) => "flip",
+        Some(PendingParam::Lookup(_)) => "lookup",
         _ => "stretch",
     };
     let kind = str_param(p, "type").unwrap_or(default_kind);
+    // A Lookup action sets another parameter's value rather than moving a selection (see
+    // `cadcraft_doc::dynblock::LookupAction`'s own doc comment), and it also carries the input
+    // parameter authored alongside it — handled separately, before the generic selection
+    // requirement every other action type shares below.
+    if kind.eq_ignore_ascii_case("lookup") {
+        if !matches!(s.state()?.block_edit.as_ref().and_then(|be| be.pending_param.as_ref()), Some(PendingParam::Lookup(_))) {
+            return Err(bad(cmd, "A Lookup action pairs only with a pending Lookup parameter (BPARAMETER type \"lookup\")."));
+        }
+        let input_val = p
+            .get("input")
+            .ok_or_else(|| bad(cmd, "`input` ({base: [x,y], end: [x,y], label?, description?, fromMidpoint?}) is required for a Lookup action"))?;
+        let base = point_req(cmd, input_val, "base")?;
+        let end = point_req(cmd, input_val, "end")?;
+        if base.near(end, 1e-9) {
+            return Err(bad(cmd, "`input.base` and `input.end` must not be the same point"));
+        }
+        let input = LinearParam {
+            base: v3(base),
+            end: v3(end),
+            label: str_param(input_val, "label").unwrap_or("Distance1").trim().to_string(),
+            description: str_param(input_val, "description").unwrap_or("").to_string(),
+            from_midpoint: bool_or(input_val, "fromMidpoint", false),
+            values: ValueSet::default(),
+        };
+        let rows_val = p.get("rows").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`rows` ([[inputValue, outputValue], …]) is required"))?;
+        if rows_val.is_empty() {
+            return Err(bad(cmd, "`rows` needs at least one row"));
+        }
+        if rows_val.len() > cadcraft_doc::dynblock::MAX_LOOKUP_ROWS {
+            return Err(bad(cmd, format!("`rows` can have at most {} rows", cadcraft_doc::dynblock::MAX_LOOKUP_ROWS)));
+        }
+        let cell = |v: &Value| -> Result<String> {
+            match v {
+                Value::String(s) => Ok(s.clone()),
+                Value::Number(n) => Ok(n.to_string()),
+                _ => Err(bad(cmd, "each table cell must be a string or a number")),
+            }
+        };
+        let mut rows = Vec::with_capacity(rows_val.len());
+        for r in rows_val {
+            let pair = r.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "each row must be [inputValue, outputValue]"))?;
+            rows.push((cell(&pair[0])?, cell(&pair[1])?));
+        }
+        let unmatched = str_param(p, "unmatched").unwrap_or("Custom").trim().to_string();
+        let name = str_param(p, "name").unwrap_or("Lookup1").trim().to_string();
+        let st = s.state_mut()?;
+        let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+        be.pending_action = Some(PendingAction::Lookup(LookupAction { input, rows, unmatched, name }));
+        s.echo("Lookup action added; BSAVE writes the input parameter, the Lookup parameter and the action into the block's dynamic-block data.");
+        return Ok(json!({ "node": 3 }));
+    }
     let selection = targets(s, p)?;
     if selection.is_empty() {
         return Err(bad(cmd, "`handles` (or a selection) is required"));
