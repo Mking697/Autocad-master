@@ -13,9 +13,13 @@
 //! remaps every kept object's handle and reference on save (`crates/io/src/dxf_raw.rs`'s
 //! `finish`), so authoring code never predicts the file's eventual handles.
 //!
-//! This slice supports exactly one parameter and one action per block: authoring again replaces
-//! them (graph ids 1 and 2 are fixed), and a block that already carries dynamic-block data (from
-//! another program, or a previous call) is refused rather than merged with or corrupted.
+//! This slice supports authoring any number of parameter/action pairs per block: authoring a
+//! first pair creates a fresh graph; authoring another pair (after BSAVE/BCLOSE committed the
+//! first one, then BEDIT reopened it — see [`author_target`]'s own doc comment for exactly when
+//! this applies) appends the new pair's own graph ids onto the existing, already-validated
+//! graph rather than replacing it; a block whose own xdict already holds dynamic-block-shaped
+//! data this build cannot safely read (from another program, or damaged) is refused rather than
+//! merged with or corrupted.
 //!
 //! The action moves its whole selection (no per-vertex restriction): `vertices` (`731/94`) stays
 //! empty, because listing an object there with no indices would move *nothing* of it — the
@@ -28,11 +32,6 @@ use crate::foreign::ForeignObject;
 use crate::{Drawing, Handle, RawTag};
 
 use super::ValueSet;
-
-/// The parameter's graph id (this slice authors exactly one).
-const PARAM_NODE: i32 = 1;
-/// The action's graph id.
-const ACTION_NODE: i32 = 2;
 
 fn tag(code: i32, value: impl Into<String>) -> RawTag {
     RawTag { code, value: value.into() }
@@ -394,18 +393,16 @@ fn lookup_action_object(
     ForeignObject { handle, kind: "BLOCKLOOKUPACTION".into(), tags, native_dwg: None }
 }
 
-/// Author an input Linear parameter (graph id 1), a Lookup parameter (graph id 2) and a Lookup
-/// action (graph id 3, `action.input` is the graph id 1 parameter) into block `name`'s
+/// Author an input Linear parameter, a Lookup parameter and a Lookup action into block `name`'s
 /// dynamic-block data, all in one call — see [`LookupParam`]'s own doc comment for why a single
 /// call authors what would otherwise need two separate `BPARAMETER` calls plus one
 /// `BACTIONTOOL` call, and for the single-input/single-output-column scope this build supports.
-/// An error, changing nothing, when the block already has dynamic-block data, `input`'s `base`
-/// and `end` are the same point, `action.rows` is empty, has more than [`MAX_LOOKUP_ROWS`] rows,
-/// or any row has an empty input or output value.
+/// A fresh graph (ids 1, 2, 3) when nothing is authored yet, or appended after whichever pairs
+/// are already there (same rule as [`author_linear_stretch`]). An error, changing nothing, when
+/// the block's own xdict holds dynamic-block-shaped data this build cannot safely read,
+/// `input`'s `base` and `end` are the same point, `action.rows` is empty, has more than
+/// [`MAX_LOOKUP_ROWS`] rows, or any row has an empty input or output value.
 pub fn author_lookup(d: &mut Drawing, name: &str, input: &LinearParam, param: &LookupParam, action: &LookupAction) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if input.base.xy().near(input.end.xy(), 1e-9) {
         return Err("The input parameter's base and end points must not be the same point.".into());
     }
@@ -418,18 +415,28 @@ pub fn author_lookup(d: &mut Drawing, name: &str, input: &LinearParam, param: &L
     if action.rows.iter().any(|(i, o)| i.trim().is_empty() || o.trim().is_empty()) {
         return Err("Every table row needs a non-empty input value and output value.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
+    let (input_node, param_node, action_node) = (node, node + 1, node + 2);
     let input_h = d.new_handle();
     let param_h = d.new_handle();
     let action_h = d.new_handle();
     let members = vec![input_h, param_h, action_h];
     let objects = vec![
-        lookup_input_object(input_h, graph, 1, input),
-        lookup_param_object(param_h, graph, 2, param),
-        lookup_action_object(action_h, graph, 3, 1, 2, param.at, action),
+        lookup_input_object(input_h, graph, input_node, input),
+        lookup_param_object(param_h, graph, param_node, param),
+        lookup_action_object(action_h, graph, action_node, input_node, param_node, param.at, action),
     ];
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
@@ -458,19 +465,53 @@ pub struct VisibilityParam {
     pub states: Vec<VisibilityStateDef>,
 }
 
-/// Why [`author_linear_stretch`] would refuse to author into block `name`, if it would.
-fn refusal(d: &Drawing, name: &str) -> Option<String> {
-    let key = ("BLOCK_RECORD".to_string(), name.trim().to_ascii_uppercase());
-    let has_data = super::dynamic_block(d, name).is_some() || d.foreign.records.get(&key).is_some_and(|x| x.xdict.is_some());
-    has_data.then(|| {
-        format!("\"{name}\" already has dynamic-block data; this build can only author a fresh parameter (and, when it pairs with one, action).")
-    })
+/// Where a new parameter/action pair's objects attach into block `name`: a fresh graph
+/// (nothing authored into it yet, so every graph id in this slice's own numbering starts at 1
+/// as before) or appended into the one already there (one or more pairs already authored, and
+/// currently readable, by any BEDIT session — not necessarily this one; see the module's own
+/// doc comment for when appending actually takes effect, since this editor's own open document
+/// doesn't carry a graph forward from an earlier BSAVE within the SAME still-open session, only
+/// across a BCLOSE/BEDIT reopen), continuing after whichever node ids are already there.
+/// Refuses, changing nothing, when the block's own xdict already holds dynamic-block-shaped
+/// data this build cannot safely read — appending onto it could silently drop or corrupt
+/// something a foreign writer or a damaged file put there that this reader doesn't understand —
+/// the same shape of guard this always had, just no longer refusing the ordinary case of a
+/// second, readable pair.
+enum Target {
+    Fresh,
+    Append { graph: Handle },
 }
 
-fn parameter_object(handle: Handle, owner: Handle, p: &LinearParam) -> ForeignObject {
+/// The `ACAD_EVALUATION_GRAPH` handle block `name`'s own xdict currently points at, the same
+/// lookup [`super::edit::validate_graph_identity`] already re-validates structurally (entry
+/// marker `ACAD_ENHANCEDBLOCK`, one unambiguous 350/360-coded member) — `None` when the block
+/// has no xdict, or dictionary entry, at all.
+fn graph_handle(d: &Drawing, name: &str) -> Option<Handle> {
+    let key = ("BLOCK_RECORD".to_string(), name.trim().to_ascii_uppercase());
+    let xdict = d.foreign.records.get(&key)?.xdict?;
+    let dict = d.foreign.objects.iter().find(|o| o.handle == xdict)?;
+    let (i, _) = dict.tags.iter().enumerate().find(|(_, t)| t.code == 3 && t.value.eq_ignore_ascii_case("ACAD_ENHANCEDBLOCK"))?;
+    let t = dict.tags.get(i + 1).filter(|t| matches!(t.code, 350 | 360))?;
+    Handle::parse_hex(&t.value)
+}
+
+fn author_target(d: &Drawing, name: &str) -> Result<(Target, i32), String> {
+    let key = ("BLOCK_RECORD".to_string(), name.trim().to_ascii_uppercase());
+    if !d.foreign.records.get(&key).is_some_and(|x| x.xdict.is_some()) {
+        return Ok((Target::Fresh, 1));
+    }
+    let m = super::dynamic_block(d, name)
+        .ok_or_else(|| format!("\"{name}\" already has dynamic-block-shaped data this build cannot safely read; refusing to add to it."))?;
+    super::edit::validate_graph_identity(d, name)?;
+    let graph = graph_handle(d, name).ok_or_else(|| "Missing evaluation graph.".to_string())?;
+    let next = m.parameters.iter().map(|p| p.node).chain(m.actions.iter().map(|a| a.node)).max().unwrap_or(0) + 1;
+    Ok((Target::Append { graph }, next))
+}
+
+fn parameter_object(handle: Handle, owner: Handle, node: i32, p: &LinearParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Linear1"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -505,10 +546,10 @@ pub(super) fn value_set_tags(v: &ValueSet) -> Vec<RawTag> {
     tags
 }
 
-fn stretch_object(handle: Handle, owner: Handle, a: &StretchAction) -> ForeignObject {
+fn stretch_object(handle: Handle, owner: Handle, node: i32, param_node: i32, a: &StretchAction) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, ACTION_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, a.name.clone()));
     tags.push(tag(100, "AcDbBlockAction"));
@@ -520,9 +561,9 @@ fn stretch_object(handle: Handle, owner: Handle, a: &StretchAction) -> ForeignOb
     let at = a.frame.iter().fold(Vec2::ZERO, |acc, p| acc + *p) * (1.0 / (a.frame.len().max(1) as f64));
     tags.extend(point_tags(1010, at.to3(0.0)));
     tags.push(tag(100, "AcDbBlockStretchAction"));
-    tags.push(tag(92, PARAM_NODE.to_string()));
+    tags.push(tag(92, param_node.to_string()));
     tags.push(tag(301, "EndXDelta"));
-    tags.push(tag(93, PARAM_NODE.to_string()));
+    tags.push(tag(93, param_node.to_string()));
     tags.push(tag(302, "EndYDelta"));
     tags.push(tag(72, a.frame.len().to_string()));
     for p in &a.frame {
@@ -544,10 +585,10 @@ fn stretch_object(handle: Handle, owner: Handle, a: &StretchAction) -> ForeignOb
 /// connection (94/303) — the "XScale"/"YScale" pair a real XY-paired Scale action also carries
 /// (95/96, 304/305) is left out, since a Linear parameter has only one distance to follow (group
 /// codes checked against a real BLOCKSCALEACTION object, see the module's own doc comment).
-fn scale_object(handle: Handle, owner: Handle, base: Vec3, a: &ScaleAction) -> ForeignObject {
+fn scale_object(handle: Handle, owner: Handle, node: i32, param_node: i32, base: Vec3, a: &ScaleAction) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, ACTION_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, a.name.clone()));
     tags.push(tag(100, "AcDbBlockAction"));
@@ -558,23 +599,23 @@ fn scale_object(handle: Handle, owner: Handle, base: Vec3, a: &ScaleAction) -> F
     }
     tags.extend(point_tags(1010, base));
     tags.push(tag(100, "AcDbBlockActionWithBasePt"));
-    tags.push(tag(92, PARAM_NODE.to_string()));
+    tags.push(tag(92, param_node.to_string()));
     tags.push(tag(301, "UpdatedBaseX"));
-    tags.push(tag(93, PARAM_NODE.to_string()));
+    tags.push(tag(93, param_node.to_string()));
     tags.push(tag(302, "UpdatedBaseY"));
     tags.extend(point_tags(1011, base));
     tags.push(tag(280, "0"));
     tags.extend(point_tags(1012, base));
     tags.push(tag(100, "AcDbBlockScaleAction"));
-    tags.push(tag(94, PARAM_NODE.to_string()));
+    tags.push(tag(94, param_node.to_string()));
     tags.push(tag(303, "Scale"));
     ForeignObject { handle, kind: "BLOCKSCALEACTION".into(), tags, native_dwg: None }
 }
 
-fn point_object(handle: Handle, owner: Handle, p: &PointParam) -> ForeignObject {
+fn point_object(handle: Handle, owner: Handle, node: i32, p: &PointParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Position1"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -590,10 +631,10 @@ fn point_object(handle: Handle, owner: Handle, p: &PointParam) -> ForeignObject 
 
 /// `at` is the action's own glyph location in the Block Editor (not read back into
 /// [`MoveAction`] — the paired Point parameter already carries the position).
-fn move_object(handle: Handle, owner: Handle, at: Vec3, a: &MoveAction) -> ForeignObject {
+fn move_object(handle: Handle, owner: Handle, node: i32, param_node: i32, at: Vec3, a: &MoveAction) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, ACTION_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, a.name.clone()));
     tags.push(tag(100, "AcDbBlockAction"));
@@ -604,9 +645,9 @@ fn move_object(handle: Handle, owner: Handle, at: Vec3, a: &MoveAction) -> Forei
     }
     tags.extend(point_tags(1010, at));
     tags.push(tag(100, "AcDbBlockMoveAction"));
-    tags.push(tag(92, PARAM_NODE.to_string()));
+    tags.push(tag(92, param_node.to_string()));
     tags.push(tag(301, "PosXDelta"));
-    tags.push(tag(93, PARAM_NODE.to_string()));
+    tags.push(tag(93, param_node.to_string()));
     tags.push(tag(302, "PosYDelta"));
     tags.push(tag(140, "1")); // multiplier
     tags.push(tag(141, "0")); // angle offset
@@ -619,10 +660,10 @@ fn move_object(handle: Handle, owner: Handle, at: Vec3, a: &MoveAction) -> Forei
 /// A self-roundtrip does not establish that omitted fields are optional or that these
 /// grip ids and connection names are accepted by other programs; native interoperability
 /// remains unverified.
-fn xy_object(handle: Handle, owner: Handle, p: &XyParam) -> ForeignObject {
+fn xy_object(handle: Handle, owner: Handle, node: i32, p: &XyParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Position1"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -644,10 +685,10 @@ fn xy_object(handle: Handle, owner: Handle, p: &XyParam) -> ForeignObject {
 /// together, no base grip of its own), label and description in `AcDbBlockPolarParameter` —
 /// matching [`rotation_object`]'s own layout, minus a value set (this slice's reader does not
 /// read one for Polar yet, see [`super::ParameterKind::Polar`]'s own doc comment).
-fn polar_object(handle: Handle, owner: Handle, p: &PolarParam) -> ForeignObject {
+fn polar_object(handle: Handle, owner: Handle, node: i32, p: &PolarParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Distance1"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -669,10 +710,10 @@ fn polar_object(handle: Handle, owner: Handle, p: &PolarParam) -> ForeignObject 
 /// its own), `280 0` in `AcDbBlockParameter` (no Properties-palette entry at all — confirmed
 /// real behaviour, see [`super::ParameterKind::Alignment`]'s own doc comment), and no label or
 /// description group codes in `AcDbBlockAlignmentParameter` (a real one carries none).
-fn alignment_object(handle: Handle, owner: Handle, p: &AlignmentParam) -> ForeignObject {
+fn alignment_object(handle: Handle, owner: Handle, node: i32, p: &AlignmentParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Alignment1"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -691,10 +732,10 @@ fn alignment_object(handle: Handle, owner: Handle, p: &AlignmentParam) -> Foreig
 /// rotation parameter has only the one grip that turns the angle, no base grip), label,
 /// description and value-set limits in `AcDbBlockRotationParameter` — matching
 /// [`parameter_object`]'s own layout for the Linear case.
-fn rotation_object(handle: Handle, owner: Handle, p: &RotationParam) -> ForeignObject {
+fn rotation_object(handle: Handle, owner: Handle, node: i32, p: &RotationParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Rotation1"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -717,10 +758,10 @@ fn rotation_object(handle: Handle, owner: Handle, p: &RotationParam) -> ForeignO
 /// comment); the base-point connections (`AcDbBlockActionWithBasePt`'s 92/93/301/302) are written
 /// as unused placeholders pointing at the parameter (CADCraft's own reader does not follow them
 /// yet, but other programs' readers expect the groups to be present).
-fn rotate_object(handle: Handle, owner: Handle, base: Vec3, a: &RotateAction) -> ForeignObject {
+fn rotate_object(handle: Handle, owner: Handle, node: i32, param_node: i32, base: Vec3, a: &RotateAction) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, ACTION_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, a.name.clone()));
     tags.push(tag(100, "AcDbBlockAction"));
@@ -731,15 +772,15 @@ fn rotate_object(handle: Handle, owner: Handle, base: Vec3, a: &RotateAction) ->
     }
     tags.extend(point_tags(1010, base));
     tags.push(tag(100, "AcDbBlockActionWithBasePt"));
-    tags.push(tag(92, PARAM_NODE.to_string()));
+    tags.push(tag(92, param_node.to_string()));
     tags.push(tag(301, "UpdatedBaseX"));
-    tags.push(tag(93, PARAM_NODE.to_string()));
+    tags.push(tag(93, param_node.to_string()));
     tags.push(tag(302, "UpdatedBaseY"));
     tags.extend(point_tags(1011, base));
     tags.push(tag(280, "0"));
     tags.extend(point_tags(1012, base));
     tags.push(tag(100, "AcDbBlockRotationAction"));
-    tags.push(tag(94, PARAM_NODE.to_string()));
+    tags.push(tag(94, param_node.to_string()));
     tags.push(tag(303, "AngleDelta"));
     ForeignObject { handle, kind: "BLOCKROTATEACTION".into(), tags, native_dwg: None }
 }
@@ -749,10 +790,10 @@ fn rotate_object(handle: Handle, owner: Handle, base: Vec3, a: &RotateAction) ->
 /// layout, checked against a real BLOCKFLIPPARAMETER object, see [`super::ParameterKind::Flip`]'s
 /// own doc comment), then `AcDbBlockFlipParameter`'s label/description (305/306) and the base/
 /// flipped state names (307/308).
-fn flip_object(handle: Handle, owner: Handle, p: &FlipParam) -> ForeignObject {
+fn flip_object(handle: Handle, owner: Handle, node: i32, p: &FlipParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Flip1"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -777,10 +818,10 @@ fn flip_object(handle: Handle, owner: Handle, p: &FlipParam) -> ForeignObject {
 /// comment) — this build only reads the first ("Flip") back, but writes all four, since other
 /// programs' readers expect the groups to be present (the same conservative choice `rotate_object`
 /// makes for its own base-point placeholders).
-fn flip_action_object(handle: Handle, owner: Handle, at: Vec3, a: &FlipAction) -> ForeignObject {
+fn flip_action_object(handle: Handle, owner: Handle, node: i32, param_node: i32, at: Vec3, a: &FlipAction) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, ACTION_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, a.name.clone()));
     tags.push(tag(100, "AcDbBlockAction"));
@@ -791,13 +832,13 @@ fn flip_action_object(handle: Handle, owner: Handle, at: Vec3, a: &FlipAction) -
     }
     tags.extend(point_tags(1010, at));
     tags.push(tag(100, "AcDbBlockFlipAction"));
-    tags.push(tag(92, PARAM_NODE.to_string()));
+    tags.push(tag(92, param_node.to_string()));
     tags.push(tag(301, "Flip"));
-    tags.push(tag(93, PARAM_NODE.to_string()));
+    tags.push(tag(93, param_node.to_string()));
     tags.push(tag(302, "UpdatedFlip"));
-    tags.push(tag(94, PARAM_NODE.to_string()));
+    tags.push(tag(94, param_node.to_string()));
     tags.push(tag(303, "UpdatedBase"));
-    tags.push(tag(95, PARAM_NODE.to_string()));
+    tags.push(tag(95, param_node.to_string()));
     tags.push(tag(304, "UpdatedEnd"));
     ForeignObject { handle, kind: "BLOCKFLIPACTION".into(), tags, native_dwg: None }
 }
@@ -805,10 +846,10 @@ fn flip_action_object(handle: Handle, owner: Handle, at: Vec3, a: &FlipAction) -
 /// A grip id is required for every state, even a block with no further authoring (AutoCAD shows
 /// the triangle at this fixed position; which objects it lists comes from [`super::grips`]'s own
 /// `shown`/`choices` logic, not this id).
-fn visibility_object(handle: Handle, owner: Handle, p: &VisibilityParam) -> ForeignObject {
+fn visibility_object(handle: Handle, owner: Handle, node: i32, p: &VisibilityParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Visibility1"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -839,10 +880,10 @@ fn visibility_object(handle: Handle, owner: Handle, p: &VisibilityParam) -> Fore
 /// twice more in `AcDbBlockBasepointParameter` (1011, 1012) — see [`BasePointParam`]'s own doc
 /// comment for why. Grip id `80` (after the `rotate`/`polar`/`flip`/`alignment` ids this module
 /// already uses: `40`, `60`, `50`, `70`) is a CADCraft-internal choice, not a native value.
-fn base_point_object(handle: Handle, owner: Handle, p: &BasePointParam) -> ForeignObject {
+fn base_point_object(handle: Handle, owner: Handle, node: i32, p: &BasePointParam) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, PARAM_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, "Basepoint"));
     tags.push(tag(100, "AcDbBlockParameter"));
@@ -900,14 +941,26 @@ fn finish(d: &mut Drawing, key: (String, String), record_handle: Handle, graph: 
     f.records.entry(key).or_default().xdict = Some(xdict);
 }
 
-/// Author `param` (graph id 1) and, when given, `action` (graph id 2, following the parameter's
-/// end point) into block `name`'s dynamic-block data. An error, changing nothing, when the block
-/// already has dynamic-block data, or `action` is given with an empty selection or fewer than two
-/// frame points.
-pub fn author_linear_stretch(d: &mut Drawing, name: &str, param: &LinearParam, action: Option<&StretchAction>) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
+/// Appends `members` (the new pair's own handles) onto the ALREADY-EXISTING graph `graph`'s own
+/// raw tags — the one place a second (or later) pair's objects differ from a fresh pair's: no
+/// new graph, xdict or block-record pointer is created or touched, since one already exists and
+/// `author_target` has already confirmed it reads cleanly. `objects` (the new parameter's own
+/// object and, when given, its action's) are simply added alongside every object already there.
+fn finish_append(d: &mut Drawing, graph: Handle, objects: Vec<ForeignObject>, members: Vec<Handle>) {
+    let f = std::sync::Arc::make_mut(&mut d.foreign);
+    if let Some(g) = f.objects.iter_mut().find(|o| o.handle == graph) {
+        g.tags.extend(members.iter().map(|m| tag(360, m.hex())));
     }
+    f.objects.extend(objects);
+}
+
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data: a fresh
+/// pair (graph ids 1 and 2) when nothing is authored yet, or appended after whichever pairs
+/// are already there (see [`author_target`]'s own doc comment for exactly when appending
+/// applies). An error, changing nothing, when the block's own xdict holds dynamic-block-shaped
+/// data this build cannot safely read, or `action` is given with an empty selection or fewer
+/// than two frame points.
+pub fn author_linear_stretch(d: &mut Drawing, name: &str, param: &LinearParam, action: Option<&StretchAction>) -> Result<(), String> {
     if let Some(a) = action {
         if a.selection.is_empty() {
             return Err("The Stretch action needs at least one selected object.".into());
@@ -916,100 +969,130 @@ pub fn author_linear_stretch(d: &mut Drawing, name: &str, param: &LinearParam, a
             return Err("The Stretch action needs a frame of at least two points.".into());
         }
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
     let mut members = vec![param_h];
-    let mut objects = vec![parameter_object(param_h, graph, param)];
+    let mut objects = vec![parameter_object(param_h, graph, node, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
-        objects.push(stretch_object(action_h, graph, a));
+        objects.push(stretch_object(action_h, graph, node + 1, node, a));
         members.push(action_h);
     }
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
-/// dynamic-block data, pairing the Linear parameter with a Scale action the same way
-/// [`author_linear_stretch`] pairs it with a Stretch action: an error, changing nothing, when
-/// the block already has dynamic-block data, or `action` has an empty selection.
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data, pairing the
+/// Linear parameter with a Scale action the same way [`author_linear_stretch`] pairs it with a
+/// Stretch action (same fresh-vs-append rule): an error, changing nothing, when the block's own
+/// xdict holds dynamic-block-shaped data this build cannot safely read, or `action` has an empty
+/// selection.
 pub fn author_linear_scale(d: &mut Drawing, name: &str, param: &LinearParam, action: Option<&ScaleAction>) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if let Some(a) = action
         && a.selection.is_empty()
     {
         return Err("The Scale action needs at least one selected object.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
     let mut members = vec![param_h];
-    let mut objects = vec![parameter_object(param_h, graph, param)];
+    let mut objects = vec![parameter_object(param_h, graph, node, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
-        objects.push(scale_object(action_h, graph, param.base, a));
+        objects.push(scale_object(action_h, graph, node + 1, node, param.base, a));
         members.push(action_h);
     }
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
-/// dynamic-block data, pairing a Point parameter with a Move action the same way
-/// [`author_linear_stretch`] pairs a Linear parameter with a Stretch action: an error, changing
-/// nothing, when the block already has dynamic-block data, or `action` has an empty selection.
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data, pairing a
+/// Point parameter with a Move action the same way [`author_linear_stretch`] pairs a Linear
+/// parameter with a Stretch action (same fresh-vs-append rule): an error, changing nothing,
+/// when the block's own xdict holds dynamic-block-shaped data this build cannot safely read, or
+/// `action` has an empty selection.
 pub fn author_point_move(d: &mut Drawing, name: &str, param: &PointParam, action: Option<&MoveAction>) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if let Some(a) = action
         && a.selection.is_empty()
     {
         return Err("The Move action needs at least one selected object.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
     let mut members = vec![param_h];
-    let mut objects = vec![point_object(param_h, graph, param)];
+    let mut objects = vec![point_object(param_h, graph, node, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
-        objects.push(move_object(action_h, graph, param.at, a));
+        objects.push(move_object(action_h, graph, node + 1, node, param.at, a));
         members.push(action_h);
     }
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
-/// dynamic-block data, pairing an XY parameter with a Move action the same way
-/// [`author_point_move`] pairs a Point parameter with one. CADCraft's delta consumer
-/// interprets the reused PosXDelta/PosYDelta connections as endpoint displacement; their
-/// native XY meaning has not been independently verified. Returns an error, changing nothing,
-/// when the block already has dynamic-block data, or `action` has an empty selection.
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data, pairing an
+/// XY parameter with a Move action the same way [`author_point_move`] pairs a Point parameter
+/// with one (same fresh-vs-append rule). CADCraft's delta consumer interprets the reused
+/// PosXDelta/PosYDelta connections as endpoint displacement; their native XY meaning has not
+/// been independently verified. Returns an error, changing nothing, when the block's own xdict
+/// holds dynamic-block-shaped data this build cannot safely read, or `action` has an empty
+/// selection.
 pub fn author_xy_move(d: &mut Drawing, name: &str, param: &XyParam, action: Option<&MoveAction>) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if let Some(a) = action
         && a.selection.is_empty()
     {
         return Err("The Move action needs at least one selected object.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
     let mut members = vec![param_h];
-    let mut objects = vec![xy_object(param_h, graph, param)];
+    let mut objects = vec![xy_object(param_h, graph, node, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
-        objects.push(move_object(action_h, graph, param.base, a));
+        objects.push(move_object(action_h, graph, node + 1, node, param.base, a));
         members.push(action_h);
     }
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
@@ -1020,10 +1103,10 @@ pub fn author_xy_move(d: &mut Drawing, name: &str, param: &XyParam, action: Opti
 /// column spacing). No `AcDbBlockActionWithBasePt` base point: unlike `rotate_object`/
 /// `scale_object`, a real `AcDbBlockArrayAction` doesn't carry one (confirmed from
 /// `BlockArrayAction.cs`'s own field list, see the module's own doc comment).
-fn array_object(handle: Handle, owner: Handle, at: Vec3, a: &ArrayAction) -> ForeignObject {
+fn array_object(handle: Handle, owner: Handle, node: i32, param_node: i32, at: Vec3, a: &ArrayAction) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
-    tags.push(tag(90, ACTION_NODE.to_string()));
+    tags.push(tag(90, node.to_string()));
     tags.push(tag(100, "AcDbBlockElement"));
     tags.push(tag(300, a.name.clone()));
     tags.push(tag(100, "AcDbBlockAction"));
@@ -1034,27 +1117,25 @@ fn array_object(handle: Handle, owner: Handle, at: Vec3, a: &ArrayAction) -> For
     }
     tags.extend(point_tags(1010, at));
     tags.push(tag(100, "AcDbBlockArrayAction"));
-    tags.push(tag(92, PARAM_NODE.to_string()));
+    tags.push(tag(92, param_node.to_string()));
     tags.push(tag(301, "DisplacementX"));
-    tags.push(tag(93, PARAM_NODE.to_string()));
+    tags.push(tag(93, param_node.to_string()));
     tags.push(tag(302, "DisplacementY"));
     tags.push(tag(140, a.row_spacing.to_string()));
     tags.push(tag(141, a.column_spacing.to_string()));
     ForeignObject { handle, kind: "BLOCKARRAYACTION".into(), tags, native_dwg: None }
 }
 
-/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
-/// dynamic-block data, pairing an XY parameter with an Array action: moving its position grip
-/// tiles `action`'s selection in a real 2D grid, `column_spacing`/`row_spacing` apart along the
-/// block's own X/Y axes (see [`super::ActionKind::Array`]'s own doc comment for the disclosed
-/// best-effort connection shape this makes). An error, changing nothing, when the block already
-/// has dynamic-block data, `base` and `end` are the same point, `action` has an empty
-/// selection, its `column_spacing` is not a positive, finite number, or its `row_spacing` is
-/// not a finite, non-negative number.
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data, pairing an
+/// XY parameter with an Array action (same fresh-vs-append rule as [`author_linear_stretch`]):
+/// moving its position grip tiles `action`'s selection in a real 2D grid, `column_spacing`/
+/// `row_spacing` apart along the block's own X/Y axes (see [`super::ActionKind::Array`]'s own
+/// doc comment for the disclosed best-effort connection shape this makes). An error, changing
+/// nothing, when the block's own xdict holds dynamic-block-shaped data this build cannot safely
+/// read, `base` and `end` are the same point, `action` has an empty selection, its
+/// `column_spacing` is not a positive, finite number, or its `row_spacing` is not a finite,
+/// non-negative number.
 pub fn author_xy_array(d: &mut Drawing, name: &str, param: &XyParam, action: Option<&ArrayAction>) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if param.base.xy().near(param.end.xy(), 1e-9) {
         return Err("The XY parameter's base and end points must not be the same point.".into());
     }
@@ -1069,34 +1150,41 @@ pub fn author_xy_array(d: &mut Drawing, name: &str, param: &XyParam, action: Opt
             return Err("The Array action's row spacing must be a finite, non-negative number.".into());
         }
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
     let mut members = vec![param_h];
-    let mut objects = vec![xy_object(param_h, graph, param)];
+    let mut objects = vec![xy_object(param_h, graph, node, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
-        objects.push(array_object(action_h, graph, param.base, a));
+        objects.push(array_object(action_h, graph, node + 1, node, param.base, a));
         members.push(action_h);
     }
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
-/// dynamic-block data, pairing a Polar parameter with a Move action the same way
-/// [`author_xy_move`] pairs an XY parameter with one: CADCraft's own apply code (`dynblock/
-/// apply.rs`'s `comp`/`delta`) reads a Move action's two connections generically off whichever
-/// two-point parameter they name, picking the x or y component of how its `end` point changed —
-/// a Polar parameter's `end` already moves with both its distance and its angle (see
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data, pairing a
+/// Polar parameter with a Move action the same way [`author_xy_move`] pairs an XY parameter
+/// with one (same fresh-vs-append rule): CADCraft's own apply code (`dynblock/apply.rs`'s
+/// `comp`/`delta`) reads a Move action's two connections generically off whichever two-point
+/// parameter they name, picking the x or y component of how its `end` point changed — a Polar
+/// parameter's `end` already moves with both its distance and its angle (see
 /// [`super::drag_grip`]'s own Polar handling), so the same `move_object` connection names
 /// ("PosXDelta"/"PosYDelta") used for Point and XY work here unchanged. An error, changing
-/// nothing, when the block already has dynamic-block data, `base` and `end` are the same point
-/// (a direction is needed), or `action` has an empty selection.
+/// nothing, when the block's own xdict holds dynamic-block-shaped data this build cannot safely
+/// read, `base` and `end` are the same point (a direction is needed), or `action` has an empty
+/// selection.
 pub fn author_polar_move(d: &mut Drawing, name: &str, param: &PolarParam, action: Option<&MoveAction>) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if param.base.xy().near(param.end.xy(), 1e-9) {
         return Err("The Polar parameter's base and end points must not be the same point.".into());
     }
@@ -1105,69 +1193,91 @@ pub fn author_polar_move(d: &mut Drawing, name: &str, param: &PolarParam, action
     {
         return Err("The Move action needs at least one selected object.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
     let mut members = vec![param_h];
-    let mut objects = vec![polar_object(param_h, graph, param)];
+    let mut objects = vec![polar_object(param_h, graph, node, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
-        objects.push(move_object(action_h, graph, param.base, a));
+        objects.push(move_object(action_h, graph, node + 1, node, param.base, a));
         members.push(action_h);
     }
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1, no paired action) into block `name`'s dynamic-block data: named
-/// states that show or hide its controlled objects. An error, changing nothing, when the block
-/// already has dynamic-block data, it controls no objects, or it has fewer than two states (one
-/// state can't be switched to anything else, so it would author dead data).
+/// Author `param` (no paired action) into block `name`'s dynamic-block data: named states that
+/// show or hide its controlled objects. A fresh graph id when nothing is authored yet, or
+/// appended after whichever pairs are already there (same rule as [`author_linear_stretch`]).
+/// An error, changing nothing, when the block's own xdict holds dynamic-block-shaped data this
+/// build cannot safely read, it controls no objects, or it has fewer than two states (one state
+/// can't be switched to anything else, so it would author dead data).
 pub fn author_visibility(d: &mut Drawing, name: &str, param: &VisibilityParam) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if param.controlled.is_empty() {
         return Err("The Visibility parameter needs at least one controlled object.".into());
     }
     if param.states.len() < 2 {
         return Err("The Visibility parameter needs at least two states.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
-    let objects = vec![visibility_object(param_h, graph, param)];
-    finish(d, key, record_handle, graph, objects, vec![param_h]);
+    let objects = vec![visibility_object(param_h, graph, node, param)];
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, vec![param_h]);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, vec![param_h]),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1, no paired action — see [`AlignmentParam`]'s own doc comment)
-/// into block `name`'s dynamic-block data. An error, changing nothing, when the block already
-/// has dynamic-block data, or `base` and `end` are the same point (a direction is needed).
+/// Author `param` (no paired action — see [`AlignmentParam`]'s own doc comment) into block
+/// `name`'s dynamic-block data (same fresh-vs-append rule as [`author_linear_stretch`]). An
+/// error, changing nothing, when the block's own xdict holds dynamic-block-shaped data this
+/// build cannot safely read, or `base` and `end` are the same point (a direction is needed).
 pub fn author_alignment(d: &mut Drawing, name: &str, param: &AlignmentParam) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if param.base.xy().near(param.end.xy(), 1e-9) {
         return Err("The Alignment parameter's base and end points must not be the same point.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
-    let objects = vec![alignment_object(param_h, graph, param)];
-    finish(d, key, record_handle, graph, objects, vec![param_h]);
+    let objects = vec![alignment_object(param_h, graph, node, param)];
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, vec![param_h]);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, vec![param_h]),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
-/// dynamic-block data, pairing a Rotation parameter with a Rotate action the same way
-/// [`author_linear_stretch`] pairs a Linear parameter with a Stretch action: an error, changing
-/// nothing, when the block already has dynamic-block data, `base` and `end` are the same point
-/// (an angle needs a direction), or `action` has an empty selection.
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data, pairing a
+/// Rotation parameter with a Rotate action the same way [`author_linear_stretch`] pairs a
+/// Linear parameter with a Stretch action (same fresh-vs-append rule): an error, changing
+/// nothing, when the block's own xdict holds dynamic-block-shaped data this build cannot safely
+/// read, `base` and `end` are the same point (an angle needs a direction), or `action` has an
+/// empty selection.
 pub fn author_rotation_rotate(d: &mut Drawing, name: &str, param: &RotationParam, action: Option<&RotateAction>) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if param.base.xy().near(param.end.xy(), 1e-9) {
         return Err("The Rotation parameter's base and end points must not be the same point.".into());
     }
@@ -1176,29 +1286,36 @@ pub fn author_rotation_rotate(d: &mut Drawing, name: &str, param: &RotationParam
     {
         return Err("The Rotate action needs at least one selected object.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
     let mut members = vec![param_h];
-    let mut objects = vec![rotation_object(param_h, graph, param)];
+    let mut objects = vec![rotation_object(param_h, graph, node, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
-        objects.push(rotate_object(action_h, graph, param.base, a));
+        objects.push(rotate_object(action_h, graph, node + 1, node, param.base, a));
         members.push(action_h);
     }
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
-/// dynamic-block data, pairing a Flip parameter with a Flip action the same way
-/// [`author_linear_stretch`] pairs a Linear parameter with a Stretch action: an error, changing
-/// nothing, when the block already has dynamic-block data, `base` and `end` are the same point
-/// (a reflection needs a line), or `action` has an empty selection.
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data, pairing a
+/// Flip parameter with a Flip action the same way [`author_linear_stretch`] pairs a Linear
+/// parameter with a Stretch action (same fresh-vs-append rule): an error, changing nothing,
+/// when the block's own xdict holds dynamic-block-shaped data this build cannot safely read,
+/// `base` and `end` are the same point (a reflection needs a line), or `action` has an empty
+/// selection.
 pub fn author_flip_flip(d: &mut Drawing, name: &str, param: &FlipParam, action: Option<&FlipAction>) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
     if param.base.xy().near(param.end.xy(), 1e-9) {
         return Err("The Flip parameter's base and end points must not be the same point.".into());
     }
@@ -1207,32 +1324,48 @@ pub fn author_flip_flip(d: &mut Drawing, name: &str, param: &FlipParam, action: 
     {
         return Err("The Flip action needs at least one selected object.".into());
     }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
     let mut members = vec![param_h];
-    let mut objects = vec![flip_object(param_h, graph, param)];
+    let mut objects = vec![flip_object(param_h, graph, node, param)];
     if let Some(a) = action {
         let action_h = d.new_handle();
-        objects.push(flip_action_object(action_h, graph, (param.base + param.end) * 0.5, a));
+        objects.push(flip_action_object(action_h, graph, node + 1, node, (param.base + param.end) * 0.5, a));
         members.push(action_h);
     }
-    finish(d, key, record_handle, graph, objects, members);
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
     Ok(())
 }
 
-/// Author `param` (graph id 1, no paired action — see [`BasePointParam`]'s own doc comment)
-/// into block `name`'s dynamic-block data. An error, changing nothing, when the block already
-/// has dynamic-block data.
+/// Author `param` (no paired action — see [`BasePointParam`]'s own doc comment) into block
+/// `name`'s dynamic-block data (same fresh-vs-append rule as [`author_linear_stretch`]). An
+/// error, changing nothing, when the block's own xdict holds dynamic-block-shaped data this
+/// build cannot safely read.
 pub fn author_base_point(d: &mut Drawing, name: &str, param: &BasePointParam) -> Result<(), String> {
-    if let Some(why) = refusal(d, name) {
-        return Err(why);
-    }
-    let (record_handle, key) = record_and_key(d, name);
-    let graph = d.new_handle();
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
     let param_h = d.new_handle();
-    let objects = vec![base_point_object(param_h, graph, param)];
-    finish(d, key, record_handle, graph, objects, vec![param_h]);
+    let objects = vec![base_point_object(param_h, graph, node, param)];
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, vec![param_h]);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, vec![param_h]),
+    }
     Ok(())
 }
 
@@ -1265,6 +1398,64 @@ mod tests {
         };
         let r = d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
         (d, h1, h2, r)
+    }
+
+    /// Authoring a SECOND, independent pair into a block that already has one appends it onto
+    /// the existing graph (continuing node ids after it) instead of refusing or replacing it —
+    /// the real multi-parameter/action architecture this module's own doc comment describes.
+    /// Two different kinds (Linear+Stretch, then Point+Move) prove the node-id and
+    /// `finish`/`finish_append` plumbing generalizes, not just one kind calling itself twice.
+    #[test]
+    fn a_second_pair_appends_onto_the_first_instead_of_replacing_it() {
+        let (mut d, h1, h2, _r) = fixture();
+        let linear = LinearParam {
+            base: Vec3::new(0.0, 0.0, 0.0),
+            end: Vec3::new(2.0, 0.0, 0.0),
+            label: "Distance1".into(),
+            description: String::new(),
+            from_midpoint: false,
+            values: ValueSet::default(),
+        };
+        let stretch = StretchAction { selection: vec![h2], frame: vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, 2.0)], name: "Stretch1".into() };
+        author_linear_stretch(&mut d, "B", &linear, Some(&stretch)).unwrap();
+
+        let point = PointParam { at: Vec3::new(5.0, 5.0, 0.0), label: "Position1".into(), description: String::new() };
+        let mv = MoveAction { selection: vec![h1], name: "Move1".into() };
+        author_point_move(&mut d, "B", &point, Some(&mv)).unwrap();
+
+        let m = super::super::dynamic_block(&d, "B").expect("B is still a dynamic block");
+        assert_eq!(m.parameters.len(), 2, "{:?}", m.parameters);
+        assert_eq!(m.actions.len(), 2, "{:?}", m.actions);
+        assert_eq!(m.parameters[0].node, 1);
+        assert_eq!(m.actions[0].node, 2);
+        assert_eq!(m.parameters[1].node, 3);
+        assert_eq!(m.actions[1].node, 4);
+        let super::super::ParameterKind::Point { at, .. } = &m.parameters[1].kind else { panic!("{:?}", m.parameters[1]) };
+        assert_eq!((at.x, at.y), (5.0, 5.0));
+        let super::super::ActionKind::Stretch { .. } = &m.actions[0].kind else { panic!("{:?}", m.actions[0]) };
+    }
+
+    /// A block whose xdict already holds dynamic-block-SHAPED data this build cannot read (here,
+    /// simulated by an `ACAD_ENHANCEDBLOCK` entry pointing at a handle that is not actually an
+    /// `ACAD_EVALUATION_GRAPH`) is refused, not silently appended into or clobbered.
+    #[test]
+    fn unreadable_existing_xdict_data_is_refused_not_appended() {
+        let (mut d, _h1, _h2, _r) = fixture();
+        let key = ("BLOCK_RECORD".to_string(), "B".to_string());
+        let not_a_graph = d.new_handle();
+        let xdict = d.new_handle();
+        let f = std::sync::Arc::make_mut(&mut d.foreign);
+        f.objects.push(ForeignObject {
+            handle: xdict,
+            kind: "DICTIONARY".into(),
+            tags: vec![tag(100, "AcDbDictionary"), tag(3, "ACAD_ENHANCEDBLOCK"), tag(360, not_a_graph.hex())],
+            native_dwg: None,
+        });
+        f.records.entry(key).or_default().xdict = Some(xdict);
+
+        let param = PointParam { at: Vec3::ZERO, label: "Position1".into(), description: String::new() };
+        let err = author_point_move(&mut d, "B", &param, None).unwrap_err();
+        assert!(err.contains("cannot safely read"), "{err}");
     }
 
     #[test]
@@ -1416,7 +1607,7 @@ mod tests {
     }
 
     #[test]
-    fn a_block_that_already_has_dynamic_block_data_refuses_a_second_author_call() {
+    fn a_second_author_call_of_a_different_kind_appends_rather_than_refuses() {
         let (mut d, _h1, h2, _r) = fixture();
         let param = LinearParam {
             base: Vec3::ZERO,
@@ -1429,8 +1620,10 @@ mod tests {
         author_linear_stretch(&mut d, "B", &param, None).unwrap();
         let point = PointParam { at: Vec3::new(2.0, 0.0, 0.0), label: "Position1".into(), description: String::new() };
         let action = MoveAction { selection: vec![h2], name: "Move1".into() };
-        let err = author_point_move(&mut d, "B", &point, Some(&action)).unwrap_err();
-        assert!(err.contains("already has dynamic-block data"), "{err}");
+        author_point_move(&mut d, "B", &point, Some(&action)).unwrap();
+        let m = super::super::dynamic_block(&d, "B").expect("B is still a dynamic block");
+        assert_eq!(m.parameters.len(), 2, "{:?}", m.parameters);
+        assert_eq!(m.actions.len(), 1, "{:?}", m.actions);
     }
 
     #[test]
@@ -1699,7 +1892,7 @@ mod tests {
     }
 
     #[test]
-    fn a_block_with_dynamic_block_data_refuses_authoring_an_alignment_parameter() {
+    fn a_block_with_dynamic_block_data_appends_an_alignment_parameter_rather_than_refusing() {
         let (mut d, _h1, h2, _r) = fixture();
         let param = LinearParam {
             base: Vec3::new(0.0, 0.0, 0.0),
@@ -1711,8 +1904,10 @@ mod tests {
         };
         let action = StretchAction { selection: vec![h2], frame: vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, 2.0)], name: "Stretch1".into() };
         author_linear_stretch(&mut d, "B", &param, Some(&action)).unwrap();
-        let err = author_alignment(&mut d, "B", &AlignmentParam { base: Vec3::ZERO, end: Vec3::new(1.0, 0.0, 0.0) }).unwrap_err();
-        assert!(err.contains("already has dynamic-block data"), "{err}");
+        author_alignment(&mut d, "B", &AlignmentParam { base: Vec3::ZERO, end: Vec3::new(1.0, 0.0, 0.0) }).unwrap();
+        let m = super::super::dynamic_block(&d, "B").expect("B is still a dynamic block");
+        assert_eq!(m.parameters.len(), 2, "{:?}", m.parameters);
+        assert_eq!(m.actions.len(), 1, "{:?}", m.actions);
     }
 
     #[test]
@@ -1763,7 +1958,7 @@ mod tests {
     }
 
     #[test]
-    fn a_block_with_dynamic_block_data_refuses_authoring_a_base_point_parameter() {
+    fn a_block_with_dynamic_block_data_appends_a_base_point_parameter_rather_than_refusing() {
         let (mut d, _h1, h2, _r) = fixture();
         let param = LinearParam {
             base: Vec3::new(0.0, 0.0, 0.0),
@@ -1775,7 +1970,9 @@ mod tests {
         };
         let action = StretchAction { selection: vec![h2], frame: vec![Vec2::new(1.0, -1.0), Vec2::new(3.0, 2.0)], name: "Stretch1".into() };
         author_linear_stretch(&mut d, "B", &param, Some(&action)).unwrap();
-        let err = author_base_point(&mut d, "B", &BasePointParam { at: Vec3::ZERO }).unwrap_err();
-        assert!(err.contains("already has dynamic-block data"), "{err}");
+        author_base_point(&mut d, "B", &BasePointParam { at: Vec3::ZERO }).unwrap();
+        let m = super::super::dynamic_block(&d, "B").expect("B is still a dynamic block");
+        assert_eq!(m.parameters.len(), 2, "{:?}", m.parameters);
+        assert_eq!(m.actions.len(), 1, "{:?}", m.actions);
     }
 }

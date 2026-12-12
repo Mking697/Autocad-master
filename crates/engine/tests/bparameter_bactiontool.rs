@@ -151,6 +151,75 @@ fn bparameter_point_bactiontool_move_bsave_round_trips_through_dxf_and_the_grip_
     assert_eq!((swung.a.x, swung.a.y, swung.b.x, swung.b.y), (5.0, 3.0, 5.0, 4.0), "the swing line moved by the drag");
 }
 
+/// The real multi-parameter/multi-action workflow: author a Linear+Stretch pair, BSAVE/BCLOSE,
+/// then BEDIT the SAME block again and author a second, independent Point+Move pair. The second
+/// BPARAMETER/BACTIONTOOL call reports graph ids continuing after the first pair's (3, 4, not
+/// restarting at 1, 2) and both pairs keep working as independent grips on the one reference —
+/// this is `author_target`'s append path exercised through the real engine commands, not just
+/// `cadcraft-doc`'s own unit tests.
+#[test]
+fn a_second_bedit_session_appends_a_second_parameter_action_pair() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    let r = s.execute("bparameter", &json!({ "type": "linear", "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width" })).unwrap();
+    assert_eq!(r["node"], 1);
+    let r = s
+        .execute(
+            "bactiontool",
+            &json!({ "type": "stretch", "handles": [swing_in_editor.hex()], "frame": [[1.0, -1.0], [3.0, 2.0]], "name": "Stretch1" }),
+        )
+        .unwrap();
+    assert_eq!(r["node"], 2);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // Reopen the SAME block and author a second, independent pair.
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let leaf_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 0.0 && l.b.x == 2.0 && l.a.y == 0.0)).unwrap();
+        l.handle
+    };
+    let r = s.execute("bparameter", &json!({ "type": "point", "at": [0.0, 0.0], "label": "Position1" })).unwrap();
+    assert_eq!(r["node"], 3, "the second pair continues after the first's node ids, not restarting at 1");
+    let r = s.execute("bactiontool", &json!({ "type": "move", "handles": [leaf_in_editor.hex()], "name": "Move1" })).unwrap();
+    assert_eq!(r["node"], 4);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is still a dynamic block");
+    assert_eq!(m.parameters.len(), 2, "{:?}", m.parameters);
+    assert_eq!(m.actions.len(), 2, "{:?}", m.actions);
+
+    // Both pairs still drive independent, working grips on the SAME reference.
+    let g = dynblock::grips(s.doc().unwrap(), reference);
+    let end = g.iter().find(|g| g.part == GripPart::End).expect("the Linear parameter's end grip is shown");
+    assert_eq!((end.at.x, end.at.y), (102.0, 0.0));
+    let at = g.iter().find(|g| g.part == GripPart::At).expect("the Point parameter's own grip is shown");
+    assert_eq!((at.at.x, at.at.y), (100.0, 0.0));
+
+    // Dragging the Linear end grip still stretches only the swing line (the second pair's own
+    // Move action, on the leaf's width line, is untouched by it).
+    let mut doc = s.doc().unwrap().clone();
+    dynblock::drag_grip(&mut doc, reference, end.node, GripPart::End, cadcraft_geom::Vec2::new(105.0, 0.0)).unwrap();
+    let EntityKind::Insert(ins) = &doc.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let swung = swing(&doc, &ins.block);
+    assert_eq!((swung.a.x, swung.a.y, swung.b.x, swung.b.y), (5.0, 0.0, 5.0, 1.0), "the swing line moved by the first pair's own drag");
+
+    // The real proof: the whole appended graph survives a DXF round trip too.
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("the appended dynamic block survives the DXF round trip");
+    assert_eq!(m2.parameters.len(), 2, "{:?}", m2.parameters);
+    assert_eq!(m2.actions.len(), 2, "{:?}", m2.actions);
+}
+
 #[test]
 fn bparameter_xy_move_round_trip_moves_only_selected_geometry_on_both_axes() {
     let (mut s, reference, _) = door_block();

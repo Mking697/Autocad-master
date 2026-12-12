@@ -24,7 +24,7 @@ fn unique_subclass<'a>(object: &'a ForeignObject, marker: &str) -> Result<&'a [R
 
 /// Editing cannot use the import reader's tolerant zero defaults or its partial member list.
 /// Validate every raw member, including standalone grips and opaque members, before admission.
-fn validate_graph_identity(d: &Drawing, block: &str) -> Result<(), String> {
+pub(super) fn validate_graph_identity(d: &Drawing, block: &str) -> Result<(), String> {
     let mut objects = HashMap::new();
     for object in &d.foreign.objects {
         if objects.insert(object.handle, object).is_some() {

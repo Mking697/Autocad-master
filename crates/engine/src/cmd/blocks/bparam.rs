@@ -12,6 +12,22 @@ use cadcraft_doc::dynblock::{
 use cadcraft_geom::Vec2;
 use serde_json::{Value, json};
 
+/// The graph id BPARAMETER's/BACTIONTOOL's own new parameter would get in the block currently
+/// open in the Block Editor: continuing after whichever pairs are already saved there (see
+/// `cadcraft_doc::dynblock::author`'s own fresh-vs-append rule, which this mirrors exactly), or
+/// 1 when nothing is authored yet. The authoring itself doesn't happen until BSAVE (`compose`);
+/// this is purely the id BPARAMETER's/BACTIONTOOL's own JSON response reports back, computed
+/// the same way so it never drifts from what BSAVE will actually write.
+fn next_graph_node(s: &Session) -> i32 {
+    let Ok(st) = s.state() else { return 1 };
+    let Some(be) = &st.block_edit else { return 1 };
+    let record: &str = if be.current { "*Model_Space" } else { be.name.as_str() };
+    let Ok(doc) = s.doc() else { return 1 };
+    cadcraft_doc::dynblock::dynamic_block(doc, record)
+        .map(|m| m.parameters.iter().map(|p| p.node).chain(m.actions.iter().map(|a| a.node)).max().unwrap_or(0) + 1)
+        .unwrap_or(1)
+}
+
 use super::bedit::editing;
 use crate::blockedit::{PendingAction, PendingParam};
 use crate::cmd::curves::handle_value;
@@ -837,10 +853,10 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     be.pending_action = None;
     if is_lookup {
         s.echo("Lookup parameter added; BACTIONTOOL (type \"lookup\") supplies its input parameter and table, BSAVE keeps all three.");
-        return Ok(json!({ "node": 2 }));
+        return Ok(json!({ "node": next_graph_node(s) + 1 }));
     }
     s.echo("Parameter added; BACTIONTOOL pairs an action with it, BSAVE keeps both.");
-    Ok(json!({ "node": 1 }))
+    Ok(json!({ "node": next_graph_node(s) }))
 }
 
 fn edit_existing_action(s: &mut Session, p: &Value) -> Result<Value> {
@@ -952,7 +968,7 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
         let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
         be.pending_action = Some(PendingAction::Lookup(LookupAction { input, rows, unmatched, name }));
         s.echo("Lookup action added; BSAVE writes the input parameter, the Lookup parameter and the action into the block's dynamic-block data.");
-        return Ok(json!({ "node": 3 }));
+        return Ok(json!({ "node": next_graph_node(s) + 2 }));
     }
     let selection = targets(s, p)?;
     if selection.is_empty() {
@@ -1004,5 +1020,5 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
     let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
     be.pending_action = Some(pending);
     s.echo("Action added; BSAVE writes both into the block's dynamic-block data.");
-    Ok(json!({ "node": 2 }))
+    Ok(json!({ "node": next_graph_node(s) + 1 }))
 }
