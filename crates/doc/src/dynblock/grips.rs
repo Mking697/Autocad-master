@@ -110,6 +110,83 @@ fn point<S: serde::Serializer>(p: &Vec2, s: S) -> Result<S::Ok, S::Error> {
     [p.x, p.y].serialize(s)
 }
 
+/// The grips of block `block`'s own saved parameter(s), shown directly on the Block Editor's own
+/// canvas while it is open: no reference, no instance transform, no reference override values —
+/// just the parameter's own stored definition geometry (`shift` subtracted, so they land where
+/// the Block Editor's own re-based model draws: see `BlockEdit::block_objects`'s `-base`
+/// translation). Only the parameter kinds [`super::edited_parameter_fields`]'s own geometry path
+/// can write back (Linear, Rotation, Point, Flip) get a grip here; Visibility, Lookup, Xy, Polar,
+/// Alignment and BasePoint have none yet (this is the first, narrowly-scoped authoring-canvas
+/// slice — see `docs/gaps.md`'s F3 row). A block with no readable graph, or none of these kinds,
+/// returns an empty list rather than an error: the canvas just shows nothing to drag.
+pub fn authoring_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
+    let Some(m) = dynamic_block(d, block) else { return Vec::new() };
+    let mut out = Vec::new();
+    for p in &m.parameters {
+        match &p.kind {
+            ParameterKind::Linear { base, end, label, .. } => {
+                let (b, e) = (*base, *end);
+                let u = e - b;
+                let u = if u.len() > 1e-12 { u * (1.0 / u.len()) } else { Vec3::new(1.0, 0.0, 0.0) };
+                for (part, at, way) in [(GripPart::Base, b, u * -1.0), (GripPart::End, e, u)] {
+                    out.push(DynGrip {
+                        node: p.node,
+                        part,
+                        shape: GripShape::Linear,
+                        at: at.xy() - shift,
+                        dir: way.xy(),
+                        property: label.clone(),
+                        choices: Vec::new(),
+                    });
+                }
+            }
+            ParameterKind::Point { at, label, .. } => {
+                out.push(DynGrip {
+                    node: p.node,
+                    part: GripPart::At,
+                    shape: GripShape::Point,
+                    at: at.xy() - shift,
+                    dir: Vec2::ZERO,
+                    property: label.clone(),
+                    choices: Vec::new(),
+                });
+            }
+            ParameterKind::Rotation { base, end, label, .. } => {
+                let (b, e) = (*base, *end);
+                let u = e - b;
+                let u = if u.len() > 1e-12 { u * (1.0 / u.len()) } else { Vec3::new(1.0, 0.0, 0.0) };
+                out.push(DynGrip {
+                    node: p.node,
+                    part: GripPart::End,
+                    shape: GripShape::Rotation,
+                    at: e.xy() - shift,
+                    dir: u.xy(),
+                    property: label.clone(),
+                    choices: Vec::new(),
+                });
+            }
+            ParameterKind::Flip { base, end, label, .. } => {
+                let mid = (*base + *end) * 0.5;
+                out.push(DynGrip {
+                    node: p.node,
+                    part: GripPart::At,
+                    shape: GripShape::Flip,
+                    at: mid.xy() - shift,
+                    dir: Vec2::ZERO,
+                    property: label.clone(),
+                    choices: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+        if out.len() >= MAX_GRIPS {
+            break;
+        }
+    }
+    out.retain(|g| g.at.is_finite());
+    out
+}
+
 /// The grips of dynamic block reference `insert` (none when it is not one).
 pub fn grips(d: &Drawing, insert: Handle) -> Vec<DynGrip> {
     let Some(r) = reference(d, insert) else { return Vec::new() };

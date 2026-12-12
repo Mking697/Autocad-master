@@ -57,7 +57,7 @@ pub(crate) fn arrow_outline(xf: &Xf, at: cadcraft_engine::geom::Vec2, dir: cadcr
 }
 
 /// The screen outline of grip `g` (size `gs`, half the side of a square grip).
-fn outline(xf: &Xf, g: &DynGrip, gs: f32) -> Vec<Pos2> {
+pub(crate) fn outline(xf: &Xf, g: &DynGrip, gs: f32) -> Vec<Pos2> {
     let c = xf.to_screen(g.at);
     match g.shape {
         GripShape::Linear => arrow_outline(xf, g.at, g.dir, gs),
@@ -92,7 +92,7 @@ fn outline(xf: &Xf, g: &DynGrip, gs: f32) -> Vec<Pos2> {
 }
 
 /// Whether `p` is on grip `g` (its box, a little larger, as for other grips).
-fn hit(xf: &Xf, g: &DynGrip, gs: f32, p: Pos2) -> bool {
+pub(crate) fn hit(xf: &Xf, g: &DynGrip, gs: f32, p: Pos2) -> bool {
     let r = Rect::from_points(&outline(xf, g, gs)).expand(3.0);
     r.contains(p)
 }

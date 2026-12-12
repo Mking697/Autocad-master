@@ -32,7 +32,7 @@ pub use author::{
     author_linear_scale, author_linear_stretch, author_point_move, author_polar_move, author_rotation_rotate, author_visibility, author_xy_array,
     author_xy_move,
 };
-pub use grips::{DynGrip, GripPart, GripShape, grips};
+pub use grips::{DynGrip, GripPart, GripShape, authoring_grips, grips};
 pub use reference::{CustomProperty, Reference, Value, custom_properties, reference};
 
 /// Most objects one evaluation graph is read with.

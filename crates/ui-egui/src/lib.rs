@@ -12,6 +12,7 @@ pub mod aliasdlg;
 pub mod animation;
 pub mod autosave;
 pub mod bedit;
+pub mod bedit_grips;
 pub mod canvas;
 pub mod capture;
 pub mod chrome;
