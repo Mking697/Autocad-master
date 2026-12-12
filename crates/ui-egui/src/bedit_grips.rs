@@ -18,9 +18,11 @@
 //! `bparameter_existing.rs` test fixtures' own close+reopen). A grip shows, and drags, for any
 //! parameter the editor's current `state().doc` can already read a saved graph node for. Linear,
 //! Rotation, Point, Flip, Xy, Polar, Lookup, BasePoint and Visibility parameters get a grip (the
-//! kinds `authoring_grips`/`edited_parameter_fields` support); only Alignment, and every action
-//! type, still have none; paired actions (a Stretch frame…) are not drawn or editable through
-//! this slice either, only the parameter's own grip.
+//! kinds `authoring_grips`/`edited_parameter_fields` support); only Alignment has none. A saved
+//! Rotate/Scale action's own base/pivot point gets a grip too (`authoring_action_grips`,
+//! committed through BACTIONTOOL's existing-node `{node, base}` form,
+//! `edited_action_fields` underneath); other action fields (a Stretch frame, selection…) are
+//! not drawn or editable through this slice either, only each kind's own one point/pivot grip.
 
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
 use serde_json::json;
@@ -30,16 +32,19 @@ use crate::canvas::Xf;
 use crate::dyngrips::{hit, outline};
 use crate::theme::Tokens;
 use cadcraft_engine::blockedit::CURRENT_DRAWING;
-use cadcraft_engine::doc::dynblock::{DynGrip, GripPart, authoring_grips};
+use cadcraft_engine::doc::dynblock::{DynGrip, GripPart, authoring_action_grips, authoring_grips, dynamic_block};
 use cadcraft_engine::geom::Vec2;
 
-/// A Block Editor grip being dragged: which parameter/part, where it started (editor-space, for
-/// the rubber band), and the shift (block-space minus editor-space) to add back when writing the
-/// final point to the engine (the backend works in the block's own raw, unshifted coordinates).
+/// A Block Editor grip being dragged: which parameter/action node+part, whether it's an action
+/// (routes the commit through BACTIONTOOL instead of BPARAMETER), where it started
+/// (editor-space, for the rubber band), and the shift (block-space minus editor-space) to add
+/// back when writing the final point to the engine (the backend works in the block's own raw,
+/// unshifted coordinates).
 #[derive(Clone, Debug)]
 pub(crate) struct Drag {
     node: i32,
     part: GripPart,
+    is_action: bool,
     from: Vec2,
     shift: Vec2,
 }
@@ -58,12 +63,15 @@ fn block_and_shift(app: &CadApp) -> Option<(String, Vec2)> {
     }
 }
 
-/// The Block Editor's own authored-parameter grips, in the editor's own (re-based) coordinates —
-/// empty when the Block Editor is not open, or the block has no readable dynamic-block graph.
+/// The Block Editor's own authored-parameter and saved-action grips, in the editor's own
+/// (re-based) coordinates — empty when the Block Editor is not open, or the block has no
+/// readable dynamic-block graph.
 pub(crate) fn of_editor(app: &CadApp) -> Vec<DynGrip> {
     let Some((block, shift)) = block_and_shift(app) else { return Vec::new() };
     let Ok(st) = app.session.state() else { return Vec::new() };
-    authoring_grips(&st.doc, &block, shift)
+    let mut out = authoring_grips(&st.doc, &block, shift);
+    out.extend(authoring_action_grips(&st.doc, &block, shift));
+    out
 }
 
 /// Draw the Block Editor's own grips; the one under the cursor warm, the one being dragged hot
@@ -110,16 +118,22 @@ pub(crate) fn dragging(app: &CadApp) -> bool {
 }
 
 /// A press on grip `g`: start tracking the drag (no engine call yet; it commits on release).
+/// Looks up whether `g.node` belongs to an action (vs. a parameter) in the current graph, so
+/// `finish` knows which command to route the commit through.
 pub(crate) fn start(app: &mut CadApp, g: DynGrip) {
-    let Some((_, shift)) = block_and_shift(app) else { return };
-    app.canvas.bedit_grip_drag = Some(Drag { node: g.node, part: g.part, from: g.at, shift });
+    let Some((block, shift)) = block_and_shift(app) else { return };
+    let is_action =
+        app.session.state().ok().and_then(|st| dynamic_block(&st.doc, &block)).is_some_and(|m| m.actions.iter().any(|a| a.node == g.node));
+    app.canvas.bedit_grip_drag = Some(Drag { node: g.node, part: g.part, is_action, from: g.at, shift });
 }
 
 /// Release: commit the drag by editing the saved parameter's own geometry through BPARAMETER's
-/// existing-node form (`edited_parameter_fields` underneath), converting the released editor-
-/// space point back to the block's own raw coordinates first (`+ shift`). A no-op if no drag was
-/// in progress; any engine refusal (a concurrent edit dropped the node, a pending authoring
-/// session blocking it, …) is reported, never panicked on.
+/// existing-node form (`edited_parameter_fields` underneath), or a saved Rotate/Scale action's
+/// own base point through BACTIONTOOL's existing-node form (`edited_action_fields` underneath)
+/// when `drag.is_action`, converting the released editor-space point back to the block's own
+/// raw coordinates first (`+ shift`). A no-op if no drag was in progress; any engine refusal (a
+/// concurrent edit dropped the node, a pending authoring session blocking it, …) is reported,
+/// never panicked on.
 pub(crate) fn finish(app: &mut CadApp, to: Option<Vec2>) {
     let Some(drag) = app.canvas.bedit_grip_drag.take() else { return };
     let Some(to) = to else { return };
@@ -127,7 +141,8 @@ pub(crate) fn finish(app: &mut CadApp, to: Option<Vec2>) {
     let mut params = serde_json::Map::new();
     params.insert("node".to_string(), json!(drag.node));
     params.insert(drag.part.name().to_string(), json!([point.x, point.y, 0.0]));
-    if let Err(e) = app.run("bparameter", serde_json::Value::Object(params)) {
+    let command = if drag.is_action { "bactiontool" } else { "bparameter" };
+    if let Err(e) = app.run(command, serde_json::Value::Object(params)) {
         app.session.echo(e);
     }
 }
@@ -320,5 +335,36 @@ mod tests {
         finish(&mut app, Some(Vec2::new(3.0, 8.0)));
         let moved = of_editor(&app).into_iter().find(|g| g.part == GripPart::At).unwrap();
         assert_eq!((moved.at.x, moved.at.y), (3.0, 8.0));
+    }
+
+    /// A saved Scale action's own fixed base point gets a draggable grip too, committed through
+    /// BACTIONTOOL (not BPARAMETER) — the paired Linear parameter gets its own two grips
+    /// alongside it, unrelated to this test.
+    #[test]
+    fn scale_action_gets_one_draggable_base_grip_routed_through_bactiontool() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let line = app.run("line", j!({"points": [[0.0, 0.0], [2.0, 0.0]]})).unwrap();
+        let h = line["handles"][0].as_str().unwrap().to_string();
+        app.run("block", j!({"name": "B", "base": [0.0, 0.0], "handles": line["handles"], "keep": "retain"})).unwrap();
+        app.run("bedit", j!({"name": "B"})).unwrap();
+        app.run("bparameter", j!({"type": "linear", "base": [0.0, 0.0], "end": [2.0, 0.0]})).unwrap();
+        app.run("bactiontool", j!({"type": "scale", "handles": [h]})).unwrap();
+        app.run("bsave", j!({})).unwrap();
+        app.run("bclose", j!({"save": true})).unwrap();
+        app.run("bedit", j!({"name": "B"})).unwrap();
+        let grips = of_editor(&app);
+        // The Linear parameter's own base+end grips (2) plus the Scale action's own base grip.
+        assert_eq!(grips.len(), 3, "{grips:?}");
+        let g = grips.iter().find(|g| g.part == GripPart::Base && g.property.is_empty()).cloned().unwrap();
+        assert_eq!((g.at.x, g.at.y), (0.0, 0.0));
+        start(&mut app, g);
+        assert!(dragging(&app));
+        finish(&mut app, Some(Vec2::new(4.0, 5.0)));
+        assert!(!dragging(&app));
+        let moved = of_editor(&app).into_iter().find(|g| g.part == GripPart::Base && g.property.is_empty()).unwrap();
+        assert_eq!((moved.at.x, moved.at.y), (4.0, 5.0));
+        // The paired Linear parameter's own base is untouched by the action's own edit.
+        let param_base = of_editor(&app).into_iter().find(|g| g.part == GripPart::Base && !g.property.is_empty()).unwrap();
+        assert_eq!((param_base.at.x, param_base.at.y), (0.0, 0.0));
     }
 }

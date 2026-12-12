@@ -264,6 +264,41 @@ pub fn authoring_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
     out
 }
 
+/// A saved Rotate/Scale action's own fixed base/pivot point, as a draggable grip on the Block
+/// Editor canvas — the same existing-node edit `edited_action_fields` already supports via
+/// BACTIONTOOL's `{node, base}` form (Properties-palette "Base point" editing in a real Block
+/// Editor), just not yet reachable from the canvas before this. No real AutoCAD reference-side
+/// grip exists for an action's own base point to mirror (actions aren't shown as a reference's
+/// own grips at all — only parameters are; see `grips()`'s own module doc comment) — this
+/// shape is original UI, not a DXF/DWG-derived one, so no clean-room citation applies here.
+/// PolarStretch also carries a `base` but `edited_action_fields` deliberately excludes it (its
+/// own doc comment: "Base edits admit only Rotate and Scale actions"), so this mirrors that
+/// scope exactly rather than drawing a grip the backend would then refuse to move.
+pub fn authoring_action_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
+    let Some(m) = dynamic_block(d, block) else { return Vec::new() };
+    let mut out = Vec::new();
+    for a in &m.actions {
+        let base = match &a.kind {
+            super::ActionKind::Rotate { base } | super::ActionKind::Scale { base } => *base,
+            _ => continue,
+        };
+        out.push(DynGrip {
+            node: a.node,
+            part: GripPart::Base,
+            shape: GripShape::Point,
+            at: base.xy() - shift,
+            dir: Vec2::ZERO,
+            property: String::new(),
+            choices: Vec::new(),
+        });
+        if out.len() >= MAX_GRIPS {
+            break;
+        }
+    }
+    out.retain(|g| g.at.is_finite());
+    out
+}
+
 /// The grips of dynamic block reference `insert` (none when it is not one).
 pub fn grips(d: &Drawing, insert: Handle) -> Vec<DynGrip> {
     let Some(r) = reference(d, insert) else { return Vec::new() };
