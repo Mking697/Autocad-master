@@ -177,6 +177,35 @@ pub fn authoring_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
                     choices: Vec::new(),
                 });
             }
+            ParameterKind::Xy { end, label, .. } => {
+                // Same single-square grip shape `grips()` draws for a reference's own Xy grip
+                // (one square at the current x/y position, not two separate distance grips).
+                out.push(DynGrip {
+                    node: p.node,
+                    part: GripPart::End,
+                    shape: GripShape::Point,
+                    at: end.xy() - shift,
+                    dir: Vec2::ZERO,
+                    property: label.clone(),
+                    choices: Vec::new(),
+                });
+            }
+            ParameterKind::Polar { base, end, label, .. } => {
+                // Same single-arrow grip shape `grips()` draws for a reference's own Polar
+                // grip: dragging it changes distance and angle together.
+                let (b, e) = (*base, *end);
+                let u = e - b;
+                let u = if u.len() > 1e-12 { u * (1.0 / u.len()) } else { Vec3::new(1.0, 0.0, 0.0) };
+                out.push(DynGrip {
+                    node: p.node,
+                    part: GripPart::End,
+                    shape: GripShape::Linear,
+                    at: e.xy() - shift,
+                    dir: u.xy(),
+                    property: label.clone(),
+                    choices: Vec::new(),
+                });
+            }
             _ => {}
         }
         if out.len() >= MAX_GRIPS {

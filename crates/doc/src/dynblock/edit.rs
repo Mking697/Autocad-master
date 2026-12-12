@@ -185,7 +185,9 @@ fn apply_metadata(
         ParameterKind::Rotation { .. } => ("AcDbBlockRotationParameter", 305, 306),
         ParameterKind::Point { .. } => ("AcDbBlockPointParameter", 303, 304),
         ParameterKind::Flip { .. } => ("AcDbBlockFlipParameter", 305, 306),
-        _ => return Err("Metadata editing is available for Linear, Rotation, Point and Flip parameters only.".into()),
+        ParameterKind::Xy { .. } => ("AcDbBlockXYParameter", 305, 306),
+        ParameterKind::Polar { .. } => ("AcDbBlockPolarParameter", 305, 306),
+        _ => return Err("Metadata editing is available for Linear, Rotation, Point, Flip, Xy and Polar parameters only.".into()),
     };
     let (start, end) = subclass_bounds(object, subclass)?;
     if let Some(label) = label {
@@ -198,9 +200,10 @@ fn apply_metadata(
 }
 
 /// Prepare an edit to a saved parameter's own definition geometry (`base`/`end` for Linear,
-/// Rotation and Flip; `at` for Point) — the same change dragging the parameter's grip inside a
-/// real Block Editor makes, not a reference's own recorded override value (a separate XRECORD
-/// elsewhere, untouched here). Same no-regeneration guarantee as [`apply_metadata`].
+/// Rotation, Flip, Xy and Polar; `at` for Point) — the same change dragging the parameter's
+/// grip inside a real Block Editor makes, not a reference's own recorded override value (a
+/// separate XRECORD elsewhere, untouched here). Same no-regeneration guarantee as
+/// [`apply_metadata`].
 fn apply_geometry(
     parameter: &super::Parameter,
     object: &mut ForeignObject,
@@ -211,10 +214,17 @@ fn apply_geometry(
     if [base, end, at].into_iter().flatten().any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()) {
         return Err("Geometry must be finite.".into());
     }
-    let two_point = matches!(parameter.kind, ParameterKind::Linear { .. } | ParameterKind::Rotation { .. } | ParameterKind::Flip { .. });
+    let two_point = matches!(
+        parameter.kind,
+        ParameterKind::Linear { .. }
+            | ParameterKind::Rotation { .. }
+            | ParameterKind::Flip { .. }
+            | ParameterKind::Xy { .. }
+            | ParameterKind::Polar { .. }
+    );
     let one_point = matches!(parameter.kind, ParameterKind::Point { .. });
     if !two_point && !one_point {
-        return Err("Geometry editing is available for Linear, Rotation, Point and Flip parameters only.".into());
+        return Err("Geometry editing is available for Linear, Rotation, Point, Flip, Xy and Polar parameters only.".into());
     }
     if at.is_some() && !one_point {
         return Err("`at` only applies to a Point parameter.".into());
@@ -242,9 +252,11 @@ fn apply_geometry(
     }
     if two_point {
         let (existing_base, existing_end) = match &parameter.kind {
-            ParameterKind::Linear { base, end, .. } | ParameterKind::Rotation { base, end, .. } | ParameterKind::Flip { base, end, .. } => {
-                (*base, *end)
-            }
+            ParameterKind::Linear { base, end, .. }
+            | ParameterKind::Rotation { base, end, .. }
+            | ParameterKind::Flip { base, end, .. }
+            | ParameterKind::Xy { base, end, .. }
+            | ParameterKind::Polar { base, end, .. } => (*base, *end),
             _ => (Vec3::ZERO, Vec3::ZERO),
         };
         let b = base.unwrap_or(existing_base);

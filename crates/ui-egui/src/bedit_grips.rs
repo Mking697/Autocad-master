@@ -16,8 +16,8 @@
 //! "edit a graph already saved before this session, or closed and reopened since" precondition
 //! `crates/engine/src/cmd/blocks/bparam.rs`'s `edit_existing_parameter` already has (see its
 //! `bparameter_existing.rs` test fixtures' own close+reopen). A grip shows, and drags, for any
-//! parameter the editor's current `state().doc` can already read a saved graph node for. Only
-//! Linear, Rotation, Point and Flip parameters get a grip (the kinds `authoring_grips`/
+//! parameter the editor's current `state().doc` can already read a saved graph node for. Linear,
+//! Rotation, Point, Flip, Xy and Polar parameters get a grip (the kinds `authoring_grips`/
 //! `edited_parameter_fields` support); paired actions (a Stretch frame…) are not drawn or
 //! editable through this slice, only the parameter's own grip.
 
@@ -210,5 +210,39 @@ mod tests {
         let grips = of_editor(&app);
         let moved = grips.iter().find(|g| g.part == GripPart::End).unwrap();
         assert_eq!((moved.at.x, moved.at.y), (5.0, 0.0), "unchanged");
+    }
+
+    /// Open the Block Editor on a fresh block "B" and author+save one parameter of `kind`
+    /// ("xy" or "polar") through the real BPARAMETER/BSAVE commands, mirroring
+    /// `harness_with_linear` above.
+    fn harness_with(kind: &str) -> CadApp {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.run("bedit", j!({"name": "B", "create": true})).unwrap();
+        app.run("bparameter", j!({"type": kind, "base": [0.0, 0.0], "end": [5.0, 0.0]})).unwrap();
+        app.run("bsave", j!({})).unwrap();
+        app.run("bclose", j!({"save": true})).unwrap();
+        app.run("bedit", j!({"name": "B"})).unwrap();
+        app
+    }
+
+    /// Xy and Polar parameters each get exactly one draggable grip on the Block Editor canvas
+    /// too, and dragging it edits the saved parameter's own `end` geometry — the same backend
+    /// path Linear/Rotation/Point/Flip already exercised, newly extended to these two kinds.
+    #[test]
+    fn xy_and_polar_parameters_get_one_draggable_grip_each() {
+        for kind in ["xy", "polar"] {
+            let mut app = harness_with(kind);
+            let grips = of_editor(&app);
+            assert_eq!(grips.len(), 1, "{kind}: {grips:?}");
+            let g = grips[0].clone();
+            assert_eq!(g.part, GripPart::End, "{kind}");
+            assert_eq!((g.at.x, g.at.y), (5.0, 0.0), "{kind}");
+            start(&mut app, g);
+            assert!(dragging(&app), "{kind}");
+            finish(&mut app, Some(Vec2::new(8.0, 3.0)));
+            assert!(!dragging(&app), "{kind}");
+            let moved = of_editor(&app).into_iter().find(|g| g.part == GripPart::End).unwrap();
+            assert_eq!((moved.at.x, moved.at.y), (8.0, 3.0), "{kind}");
+        }
     }
 }

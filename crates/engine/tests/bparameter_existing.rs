@@ -23,6 +23,7 @@ fn editor_for(kind: &str) -> Session {
         "rotation" => "rotate",
         "point" => "move",
         "flip" => "flip",
+        "xy" | "polar" => "move",
         _ => panic!("fixture kind"),
     };
     s.execute("bactiontool", &json!({"type": action, "handles": [selected.hex()]})).unwrap();
@@ -44,7 +45,7 @@ fn editor_for(kind: &str) -> Session {
 
 #[test]
 fn saved_parameter_geometry_refuses_unreadable_coordinate_order() {
-    for kind in ["linear", "rotation", "point", "flip"] {
+    for kind in ["linear", "rotation", "point", "flip", "xy", "polar"] {
         for damage in ["reordered XY", "nonadjacent Z", "end before base"] {
             if kind == "point" && damage == "end before base" {
                 continue;
@@ -134,7 +135,7 @@ fn metadata_edit_is_undoable_and_discard_keeps_the_host_graph() {
 
 #[test]
 fn all_supported_metadata_types_keep_connections_and_allow_description_only_edits() {
-    for kind in ["linear", "rotation", "point", "flip"] {
+    for kind in ["linear", "rotation", "point", "flip", "xy", "polar"] {
         let mut s = editor_for(kind);
         let before = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap();
         s.execute("bparameter", &json!({"node": 1, "description": "Revised"})).unwrap();
@@ -149,7 +150,9 @@ fn all_supported_metadata_types_keep_connections_and_allow_description_only_edit
             ParameterKind::Linear { description, .. }
             | ParameterKind::Rotation { description, .. }
             | ParameterKind::Point { description, .. }
-            | ParameterKind::Flip { description, .. } => description,
+            | ParameterKind::Flip { description, .. }
+            | ParameterKind::Xy { description, .. }
+            | ParameterKind::Polar { description, .. } => description,
             _ => panic!("fixture kind"),
         };
         assert_eq!(description, "Revised", "{kind}");
@@ -253,7 +256,7 @@ fn existing_parameter_geometry_edit_preserves_raw_graph_and_moves_the_live_actio
 
 #[test]
 fn geometry_edit_on_all_supported_kinds_and_combined_metadata_edit_round_trips() {
-    for kind in ["linear", "rotation", "point", "flip"] {
+    for kind in ["linear", "rotation", "point", "flip", "xy", "polar"] {
         let mut s = editor_for(kind);
         let request = if kind == "point" {
             json!({"node": 1, "at": [1, 1], "label": "Moved"})
@@ -266,9 +269,11 @@ fn geometry_edit_on_all_supported_kinds_and_combined_metadata_edit_round_trips()
         let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
         let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
         let (label, point) = match &graph.parameters[0].kind {
-            ParameterKind::Linear { label, end, .. } | ParameterKind::Rotation { label, end, .. } | ParameterKind::Flip { label, end, .. } => {
-                (label, *end)
-            }
+            ParameterKind::Linear { label, end, .. }
+            | ParameterKind::Rotation { label, end, .. }
+            | ParameterKind::Flip { label, end, .. }
+            | ParameterKind::Xy { label, end, .. }
+            | ParameterKind::Polar { label, end, .. } => (label, *end),
             ParameterKind::Point { label, at, .. } => (label, *at),
             _ => panic!("fixture kind"),
         };
