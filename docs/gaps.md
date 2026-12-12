@@ -47,6 +47,57 @@ This supersedes `plan/2d-full-parity-plan.md`'s 2D-only scope (that file's conte
 into phases 1–2 above). Pick the top open item in the CURRENT phase before moving to a later
 phase's easier item.
 
+### A narrower goal: "2D production parity" (set 2026-12-12)
+
+The user's immediate, narrower target is phases **1–2 only** — exact AutoCAD 2D drafting/
+annotation/layout/plotting/DWG-exchange parity, so CADCraft is usable for real 2D production
+drafting. Phases 3–6 (3D kernel, ecosystem/AutoLISP depth, localization, AI features) don't block
+this goal and are explicitly **deferred**, not abandoned — the owner's phase 1-8 order above still
+applies when/if the broader 100% target is resumed.
+
+This maps directly onto `target-app-parity.md`'s **mainstream practitioner** calibration (the
+audience number already scoped to exactly this: draw/modify/dimension/blocks/layers/plot/exchange,
+excluding 3D/AutoLISP/cloud/Sheet-Set/hardware/localization) — re-audited 2026-12-12 at **≈36%**,
+≈440–690 agent-hours remaining to ~95% (≈70% parallelises across 4–6 agents → ≈115–180 h elapsed).
+Breakdown by what's left, cheapest/most-blocking first:
+
+1. **Finish closing the alpha gate** (≈30–55 h left): F3's remaining dynamic-block depth (Array's
+   real 2D grid vs. the current disclosed 1D-repeat simplification; multiple parameters/actions
+   per block; the rest of the draggable Block Editor canvas UI — new-parameter authoring, action
+   editing, grips for Visibility/Lookup/Xy/Polar/Alignment/BasePoint); F14's remaining Plot dialog
+   depth beyond Scale/Preview/PUBLISH; precision input's last stubbed keywords (OFFSET Erase/
+   Layer/Multiple, ROTATE Reference, TRIM/EXTEND standard-mode options not yet covered by the
+   Shift-swap landed 2026-12-12).
+2. **Exact 2D geometry** (≈55–90 h, correctness-critical, each needs its own dedicated session per
+   `docs/gaps.md`'s Top-10 #3 entry): ellipse∩ellipse and ellipse∩spline/spline∩spline exact
+   intersection (currently tessellated chord approximations); ellipse/spline OFFSET as a real
+   curve, not a tessellated polyline. Line∩ellipse is already exact (closed 2026-11-24).
+3. **Annotation depth** (≈60–90 h): DimStyle's remaining 11 colour/block/linetype/lineweight
+   pickers and 7-tab layout; MTEXT in-place editing + FIELD; MLEADER collection block model +
+   `blockAttribs` key/value UI; a Geometric Tolerance dialog; table formulas as real FIELD objects.
+4. **Hatch, arrays, attributes depth** (≈25–40 h): ARRAYPATH associativity, ARRAYEDIT item
+   deletion/key points (array grip editing itself landed 2026-12-12); MPOLYGON creation/edit;
+   pattern-library breadth (23/~85 today).
+5. **File-exchange depth for 2D files specifically** (≈100–160 h + owner): whole custom-class DWG
+   entities (acadrust gap), a real licensed DWG/DXF corpus and an actual AutoCAD black-box
+   comparison (needs the owner's files + AutoCAD access — can't be scheduled in agent-hours
+   alone), SHX font metrics wired into real text rendering (the reader already exists, unwired),
+   multileader DWG overrides, pre-R13/PDF import exchange paths.
+6. **UI/UX and stability polish for daily 2D use** (≈45–70 h): `.dxf`-from-Finder open (#158),
+   named profile import/export, a full command smoke-test sweep (S5), remaining precision-input
+   discoverability gaps (no context menus, rejected selection keywords W/C/F/WP/CP).
+
+**Time estimate, plainly**: ≈440–690 agent-hours of actual implementation+verification work,
+≈115–180 h of that elapsed if several bounded slices run in parallel per session (this file's own
+history shows 1–4 slices landing per session, each needing its own fmt/clippy/full-test/merge
+gate — not a number than can be rushed without the gate, since a skipped gate is exactly how past
+sessions caught real regressions). At the pace of real sessions logged in `plan/STATUS.md` to
+date, that is realistically **several weeks to a few months of active session time**, not a fixed
+calendar date — there is no shortcut around running the actual gate on every slice. Items 2 and 5
+are the ones most likely to blow past their estimate (correctness-risk and owner-dependency
+respectively); everything else is bounded, incremental, and safe to parallelize.
+
+
 ## F13 active update — 2026-12-07c (HATCHEDIT recreates region boundaries)
 
 `-HATCHEDIT`/`HATCHEDIT`'s `recreate: "region"` previously refused outright ("region boundaries
