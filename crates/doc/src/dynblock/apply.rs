@@ -24,11 +24,11 @@ use crate::{Block, Drawing, Entity, EntityKind, Handle, RawTag};
 const ETAG: &str = "AcDbBlockRepETag";
 /// Xdata application naming an anonymous block's dynamic block.
 const BTAG: &str = "AcDbBlockRepBTag";
-/// Most copies one Array action generates for one selected object (`ActionKind::Array`'s own 1D
-/// repeat): bounds the memory a hostile/huge connected-parameter displacement could otherwise
-/// make this eagerly-materialized anonymous block allocate (CWE-400), unlike the much larger
-/// [`cadcraft_doc::array::MAX_ARRAY_ITEMS`] an *associative* array's lazily-evaluated items can
-/// afford.
+/// Most copies one Array action generates for one selected object: bounds the memory a
+/// hostile/huge connected-parameter displacement (or an extreme column/row count) could
+/// otherwise make this eagerly-materialized anonymous block allocate (CWE-400), unlike the much
+/// larger [`cadcraft_doc::array::MAX_ARRAY_ITEMS`] an *associative* array's lazily-evaluated
+/// items can afford. Applies to the total grid (columns × rows), not each axis independently.
 const MAX_ARRAY_ACTION_COPIES: usize = 1000;
 
 fn tag(code: i32, value: impl Into<String>) -> RawTag {
@@ -599,9 +599,10 @@ fn apply(
     let mut rotations: HashMap<Handle, Vec<(Vec2, f64)>> = HashMap::new();
     let mut flips: HashMap<Handle, Vec<(Vec2, Vec2)>> = HashMap::new();
     let mut scales: HashMap<Handle, Vec<(Vec2, f64, f64)>> = HashMap::new();
-    // Array action: (direction, spacing, count) of extra copies to make for each selected
-    // object's own already-moved/rotated/scaled copy, once `b.entities` is built below.
-    let mut array_copies: HashMap<Handle, (Vec2, f64, usize)> = HashMap::new();
+    // Array action: (column step vector, column count, row step vector, row count) of the 2D
+    // grid to make for each selected object's own already-moved/rotated/scaled copy, once
+    // `b.entities` is built below.
+    let mut array_copies: HashMap<Handle, (Vec2, usize, Vec2, usize)> = HashMap::new();
     let param_of: HashMap<Handle, i32> = m.parameters.iter().map(|p| (p.handle, p.node)).collect();
     for a in &m.actions {
         let changed: Vec<&(i32, String)> = a.connections.iter().filter(|(n, _)| set.contains_key(n)).collect();
@@ -747,41 +748,53 @@ fn apply(
             }
             continue;
         }
-        if let ActionKind::Array { column_spacing, .. } = &a.kind {
-            // 1D repeat: the two connections give the connected parameter's own position
-            // change (x, y) — the same `comp`/`delta` reading the generic Stretch/Move arm
-            // below uses for its own two connections, just re-purposed here into a repeat
-            // direction and distance instead of a single translation (see `ActionKind::Array`'s
-            // own doc comment for the disclosed 1D simplification).
+        if let ActionKind::Array { column_spacing, row_offset } = &a.kind {
+            // Real 2D grid: the two connections give the connected parameter's own X/Y
+            // position change independently (DisplacementX/DisplacementY — the same `comp`
+            // reading the generic Stretch/Move arm below uses for its own two connections),
+            // each driving its own whole-count tile along the block's own fixed X/Y axes (see
+            // `ActionKind::Array`'s own doc comment). `row_offset == 0.0` keeps the grid one
+            // row tall regardless of Y displacement — the shape every array authored before
+            // `row_offset` became authorable still has.
             let comp = |i: usize| {
                 a.connections.get(i).map_or(0.0, |(n, conn)| match (set.get(n), current(&m, values, *n)) {
                     (Some(nv), Some(ov)) => delta(&ov, nv, conn),
                     _ => 0.0,
                 })
             };
-            let v = Vec2::new(comp(0), comp(1));
-            let dist = v.len();
-            if !dist.is_finite() || dist < 1e-9 {
-                continue;
-            }
-            let spacing = if column_spacing.abs() < 1e-9 { 1.0 } else { column_spacing.abs() };
-            let dir = v * (1.0 / dist);
+            let dx = comp(0);
+            let dy = comp(1);
             // The same round-to-nearest-whole-count formula `array/grip.rs`'s own
             // `rounded_count` uses for a finished array's count grips, re-derived here (see
             // `ActionKind::Array`'s own doc comment for why it can't be called directly) and
             // capped against hostile/huge displacements or near-zero spacing (CWE-400).
-            let raw = (dist / spacing).round() + 1.0;
-            let count = if raw.is_finite() { (raw.clamp(1.0, MAX_ARRAY_ACTION_COPIES as f64)) as usize } else { MAX_ARRAY_ACTION_COPIES };
-            if count <= 1 {
+            let tile_count = |dist: f64, spacing: f64| -> usize {
+                if !dist.is_finite() || dist.abs() < 1e-9 {
+                    return 1;
+                }
+                let spacing = if spacing.abs() < 1e-9 { 1.0 } else { spacing.abs() };
+                let raw = (dist.abs() / spacing).round() + 1.0;
+                if raw.is_finite() { (raw.clamp(1.0, MAX_ARRAY_ACTION_COPIES as f64)) as usize } else { MAX_ARRAY_ACTION_COPIES }
+            };
+            let cols = tile_count(dx, *column_spacing);
+            // No row axis at all when `row_offset` is zero (the pre-2D-grid shape), even if
+            // the connected parameter's own Y displacement moved — a real array action with no
+            // authored row spacing has nowhere to put a second row.
+            let rows = if row_offset.abs() < 1e-9 { 1 } else { tile_count(dy, *row_offset) };
+            if cols <= 1 && rows <= 1 {
                 continue;
             }
+            let col_spacing = if column_spacing.abs() < 1e-9 { 1.0 } else { column_spacing.abs() };
+            let row_spacing = if row_offset.abs() < 1e-9 { 1.0 } else { row_offset.abs() };
+            let col_step = Vec2::new(col_spacing * dx.signum(), 0.0);
+            let row_step = Vec2::new(0.0, row_spacing * dy.signum());
             let mut handled: HashSet<Handle> = HashSet::new();
             for h in &a.selection {
                 if !handled.insert(*h) || param_of.contains_key(h) {
                     continue;
                 }
                 if let Some(c) = copy_of(h) {
-                    array_copies.insert(c, (dir, spacing, count));
+                    array_copies.insert(c, (col_step, cols, row_step, rows));
                 }
             }
             continue;
@@ -907,18 +920,29 @@ fn apply(
                 l.sources = l.sources.iter().map(|s| copies.get(s).copied().unwrap_or(*s)).collect();
             }
         }
-        // Array action: `count` copies of this object in all (instead of just `c` itself),
-        // `spacing` apart along `dir` — made from `c` after every other action's own
-        // move/rotate/flip/scale above, so an Array action composes with them (see
-        // `ActionKind::Array`'s own doc comment for the disclosed 1D simplification, and
-        // `MAX_ARRAY_ACTION_COPIES` for the hostile-input cap). Keyed by `e.handle` (the source
-        // entity's own handle), the same key `moves`/`rotations`/`flips`/`scales` already use.
-        if let Some((dir, spacing, count)) = array_copies.get(&e.handle) {
-            for i in 1..*count {
-                let mut extra = c.clone();
-                extra.handle = d.new_handle();
-                extra.kind.transform(&Mat3::translate(*dir * (*spacing * i as f64)));
-                b.entities.push(extra);
+        // Array action: `cols` × `rows` copies of this object in a real 2D grid (instead of
+        // just `c` itself), `col_step`/`row_step` apart — made from `c` after every other
+        // action's own move/rotate/flip/scale above, so an Array action composes with them
+        // (see `ActionKind::Array`'s own doc comment, and `MAX_ARRAY_ACTION_COPIES` for the
+        // hostile-input cap on the TOTAL grid regardless of how large `cols`/`rows` each are
+        // individually — CWE-400). Keyed by `e.handle` (the source entity's own handle), the
+        // same key `moves`/`rotations`/`flips`/`scales` already use.
+        if let Some((col_step, cols, row_step, rows)) = array_copies.get(&e.handle) {
+            let mut made = 0usize;
+            'grid: for j in 0..*rows {
+                for i in 0..*cols {
+                    if i == 0 && j == 0 {
+                        continue;
+                    }
+                    if made >= MAX_ARRAY_ACTION_COPIES.saturating_sub(1) {
+                        break 'grid;
+                    }
+                    let mut extra = c.clone();
+                    extra.handle = d.new_handle();
+                    extra.kind.transform(&Mat3::translate(*col_step * i as f64 + *row_step * j as f64));
+                    b.entities.push(extra);
+                    made += 1;
+                }
             }
         }
         b.entities.push(c);

@@ -138,20 +138,25 @@ pub struct PolarParam {
     pub description: String,
 }
 
-/// An Array action paired with the XY parameter: moving its position grip in a straight line
-/// repeats `selection`'s objects along that same line, `column_spacing` apart (see
-/// [`super::ActionKind::Array`]'s own doc comment for the 1D simplification this build makes
-/// and the disclosed best-effort connection shape — no real `BLOCKARRAYACTION` object authored
-/// by AutoCAD was available on this machine to check byte-for-byte, clean-room). Unlike Move,
-/// there is no base point: the repeat direction and distance come entirely from how far the
-/// connected parameter's own position has moved.
+/// An Array action paired with the XY parameter: moving its position grip repeats
+/// `selection`'s objects in a real 2D grid — `column_spacing` apart along the block's own X
+/// axis (driven by the parameter's `DisplacementX` connection) and `row_spacing` apart along
+/// its Y axis (`DisplacementY`), independently. `row_spacing == 0.0` means no row axis at all
+/// (a pure 1D column repeat, this build's original shape before `row_spacing` was authorable).
+/// See [`super::ActionKind::Array`]'s own doc comment for the disclosed best-effort connection
+/// shape — no real `BLOCKARRAYACTION` object authored by AutoCAD was available on this machine
+/// to check byte-for-byte, clean-room.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrayAction {
     /// The entities it repeats.
     pub selection: Vec<Handle>,
-    /// The distance between copies (`AcDbBlockArrayAction`'s own `ColumnOffset`, 141); must be
+    /// The distance between columns (`AcDbBlockArrayAction`'s own `ColumnOffset`, 141); must be
     /// a positive, finite number.
     pub column_spacing: f64,
+    /// The distance between rows (`AcDbBlockArrayAction`'s own `RowOffset`, 140); `0.0` (the
+    /// default) means no row axis — the grid stays one row tall regardless of the parameter's
+    /// own Y displacement. Must be finite and non-negative.
+    pub row_spacing: f64,
     /// Shown in the block editor ("Array1").
     pub name: String,
 }
@@ -1010,11 +1015,11 @@ pub fn author_xy_move(d: &mut Drawing, name: &str, param: &XyParam, action: Opti
 
 /// An Array action: two `DisplacementX`/`DisplacementY` connections (the same two-connection
 /// shape [`move_object`] writes for its own "PosXDelta"/"PosYDelta"), then
-/// `AcDbBlockArrayAction`'s own `RowOffset` (140, written `0`: this build makes no second, row
-/// axis, see [`super::ActionKind::Array`]'s own doc comment) and `ColumnOffset` (141, the
-/// action's own repeat spacing). No `AcDbBlockActionWithBasePt` base point: unlike
-/// `rotate_object`/`scale_object`, a real `AcDbBlockArrayAction` doesn't carry one (confirmed
-/// from `BlockArrayAction.cs`'s own field list, see the module's own doc comment).
+/// `AcDbBlockArrayAction`'s own `RowOffset` (140, the action's own row spacing — `0.0` when
+/// `a.row_spacing` is zero, meaning no row axis) and `ColumnOffset` (141, the action's own
+/// column spacing). No `AcDbBlockActionWithBasePt` base point: unlike `rotate_object`/
+/// `scale_object`, a real `AcDbBlockArrayAction` doesn't carry one (confirmed from
+/// `BlockArrayAction.cs`'s own field list, see the module's own doc comment).
 fn array_object(handle: Handle, owner: Handle, at: Vec3, a: &ArrayAction) -> ForeignObject {
     let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
     tags.push(tag(100, "AcDbEvalExpr"));
@@ -1033,18 +1038,19 @@ fn array_object(handle: Handle, owner: Handle, at: Vec3, a: &ArrayAction) -> For
     tags.push(tag(301, "DisplacementX"));
     tags.push(tag(93, PARAM_NODE.to_string()));
     tags.push(tag(302, "DisplacementY"));
-    tags.push(tag(140, "0")); // row offset: no second (row) axis in this build
+    tags.push(tag(140, a.row_spacing.to_string()));
     tags.push(tag(141, a.column_spacing.to_string()));
     ForeignObject { handle, kind: "BLOCKARRAYACTION".into(), tags, native_dwg: None }
 }
 
 /// Author `param` (graph id 1) and, when given, `action` (graph id 2) into block `name`'s
 /// dynamic-block data, pairing an XY parameter with an Array action: moving its position grip
-/// in a straight line repeats `action`'s selection along that same line, `column_spacing` apart
-/// (see [`super::ActionKind::Array`]'s own doc comment for the 1D simplification and disclosed
+/// tiles `action`'s selection in a real 2D grid, `column_spacing`/`row_spacing` apart along the
+/// block's own X/Y axes (see [`super::ActionKind::Array`]'s own doc comment for the disclosed
 /// best-effort connection shape this makes). An error, changing nothing, when the block already
 /// has dynamic-block data, `base` and `end` are the same point, `action` has an empty
-/// selection, or its `column_spacing` is not a positive, finite number.
+/// selection, its `column_spacing` is not a positive, finite number, or its `row_spacing` is
+/// not a finite, non-negative number.
 pub fn author_xy_array(d: &mut Drawing, name: &str, param: &XyParam, action: Option<&ArrayAction>) -> Result<(), String> {
     if let Some(why) = refusal(d, name) {
         return Err(why);
@@ -1058,6 +1064,9 @@ pub fn author_xy_array(d: &mut Drawing, name: &str, param: &XyParam, action: Opt
         }
         if !(a.column_spacing.is_finite() && a.column_spacing > 0.0) {
             return Err("The Array action's column spacing must be a positive, finite number.".into());
+        }
+        if !(a.row_spacing.is_finite() && a.row_spacing >= 0.0) {
+            return Err("The Array action's row spacing must be a finite, non-negative number.".into());
         }
     }
     let (record_handle, key) = record_and_key(d, name);

@@ -264,32 +264,31 @@ pub enum ActionKind {
         base: Vec3,
     },
     Flip,
-    /// Repeats the selection in a line along the connected Point or XY parameter's own position
-    /// change: `AcDbBlockArrayAction` (checked against a real, MIT-licensed `BlockArrayAction.cs`
-    /// from `DomCR/ACadSharp` on GitHub — the repository's licence was confirmed through the
-    /// GitHub API as MIT before this file was read, clean-room; LibreDWG/FreeCAD/QCAD/SolveSpace
-    /// and any other (L)GPL source were never consulted) has no `AcDbBlockActionWithBasePt` base
-    /// point of its own, unlike [`ActionKind::Rotate`]/[`ActionKind::Scale`]/
-    /// [`ActionKind::PolarStretch`] — instead four `EvalConnection`s (`BaseConnection`/
-    /// `EndConnection`/`UpdatedBaseConnection`/`UpdatedEndConnection`) tie it to the connected
-    /// parameter's own base/end/updated-base/updated-end properties, and `RowOffset` (140) and
-    /// `ColumnOffset` (141) give its own cell spacing. `EvalConnection`'s own shared constants
-    /// include `DisplacementX`/`DisplacementY`, which this build uses for the two connections it
-    /// reads/writes (the same two-connection convention [`ActionKind::Stretch`]/
+    /// Repeats the selection in a real 2D grid, following the connected Point or XY
+    /// parameter's own X/Y displacement independently: `AcDbBlockArrayAction` (checked against
+    /// a real, MIT-licensed `BlockArrayAction.cs` from `DomCR/ACadSharp` on GitHub — the
+    /// repository's licence was confirmed through the GitHub API as MIT before this file was
+    /// read, clean-room; LibreDWG/FreeCAD/QCAD/SolveSpace and any other (L)GPL source were
+    /// never consulted) has no `AcDbBlockActionWithBasePt` base point of its own, unlike
+    /// [`ActionKind::Rotate`]/[`ActionKind::Scale`]/[`ActionKind::PolarStretch`] — instead four
+    /// `EvalConnection`s (`BaseConnection`/`EndConnection`/`UpdatedBaseConnection`/
+    /// `UpdatedEndConnection`) tie it to the connected parameter's own base/end/updated-base/
+    /// updated-end properties, and `RowOffset` (140) and `ColumnOffset` (141) give its own cell
+    /// spacing along the block's own Y and X axes respectively. `EvalConnection`'s own shared
+    /// constants include `DisplacementX`/`DisplacementY`, which this build uses for the two
+    /// connections it reads/writes (the same two-connection convention [`ActionKind::Stretch`]/
     /// [`ActionKind::Move`] already use for their own `EndXDelta`/`EndYDelta`). No real
     /// `BLOCKARRAYACTION` object authored by AutoCAD was available on this machine to confirm
     /// the exact connection layout byte-for-byte (the same caveat [`ActionKind::PolarStretch`]'s
     /// own doc comment carries) — this is the best-effort shape, not a verified one.
     ///
-    /// **Simplification disclosed here:** a real array action tiles a full 2D grid (columns and
-    /// rows, with `RowOffset` driving a second, independent count). This build makes a *1D
-    /// rectangular repeat only*: the selection is copied along the connected parameter's own
-    /// position-change direction, `column_spacing` (`ColumnOffset`) apart, as many times as that
-    /// displacement divides into whole spacings (the same round-to-nearest-whole-count math
-    /// `crates/engine/src/cmd/array/grip.rs`'s `rounded_count` already uses for a finished
-    /// array's own count grips, re-derived here rather than called directly — `cargo xtask
-    /// layers` forbids this crate depending on the engine crate). `row_offset` is read for
-    /// round-trip fidelity with a real file but not acted on; a full 2D grid is a future slice.
+    /// `column_spacing`/`row_offset` each independently drive a whole-count tile along their
+    /// own axis (round-to-nearest-whole-count, the same math `crates/engine/src/cmd/array/
+    /// grip.rs`'s `rounded_count` already uses for a finished array's own count grips,
+    /// re-derived here rather than called directly — `cargo xtask layers` forbids this crate
+    /// depending on the engine crate): `row_offset == 0.0` keeps the grid one row tall
+    /// regardless of the parameter's own Y displacement (the shape every array authored before
+    /// `row_offset` became authorable still has, read here for round-trip fidelity either way).
     Array {
         column_spacing: f64,
         row_offset: f64,

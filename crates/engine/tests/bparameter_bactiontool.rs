@@ -754,14 +754,16 @@ fn hostile_value_set_params_refuse_bparameter_without_changing_pending_authoring
 }
 
 /// BPARAMETER + BACTIONTOOL type:"array" + BSAVE + BCLOSE: a Xy parameter paired with an Array
-/// action (`docs/gaps.md`'s F3 row — Array closes one of the two remaining un-authored action
-/// types, Lookup is the other). The DXF byte round trip proves the written bytes, not just the
-/// in-memory structures; then setting the paired Xy parameter's own "Position X" property on the
-/// reopened reference moves its position, and the regenerated copy count/positions are checked
-/// directly — this build's own 1D simplification derives the column count from how far that
-/// position moved divided by the action's own `columnSpacing` (see `ActionKind::Array`'s own doc
-/// comment), there being no separate literal "column count" property on a real array action
-/// either (a real BLOCKARRAYACTION's own grip count is likewise derived from a drag distance).
+/// action (`docs/gaps.md`'s F3 row). The DXF byte round trip proves the written bytes, not just
+/// the in-memory structures; then setting the paired Xy parameter's own "Position X" property on
+/// the reopened reference moves its position, and the regenerated copy count/positions are
+/// checked directly — with `rowSpacing` left at its default (0, no row axis), this exercises the
+/// pure 1D column repeat this build's `ActionKind::Array` always supported, now the one-row
+/// special case of the real 2D grid (see `bparameter_xy_bactiontool_array_tiles_a_real_2d_grid`
+/// below for the general case): the column count derives from how far the position moved
+/// divided by the action's own `columnSpacing`, there being no separate literal "column count"
+/// property on a real array action either (a real BLOCKARRAYACTION's own grip count is likewise
+/// derived from a drag distance).
 #[test]
 fn bparameter_xy_bactiontool_array_bsave_round_trips_through_dxf_and_regenerates_copies() {
     let (mut s, reference, _swing_in_block) = door_block();
@@ -832,6 +834,96 @@ fn bparameter_xy_bactiontool_array_bsave_round_trips_through_dxf_and_regenerates
     assert_eq!(width_copies, 1, "the un-selected width line is never repeated");
 }
 
+/// The general case: a real 2D grid, `rowSpacing` given alongside `columnSpacing`, so a
+/// diagonal position change tiles both columns AND rows independently (not a single diagonal
+/// line of copies, which is what the prior 1D simplification would have made) — proves the
+/// closed gap from `docs/gaps.md`'s F3 row's own disclosed limitation. A real DXF byte round
+/// trip, same as the 1D test above.
+#[test]
+fn bparameter_xy_bactiontool_array_tiles_a_real_2d_grid() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    s.execute("bparameter", &json!({ "type": "xy", "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Position" })).unwrap();
+    s.execute(
+        "bactiontool",
+        &json!({ "type": "array", "handles": [swing_in_editor.hex()], "columnSpacing": 2.0, "rowSpacing": 3.0, "name": "Array1" }),
+    )
+    .unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    let a2 = &m2.actions[0];
+    let dynblock::ActionKind::Array { column_spacing, row_offset } = &a2.kind else { panic!("{a2:?}") };
+    assert_eq!((*column_spacing, *row_offset), (2.0, 3.0), "rowSpacing round trips through the DXF bytes");
+
+    let count_of = |d: &cadcraft_doc::Drawing| -> usize {
+        let EntityKind::Insert(ins) = &d.entity(reference).unwrap().kind else { panic!("not a reference") };
+        d.block(&ins.block).unwrap().entities.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).count()
+    };
+    assert_eq!(count_of(&reopened), 1, "no displacement yet: the action makes no extra copies");
+
+    // Moving the parameter diagonally from (2,0) to (8,9): 6 units of X displacement at 2 apart
+    // (4 columns) and 9 units of Y displacement at 3 apart (4 rows) — a real 4x4 = 16-copy grid,
+    // not 4 copies along the diagonal (the prior 1D simplification's behaviour). Drags the XY
+    // parameter's own combined grip in one gesture (`drag_grip`, `GripPart::End`) — the real
+    // path both axes move through together, unlike two sequential single-axis Properties-panel
+    // edits (`set_property("Position X", ...)` then `("Position Y", ...)`), which only ever
+    // changes one axis per call and so can't exercise a genuinely diagonal drag.
+    dynblock::drag_grip(&mut reopened, reference, 1, GripPart::End, cadcraft_geom::Vec2::new(108.0, 9.0)).unwrap();
+    assert_eq!(count_of(&reopened), 16, "a 4-column x 4-row grid, not a 4-copy diagonal line");
+
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let b = reopened.block(&ins.block).unwrap();
+    let mut xy: Vec<(f64, f64)> =
+        b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { (l.a.y != l.b.y).then_some((l.a.x, l.a.y)) } else { None }).collect();
+    xy.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // Every (column, row) combination of x in {2,4,6,8} and y-offset in {0,3,6,9} must be
+    // present exactly once — a genuine independent grid on both axes.
+    let mut want: Vec<(f64, f64)> = Vec::new();
+    for row in 0..4 {
+        for col in 0..4 {
+            want.push((2.0 + 2.0 * col as f64, 3.0 * row as f64));
+        }
+    }
+    want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(xy.len(), want.len(), "{xy:?}");
+    for ((gx, gy), (wx, wy)) in xy.iter().zip(want.iter()) {
+        assert!((gx - wx).abs() < 1e-9 && (gy - wy).abs() < 1e-9, "{xy:?} vs {want:?}");
+    }
+}
+
+/// A hostile `rowSpacing` (negative, non-finite) refuses BACTIONTOOL outright, same as a
+/// hostile `columnSpacing` — `rowSpacing` is new surface area this slice adds and needs its own
+/// defensive coverage (#never-crash: no panic, no silent corruption).
+#[test]
+fn hostile_array_row_spacing_refuses_bactiontool_without_changing_pending_authoring() {
+    let (mut s, _reference, _) = door_block();
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let selected = s.doc().unwrap().model.iter().next().unwrap().handle;
+    s.execute("bparameter", &json!({ "type": "xy", "base": [0.0, 0.0], "end": [2.0, 0.0] })).unwrap();
+    for spacing in [-1.0, f64::NAN, f64::NEG_INFINITY] {
+        let err = s
+            .execute("bactiontool", &json!({ "type": "array", "handles": [selected.hex()], "columnSpacing": 1.0, "rowSpacing": spacing }))
+            .expect_err("hostile row spacing");
+        assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)), "{err}");
+        assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+    }
+    // A valid (including zero, meaning no row axis) rowSpacing still works afterwards.
+    for spacing in [0.0, 2.5] {
+        s.execute("bactiontool", &json!({ "type": "array", "handles": [selected.hex()], "columnSpacing": 1.0, "rowSpacing": spacing })).unwrap();
+        assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_some());
+    }
+}
+
 /// A hostile `columnSpacing` (zero, negative, non-finite, or omitted-but-defaulted-then-overridden
 /// to something invalid) refuses BACTIONTOOL outright — the same defensive shape every other
 /// `bactiontool` input validation already has (#never-crash: no panic, no silent corruption).
@@ -873,6 +965,31 @@ fn hostile_array_displacement_caps_the_regenerated_copy_count() {
     let EntityKind::Insert(ins) = &s.doc().unwrap().entity(reference).unwrap().kind else { panic!("not a reference") };
     let n = s.doc().unwrap().block(&ins.block).unwrap().entities.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).count();
     assert!(n <= 1000, "{n} copies: the cap must bound memory regardless of the drag distance");
+}
+
+/// Each axis alone could be within `MAX_ARRAY_ACTION_COPIES`, yet their PRODUCT (the real grid's
+/// total copy count) could still be enormous (e.g. 500 columns x 500 rows = 250,000) — the cap
+/// must bound the TOTAL grid, not just each axis independently (#never-crash / CWE-400).
+#[test]
+fn hostile_array_2d_grid_total_is_capped_even_when_each_axis_alone_is_small() {
+    let (mut s, reference, _) = door_block();
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    s.execute("bparameter", &json!({ "type": "xy", "base": [0.0, 0.0], "end": [2.0, 0.0] })).unwrap();
+    s.execute("bactiontool", &json!({ "type": "array", "handles": [swing_in_editor.hex()], "columnSpacing": 1e-3, "rowSpacing": 1e-3 })).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    // 600 units of X displacement at 0.001 apart and 500 of Y at 0.001 apart: each axis alone
+    // clamps to MAX_ARRAY_ACTION_COPIES via `tile_count`, but a naive cols*rows product of two
+    // 1000-count axes would still ask for ~1,000,000 entities.
+    dynblock::drag_grip(s.doc_mut().unwrap(), reference, 1, GripPart::End, cadcraft_geom::Vec2::new(600.0, 500.0)).unwrap();
+    let EntityKind::Insert(ins) = &s.doc().unwrap().entity(reference).unwrap().kind else { panic!("not a reference") };
+    let n = s.doc().unwrap().block(&ins.block).unwrap().entities.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).count();
+    assert!(n <= 1000, "{n} copies: the TOTAL grid must be bounded, not just each axis");
 }
 
 /// BPARAMETER's Rotation type also now authors real value-set limits (the same follow-up as
