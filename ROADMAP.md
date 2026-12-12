@@ -6,9 +6,9 @@ Target is complex professional drafting, then full-product compatibility; P1-001
 with the observed paper-space plotting overlap. Historical percentages/ETAs below are
 not a fresh assessment or a guaranteed delivery date. No phase is accepted yet.
 
-**Stage: pre-alpha** · next: alpha, ~1 point (43% → ~44% ready for real work composite; the gate is per-workflow, not the composite) and ~100–160 Opus 5.5 hours away (the four failing core workflows of the [alpha gate](docs/roadmap.md#alpha-gate))
+**Stage: pre-alpha** · next: alpha, ~1 point (44% → ~45% ready for real work composite; the gate is per-workflow, not the composite) and ~90–145 Opus 5.5 hours away (the four failing core workflows of the [alpha gate](docs/roadmap.md#alpha-gate))
 
-> **Last reviewed:** 2026-12-07 · **Last updated:** 2026-12-07 · **Change:** moderate (targeted re-audit of only the rows touched since 2026-11-30: Blocks/attributes/xrefs/groups 40% → 50%, Hatch 38% → 39%, Layouts/plotting 41% → 44%; ready for real work 43% → 43.1% (rounds the same), mainstream 34% → 35%, essentials unchanged at 48%; see [target-app-parity.md](docs/target-app-parity.md) for full evidence) · **Target:** Autodesk AutoCAD 2027
+> **Last reviewed:** 2026-12-07 · **Last updated:** 2026-12-12 · **Change:** moderate (targeted re-audit of the rows touched by 38 commits since the 2026-12-07 baseline: Blocks/attributes/xrefs/groups 50% → 61%, Modify 53% → 55%, Hatch 39% → 41%, Layouts/plotting 44% → 48%, UI/UX fidelity 51% → 53%, File formats 34% → 35%; ready for real work 43.1% → 44.3% (≈43% → ≈44%), mainstream 35% → 36%, essentials unchanged at 48%; see [target-app-parity.md](docs/target-app-parity.md) for full evidence) · **Target:** Autodesk AutoCAD 2027
 
 CADCraft targets full parity with AutoCAD (2D drafting first, then annotation, layouts and
 plotting, DWG, parametrics and 3D), plus what AutoCAD doesn't have: agent control over MCP, a
@@ -16,31 +16,32 @@ scriptable CLI, a web build, Linux and FreeBSD builds, and a free licence.
 
 **Why pre-alpha:** four of AutoCAD's five core workflows fail the [alpha gate](docs/roadmap.md#alpha-gate).
 Precise drafting lacks object snap tracking and has stubbed TRIM/EXTEND/OFFSET options; blocks
-can't be edited in a block editor (REFEDIT edits them in place, xrefs not yet); plots ignore plot styles; and a DWG saved by
+can't be edited in a block editor (REFEDIT edits them in place, including xrefs now; a draggable
+Block Editor canvas is still only a first narrow slice); plots ignore plot styles; and a DWG saved by
 CADCraft drops everything it doesn't model and has never been checked in
-AutoCAD. Dimensioning passes. Ready for real work (≈ 43%) is now just over the ~40% alpha bar in
+AutoCAD. Dimensioning passes. Ready for real work (≈ 44%) is over the ~40% alpha bar in
 the weighted composite, but the gate is pass/fail per workflow, not the composite — still
-pre-alpha. Beta is ≈ 560–880 h away.
+pre-alpha. Beta is ≈ 540–850 h away.
 
 ## Headline numbers
 
 | Number | Value | Kind |
 |---|---|---|
 | Feature breadth (AutoCAD for Mac menu items with a live command) | **60%** (296 / 491; 2D menus only ≈ 65%) | measured ([parity-checklist.md](docs/parity-checklist.md) + UI-only commands) |
-| Ready for real work | **≈ 43%** | re-audited ([target-app-parity.md](docs/target-app-parity.md)) |
-| Mainstream practitioner (2D drafter) | **≈ 35%** (lower than the full number: file exchange, stability and interaction discounts multiply) | re-audited ([target-app-parity.md](docs/target-app-parity.md#mainstream-practitioner)) |
+| Ready for real work | **≈ 44%** | re-audited ([target-app-parity.md](docs/target-app-parity.md)) |
+| Mainstream practitioner (2D drafter) | **≈ 36%** (lower than the full number: file exchange, stability and interaction discounts multiply) | re-audited ([target-app-parity.md](docs/target-app-parity.md#mainstream-practitioner)) |
 | Essentials user | **≈ 48%** | re-audited ([target-app-parity.md](docs/target-app-parity.md#essentials-user)) |
-| Remaining to alpha | **≈ 100–160 h** (the gate rows) | estimated |
-| Remaining to beta | **≈ 560–880 h** (≈ 150–240 h elapsed with 4–6 agents) | estimated |
-| Remaining to full parity | **≈ 1,140–1,860 h** (≈ 280–450 h elapsed) | estimated |
+| Remaining to alpha | **≈ 90–145 h** (the gate rows) | estimated |
+| Remaining to beta | **≈ 540–850 h** (≈ 145–230 h elapsed with 4–6 agents) | estimated |
+| Remaining to full parity | **≈ 1,100–1,800 h** (≈ 270–440 h elapsed) | estimated |
 
 ### Readiness by audience
 
 | Audience | Ready % | Opus 5.5 agent wall-clock hours to ~95% | Work that dominates |
 |---|---:|---|---|
-| Full target (ready for real work) | ≈ 43% | ≈ 1,020–1,650 h (≈ 70% parallelises across 4–6 agents: ≈ 270–430 h elapsed) | 3D kernel (300–450 h, still untouched), DWG/DXF binary fidelity, AutoLISP/ecosystem depth, a real draggable Block Editor UI (authoring is JSON-command-only), localization |
-| Mainstream practitioner (2D drafter) | ≈ 35% | ≈ 470–735 h (≈ 70% parallelises: ≈ 125–195 h elapsed) | lossless DWG exchange and a real-file corpus, custom-class entities through DWG (acadrust gap), precision input (tracking, dynamic input), 2D geometry precision (spline/ellipse offset, curve intersection), a draggable dynamic-block Block Editor UI, annotation depth |
-| Essentials user | ≈ 48% | ≈ 130–210 h (≈ 50% parallelises across 3 agents: ≈ 55–105 h elapsed) | stubbed options in basic draw/modify commands (array grips, CV editing), opening DWGs people send, plot dialog |
+| Full target (ready for real work) | ≈ 44% | ≈ 1,000–1,610 h (≈ 70% parallelises across 4–6 agents: ≈ 260–420 h elapsed) | 3D kernel (300–450 h, still untouched), DWG/DXF binary fidelity, AutoLISP/ecosystem depth, the rest of a real draggable Block Editor UI (first slice landed 2026-12-12 — parameter grips only, no new-parameter authoring or action editing), localization |
+| Mainstream practitioner (2D drafter) | ≈ 36% | ≈ 440–690 h (≈ 70% parallelises: ≈ 115–180 h elapsed) | lossless DWG exchange and a real-file corpus, custom-class entities through DWG (acadrust gap), precision input (tracking, dynamic input), 2D geometry precision (spline/ellipse offset, curve intersection), the rest of dynamic-block authoring (canvas UI depth, Array's full 2D grid), annotation depth |
+| Essentials user | ≈ 48% | ≈ 125–205 h (≈ 50% parallelises across 3 agents: ≈ 55–100 h elapsed) | stubbed options in basic draw/modify commands (array grip editing landed 2026-12-12; CV editing still absent), opening DWGs people send, plot dialog |
 
 Hours are subsets (essentials ⊂ mainstream ⊂ full) and use the calibration in [target-app-parity.md](docs/target-app-parity.md#remaining-effort-and-how-it-was-calibrated): ≈ 25 commands
 per agent-hour at presence quality in the first build (≈ 11.5 agent-hours), 0.3–0.7 h per option
@@ -55,9 +56,9 @@ Hours are Opus 5.5 agent wall-clock hours, calibrated on this repo's own build: 
 
 | Dimension | Parity | Remaining (h) | Doc |
 |---|---:|---|---|
-| Features (depth, weighted by use) | 46% | 625–990 | [target-app-parity.md](docs/target-app-parity.md#by-feature-area-the-features-dimension) |
-| UI/UX fidelity | 51% | 75–130 | [ui-parity.md](docs/ui-parity.md) |
-| File formats | 34% | 150–250 | [file-format-parity.md](docs/file-format-parity.md) |
+| Features (depth, weighted by use) | 48% | 595–940 | [target-app-parity.md](docs/target-app-parity.md#by-feature-area-the-features-dimension) |
+| UI/UX fidelity | 53% | 70–120 | [ui-parity.md](docs/ui-parity.md) |
+| File formats | 35% | 145–245 | [file-format-parity.md](docs/file-format-parity.md) |
 | Hardware | 48% | 12–20 | [hardware-parity.md](docs/hardware-parity.md) |
 | Localization | 5% | 60–100 | [localization-parity.md](docs/localization-parity.md) |
 | Performance | 60% | 20–40 | [hardware-parity.md](docs/hardware-parity.md#performance-on-hardware-internal-numbers-only) |
@@ -71,15 +72,15 @@ Hours are Opus 5.5 agent wall-clock hours, calibrated on this repo's own build: 
 | Area | Parity | Remaining (h) | Doc |
 |---|---:|---|---|
 | Draw (2D) | 60% | 15–25 | [gaps.md](docs/gaps.md#features) |
-| Modify | 53% | 33–53 | [gaps.md](docs/gaps.md#features) |
+| Modify | 55% | 30–48 | [gaps.md](docs/gaps.md#features) |
 | Geometry precision | 45% | 55–90 | [geometry-parity.md](docs/geometry-parity.md) |
 | Layers and properties | 72% | 8–13 | [gaps.md](docs/gaps.md#features) |
 | Dimensions | 52% | 18–27 | [gaps.md](docs/gaps.md#features) |
 | Text and MTEXT | 35% | 30–45 | [gaps.md](docs/gaps.md#features) |
 | Leaders, tables, fields | 29% | 21–31 | [gaps.md](docs/gaps.md#features) |
-| Hatch and gradients | 39% | 12–20 | [gaps.md](docs/gaps.md#features) |
-| Blocks, attributes, xrefs, groups | 50% | 35–58 | [gaps.md](docs/gaps.md#features) |
-| Layouts, viewports, plotting | 44% | 22–34 | [gaps.md](docs/gaps.md#features) |
+| Hatch and gradients | 41% | 11–18 | [gaps.md](docs/gaps.md#features) |
+| Blocks, attributes, xrefs, groups | 61% | 25–42 | [gaps.md](docs/gaps.md#features) |
+| Layouts, viewports, plotting | 48% | 18–28 | [gaps.md](docs/gaps.md#features) |
 | Inquiry and utilities | 32% | 28–42 | [gaps.md](docs/gaps.md#features) |
 | Parametric constraints | 50% | 20–30 | [geometry-parity.md](docs/geometry-parity.md) |
 | 3D modelling and rendering | 2% | 300–450 | [gaps.md](docs/gaps.md#features) |
