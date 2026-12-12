@@ -239,6 +239,195 @@ pub struct BasePointParam {
     pub at: Vec3,
 }
 
+/// A fixed table of values, authored together with its own input parameter and Lookup action in
+/// one [`author_lookup`] call. **Model-limitation decision (see `plan/STATUS.md`'s
+/// 2026-11-27c entry for the prior attempt that hit this wall and was reverted):** a real
+/// `BLOCKLOOKUPPARAMETER` needs a *separate* input parameter whose current value selects a
+/// table row, but this build's `BlockEdit` (`crates/engine/src/blockedit.rs`) holds only one
+/// `pending_param` slot and one `pending_action` slot — turning `pending_param` into a list was
+/// judged a materially bigger, riskier change (every existing match arm across `blockedit.rs`
+/// and `bparam.rs` would need auditing) than the problem requires. Instead, the input parameter's
+/// full definition travels inside [`LookupAction`] (the paired `pending_action`, authored in the
+/// same BACTIONTOOL call as the table), so `pending_param` still holds exactly one value (the
+/// Lookup parameter itself) and `pending_action` still holds exactly one value — [`author_lookup`]
+/// writes all three graph members (input parameter, Lookup parameter, Lookup action) from that
+/// one pair in a single call. This is a smaller, equally-correct alternative to a multi-parameter
+/// `BlockEdit`, not a shortcut around the real requirement: the authored file still has two real,
+/// independently-grip-able parameters wired together exactly as a native Lookup block would.
+///
+/// **Scope disclosed explicitly**: only a Linear parameter is supported as the input (its
+/// "Distance" property, the simplest, most common real-world case — a visibility-style size
+/// switch keyed by a stretch distance), and the table has exactly one input column and one
+/// output (lookup) column — "a fixed list of {input value -> output value} rows", not a full
+/// multi-column/multi-input lookup table. A multi-column table or non-Linear inputs are a later
+/// increment; [`super::ActionKind::Lookup`]'s reader already supports both, so reading a richer
+/// table authored by another program continues to work.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LookupParam {
+    pub at: Vec3,
+    /// The property name a reference's Properties palette shows (\"Lookup1\").
+    pub label: String,
+    pub description: String,
+}
+
+/// A Lookup action paired with the Lookup parameter: `input` is authored alongside it in the
+/// same call (see [`LookupParam`]'s own doc comment for why), `rows` is the table itself — each
+/// `(input value, output value)` pair compared against the input parameter's current Distance
+/// (numeric comparison, matching [`super::reference`]'s own `same()`). `unmatched` is shown when
+/// no row's input matches (\"Custom\" in real AutoCAD).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LookupAction {
+    /// The input parameter, authored alongside the Lookup parameter and action.
+    pub input: LinearParam,
+    pub rows: Vec<(String, String)>,
+    pub unmatched: String,
+    /// Shown in the block editor (\"Lookup1\").
+    pub name: String,
+}
+
+/// Hostile-input cap on a lookup table's row count (mirrors `dynblock/apply.rs`'s own
+/// `MAX_ARRAY_ACTION_COPIES`): a JSON `bactiontool` call's `rows` array is bounded before any
+/// allocation proportional to its length.
+pub const MAX_LOOKUP_ROWS: usize = 2000;
+
+/// The input Linear parameter of a Lookup table, written at graph id `node` (not necessarily 1 —
+/// see [`author_lookup`], which gives the input parameter, the Lookup parameter and the Lookup
+/// action graph ids 1, 2 and 3 respectively). Otherwise identical to [`parameter_object`].
+fn lookup_input_object(handle: Handle, owner: Handle, node: i32, p: &LinearParam) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, node.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, p.label.clone()));
+    tags.push(tag(100, "AcDbBlockParameter"));
+    tags.push(tag(280, "1")); // shown in the Properties palette
+    tags.push(tag(100, "AcDbBlock2PtParameter"));
+    tags.extend(point_tags(1010, p.base));
+    tags.extend(point_tags(1011, p.end));
+    tags.push(tag(177, if p.from_midpoint { "1" } else { "0" }));
+    tags.push(tag(170, "2"));
+    tags.push(tag(91, "10")); // base grip id
+    tags.push(tag(91, "11")); // end grip id
+    tags.push(tag(100, "AcDbBlockLinearParameter"));
+    tags.push(tag(305, p.label.clone()));
+    tags.push(tag(306, p.description.clone()));
+    tags.extend(value_set_tags(&p.values));
+    ForeignObject { handle, kind: "BLOCKLINEARPARAMETER".into(), tags, native_dwg: None }
+}
+
+/// A Lookup parameter at graph id `node` (`AcDbBlock1PtParameter` + `AcDbBlockLookupParameter`,
+/// grip id `90`, the next free id after this module's other one-grip parameters: `20`, `30`,
+/// `40`, `50`, `60`, `70`, `80`). Group codes 303/304 for label/description checked against
+/// [`super::parameter`]'s own `\"BLOCKLOOKUPPARAMETER\"` reader arm — this writer targets that
+/// reader exactly, so the two agree by construction; native interoperability (whether AutoCAD
+/// itself writes label/description at 303/304 for this parameter type) is not independently
+/// verified, clean-room.
+fn lookup_param_object(handle: Handle, owner: Handle, node: i32, p: &LookupParam) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, node.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, p.label.clone()));
+    tags.push(tag(100, "AcDbBlockParameter"));
+    tags.push(tag(280, "1")); // shown in the Properties palette
+    tags.push(tag(100, "AcDbBlock1PtParameter"));
+    tags.extend(point_tags(1010, p.at));
+    tags.push(tag(93, "90")); // the parameter's own list grip id
+    tags.push(tag(100, "AcDbBlockLookupParameter"));
+    tags.push(tag(303, p.label.clone()));
+    tags.push(tag(304, p.description.clone()));
+    ForeignObject { handle, kind: "BLOCKLOOKUPPARAMETER".into(), tags, native_dwg: None }
+}
+
+/// A Lookup action at graph id `action_node`, its table naming `input_node`'s Distance as the one
+/// input column and `lookup_node` (the Lookup parameter's own id) as the one output column — the
+/// exact group-code layout [`super::lookup`] (this module's own reader) expects: row/column
+/// counts (92/93), a header marker (301), the cells row-major (302), then each column's own
+/// header marker (303), parameter id (94), lookup flag (282), unmatched name (305) and property
+/// name (304). No selection (71/330): a Lookup action sets another parameter's value, it does
+/// not move geometry directly (see [`LookupParam`]'s own doc comment on scope).
+fn lookup_action_object(
+    handle: Handle,
+    owner: Handle,
+    action_node: i32,
+    input_node: i32,
+    lookup_node: i32,
+    at: Vec3,
+    a: &LookupAction,
+) -> ForeignObject {
+    let mut tags = vec![tag(5, handle.hex()), tag(330, owner.hex())];
+    tags.push(tag(100, "AcDbEvalExpr"));
+    tags.push(tag(90, action_node.to_string()));
+    tags.push(tag(100, "AcDbBlockElement"));
+    tags.push(tag(300, a.name.clone()));
+    tags.push(tag(100, "AcDbBlockAction"));
+    tags.push(tag(70, "0"));
+    tags.push(tag(71, "0")); // no selection: see this fn's own doc comment
+    tags.extend(point_tags(1010, at));
+    tags.push(tag(100, "AcDbBlockLookupAction"));
+    tags.push(tag(92, a.rows.len().to_string()));
+    tags.push(tag(93, "2"));
+    tags.push(tag(301, String::new()));
+    for (input_value, output_value) in &a.rows {
+        tags.push(tag(302, input_value.clone()));
+        tags.push(tag(302, output_value.clone()));
+    }
+    // Column 0: the input (its Linear parameter's own "UpdatedDistance" connection name, the
+    // same one `apply.rs::set_property`'s Linear arm calls `chain()` with after a distance
+    // edit — the trigger a Lookup table must match by name, not just by comparable value).
+    tags.push(tag(303, String::new()));
+    tags.push(tag(94, input_node.to_string()));
+    tags.push(tag(282, "0"));
+    tags.push(tag(305, String::new()));
+    tags.push(tag(304, "UpdatedDistance"));
+    // Column 1: the output (the Lookup parameter's own displayed value).
+    tags.push(tag(303, String::new()));
+    tags.push(tag(94, lookup_node.to_string()));
+    tags.push(tag(282, "1"));
+    tags.push(tag(305, a.unmatched.clone()));
+    tags.push(tag(304, "LookupString"));
+    ForeignObject { handle, kind: "BLOCKLOOKUPACTION".into(), tags, native_dwg: None }
+}
+
+/// Author an input Linear parameter (graph id 1), a Lookup parameter (graph id 2) and a Lookup
+/// action (graph id 3, `action.input` is the graph id 1 parameter) into block `name`'s
+/// dynamic-block data, all in one call — see [`LookupParam`]'s own doc comment for why a single
+/// call authors what would otherwise need two separate `BPARAMETER` calls plus one
+/// `BACTIONTOOL` call, and for the single-input/single-output-column scope this build supports.
+/// An error, changing nothing, when the block already has dynamic-block data, `input`'s `base`
+/// and `end` are the same point, `action.rows` is empty, has more than [`MAX_LOOKUP_ROWS`] rows,
+/// or any row has an empty input or output value.
+pub fn author_lookup(d: &mut Drawing, name: &str, input: &LinearParam, param: &LookupParam, action: &LookupAction) -> Result<(), String> {
+    if let Some(why) = refusal(d, name) {
+        return Err(why);
+    }
+    if input.base.xy().near(input.end.xy(), 1e-9) {
+        return Err("The input parameter's base and end points must not be the same point.".into());
+    }
+    if action.rows.is_empty() {
+        return Err("The Lookup action needs at least one table row.".into());
+    }
+    if action.rows.len() > MAX_LOOKUP_ROWS {
+        return Err(format!("The Lookup table can have at most {MAX_LOOKUP_ROWS} rows."));
+    }
+    if action.rows.iter().any(|(i, o)| i.trim().is_empty() || o.trim().is_empty()) {
+        return Err("Every table row needs a non-empty input value and output value.".into());
+    }
+    let (record_handle, key) = record_and_key(d, name);
+    let graph = d.new_handle();
+    let input_h = d.new_handle();
+    let param_h = d.new_handle();
+    let action_h = d.new_handle();
+    let members = vec![input_h, param_h, action_h];
+    let objects = vec![
+        lookup_input_object(input_h, graph, 1, input),
+        lookup_param_object(param_h, graph, 2, param),
+        lookup_action_object(action_h, graph, 3, 1, 2, param.at, action),
+    ];
+    finish(d, key, record_handle, graph, objects, members);
+    Ok(())
+}
+
 /// A named set of visible objects, part of a [`VisibilityParam`]: the state's name and which of
 /// the parameter's `controlled` objects are shown in it (the rest are hidden). This slice leaves
 /// a state's "active" list (other parameters/actions shown only in this state) empty — every
