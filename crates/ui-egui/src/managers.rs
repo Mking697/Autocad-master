@@ -17,6 +17,8 @@ use crate::theme::Tokens;
 
 /// The Block Attribute Manager (BATTMAN).
 mod battman;
+/// BOQ Check & Export — the live `boq` table preview + CSV/XLSX export button.
+mod boq;
 mod matchprop;
 
 /// Open the dialog for a typed or menu-invoked command. `None` if `id` has no dialog here or the
@@ -35,6 +37,10 @@ pub fn route(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value,
         "dimstyle" | "d" | "dst" | "ddim" => "dimstyle",
         "pagesetup" => "pagesetup",
         "constraintsettings" | "csettings" => "csettings",
+        // BOQ (and its menu entry "Tools ▸ Bill of Quantities") opens a live preview+export
+        // dialog instead of just running the bare report; BOQPUF keeps its JSON-only workflow
+        // (it needs a room/meta/door setup first, not a one-click table).
+        "boq" => "boq",
         "plot" | "print" => {
             PLOT_GEN.fetch_add(1, Ordering::Relaxed);
             "plot"
@@ -65,6 +71,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
         "pagesetup" => page_setup(app, ctx, open),
         "csettings" => constraint_settings(app, ctx, open),
         "matchprop" => matchprop::dialog(app, ctx, open),
+        "boq" => boq::dialog(app, ctx, open),
         "plot" => plot(app, ctx, open),
         "publish" => publish_dialog(app, ctx, open),
         _ => {

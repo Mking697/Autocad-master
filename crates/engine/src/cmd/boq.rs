@@ -26,10 +26,11 @@ pub(super) const PARAMS: &str = "{space?: current|model|all (default all)|<layou
     rates?: {<layer>|default: {ratePerLength?, ratePerArea?, ratePerBlock?, blockRates?: {<block>: rate}}}, \
     ratesFile?: path (a JSON file shaped like `rates`; used only when `rates` itself is not given), \
     includeImpliedLoops?: boolean (default false; gross XY areas, no hole/overlap subtraction), \
-    exportCsv?: path} → \
+    exportCsv?: path, exportXlsx?: path (a real .xlsx workbook, same breakdown as exportCsv; \
+    native only, not available on the web build)} → \
     {layers: {layer: {lengthTotal, areaTotal, blocks: {name: count}}}, costByLayer?, totalCost?, \
     impliedLoopCount, impliedLoops: [{layer, area, members: [handle]}], \
-    csvPath?, entityCount, message}";
+    csvPath?, xlsxPath?, entityCount, message}";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("boq", "Bill of Quantities", run_boq).menu(&["Tools", "Bill of Quantities"]).params(PARAMS).noundo()]
@@ -187,6 +188,20 @@ fn write_csv(cmd: &str, path: &str, totals: &BTreeMap<String, LayerTotals>, rate
     }
 }
 
+/// Write the same layer breakdown to `path` as a real .xlsx workbook.
+fn write_xlsx(cmd: &str, path: &str, totals: &BTreeMap<String, LayerTotals>, rates: Option<&BTreeMap<String, LayerRate>>) -> Result<()> {
+    let headers = ["Layer", "Length Total", "Area Total", "Blocks", "Cost"];
+    let rows: Vec<Vec<String>> = totals
+        .iter()
+        .map(|(layer, t)| {
+            let blocks = t.blocks.iter().map(|(name, n)| format!("{name}:{n}")).collect::<Vec<_>>().join("; ");
+            let cost = rates.and_then(|r| rate_for(r, layer)).map(|r| format!("{:.2}", r.cost(t))).unwrap_or_default();
+            vec![layer.clone(), t.length.to_string(), t.area.to_string(), blocks, cost]
+        })
+        .collect();
+    crate::xlsx_export::write_table(path, &headers, &rows).map_err(|e| bad(cmd, e))
+}
+
 /// Add implied closed-loop areas (loose LINE/ARC chains that close up, detected by
 /// `inquiry::loops`) to `totals`, and return the JSON entries describing each loop picked up this
 /// way.
@@ -247,6 +262,11 @@ fn run_boq(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(Value::String(path)) => Some(path.clone()),
         Some(v) => return Err(bad("boq", format!("`exportCsv` must be a path, got {v}"))),
+    };
+    let xlsx_path = match p.get("exportXlsx") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) => Some(path.clone()),
+        Some(v) => return Err(bad("boq", format!("`exportXlsx` must be a path, got {v}"))),
     };
 
     let mut totals: BTreeMap<String, LayerTotals> = BTreeMap::new();
@@ -374,6 +394,14 @@ fn run_boq(s: &mut Session, p: &Value) -> Result<Value> {
         lines.push(format!("Exported CSV to {path}"));
     }
 
+    if let Some(path) = &xlsx_path {
+        write_xlsx("boq", path, &totals, rates.as_ref())?;
+        if let Some(o) = result.as_object_mut() {
+            o.insert("xlsxPath".into(), json!(path));
+        }
+        lines.push(format!("Exported XLSX to {path}"));
+    }
+
     if let Some(o) = result.as_object_mut() {
         o.insert("message".into(), json!(lines.join("\n")));
     }
@@ -404,6 +432,32 @@ mod tests {
         assert_eq!(r["impliedLoopCount"], 0);
         assert_eq!(r["layers"]["0"]["areaTotal"], 0.0);
         assert!(s.execute("boq", &json!({"includeImpliedLoops": "yes"})).is_err());
+    }
+
+    #[test]
+    fn export_xlsx_writes_a_real_workbook_alongside_csv() {
+        let mut s = Session::new();
+        triangle(&mut s, 0.0, 2.0);
+        let dir = std::env::temp_dir().join(format!("cadcraft-boq-xlsx-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("boq.csv");
+        let xlsx_path = dir.join("boq.xlsx");
+        let r = s
+            .execute(
+                "boq",
+                &json!({
+                    "rates": {"default": {"ratePerLength": 10.0}},
+                    "exportCsv": csv_path.to_str().unwrap(),
+                    "exportXlsx": xlsx_path.to_str().unwrap(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["csvPath"], json!(csv_path.to_str().unwrap()));
+        assert_eq!(r["xlsxPath"], json!(xlsx_path.to_str().unwrap()));
+        assert!(!std::fs::read(&csv_path).unwrap().is_empty());
+        let xlsx_bytes = std::fs::read(&xlsx_path).unwrap();
+        assert_eq!(&xlsx_bytes[0..4], b"PK\x03\x04", "a real zip-backed xlsx file");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

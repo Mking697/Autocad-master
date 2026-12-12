@@ -36,6 +36,7 @@ pub mod spatial;
 pub mod sysvars;
 pub mod undoctl;
 pub mod units;
+pub mod xlsx_export;
 
 use std::sync::Arc;
 

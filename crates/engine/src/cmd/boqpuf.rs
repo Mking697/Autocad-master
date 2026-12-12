@@ -35,9 +35,10 @@ pub(super) const PARAMS: &str = "{job?: JobSpec, room?: RoomSpec (either one; `r
     alongside `fromDrawing` overrides that one field on top of what was read), \
     density?: number (default 40, PUF chemical density kg/m3; ignored when `job` \
     already states it), at?: [x,y] (insert one printed table per room, stacked downward), \
-    exportCsv?: path} → \
+    exportCsv?: path, exportXlsx?: path (a real .xlsx workbook, same shop columns; native \
+    only, not available on the web build)} → \
     {blocks: [{title, spec, rows: [...], totals}], flashing: [{room, rows, totalRmtr}], \
-    tableHandles?: [handle], csvPath?, message}";
+    tableHandles?: [handle], csvPath?, xlsxPath?, message}";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("boqpuf", "PUF Panel BOQ...", run_boqpuf).menu(&["Tools", "PUF Panel BOQ..."]).params(PARAMS)]
@@ -250,6 +251,22 @@ fn write_csv(cmd: &str, path: &str, blocks: &[BoqBlock]) -> Result<()> {
     }
 }
 
+/// All blocks' rows as one .xlsx workbook, same shop columns as [`insert_tables`]'s printed
+/// table (`COLUMNS`/`row_cells`) plus a leading `Room` column distinguishing the blocks.
+fn write_xlsx(cmd: &str, path: &str, blocks: &[BoqBlock]) -> Result<()> {
+    let mut headers: Vec<&str> = vec!["Room"];
+    headers.extend_from_slice(COLUMNS);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for block in blocks {
+        for r in &block.rows {
+            let mut row = vec![block.title.clone()];
+            row.extend(row_cells(r));
+            rows.push(row);
+        }
+    }
+    crate::xlsx_export::write_table(path, &headers, &rows).map_err(|e| bad(cmd, e))
+}
+
 fn run_boqpuf(s: &mut Session, p: &Value) -> Result<Value> {
     let mut job = parse_job(s, p)?;
     job.rooms = job.rooms.into_iter().map(with_compiled_walls).collect::<Result<_>>()?;
@@ -271,6 +288,14 @@ fn run_boqpuf(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
 
+    let xlsx_path = match str_param(p, "exportXlsx") {
+        Some(path) => {
+            write_xlsx("boqpuf", path, &blocks)?;
+            Some(path.to_string())
+        }
+        None => None,
+    };
+
     let panel_total: u32 = blocks.iter().map(|b| b.totals.panel_qty).sum();
     let chem_total: f64 = blocks.iter().map(|b| b.totals.chem_weight).sum();
     Ok(json!({
@@ -278,6 +303,7 @@ fn run_boqpuf(s: &mut Session, p: &Value) -> Result<Value> {
         "flashing": flashing,
         "tableHandles": table_handles,
         "csvPath": csv_path,
+        "xlsxPath": xlsx_path,
         "message": format!("{} room(s): {panel_total} sheet panels, {chem_total:.1} kg PUF chemical.", blocks.len()),
     }))
 }
@@ -315,6 +341,31 @@ mod tests {
         assert_eq!(r["flashing"].as_array().unwrap().len(), 1);
         assert!(r["tableHandles"].is_null());
         assert!(r["csvPath"].is_null());
+    }
+
+    #[test]
+    fn export_xlsx_writes_a_real_workbook_alongside_csv() {
+        let mut s = Session::new();
+        let dir = std::env::temp_dir().join(format!("cadcraft-boqpuf-xlsx-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv_path = dir.join("boqpuf.csv");
+        let xlsx_path = dir.join("boqpuf.xlsx");
+        let r = s
+            .execute(
+                "boqpuf",
+                &json!({
+                    "room": room_json(),
+                    "exportCsv": csv_path.to_str().unwrap(),
+                    "exportXlsx": xlsx_path.to_str().unwrap(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["csvPath"], json!(csv_path.to_str().unwrap()));
+        assert_eq!(r["xlsxPath"], json!(xlsx_path.to_str().unwrap()));
+        assert!(!std::fs::read(&csv_path).unwrap().is_empty());
+        let xlsx_bytes = std::fs::read(&xlsx_path).unwrap();
+        assert_eq!(&xlsx_bytes[0..4], b"PK\x03\x04", "a real zip-backed xlsx file");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

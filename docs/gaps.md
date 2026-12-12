@@ -581,6 +581,20 @@ a phase is fine.
       comment for the full drawing convention (CADCraft's own — BOQ has no AutoCAD equivalent to
       follow). This is the original (generic layer-wise) `boq` command's own separate, pre-existing
       area and is unaffected.
+- [x] "BOQ Check & Export" button: the owner asked for a click-to-check table plus a one-click
+      CSV/Excel export, for cross-checking a BOQ before using it. Landed for the generic `boq`
+      command (2026-12-12): `boq`/`boqpuf` both gained `exportXlsx?: path` (a real .xlsx workbook,
+      `crates/engine/src/xlsx_export.rs`, `rust_xlsxwriter`, MIT OR Apache-2.0, pure Rust,
+      native-only — same disclosed web-build limitation `exportCsv` already had) alongside the
+      existing `exportCsv`. Tools ▸ Bill of Quantities (and typing bare `BOQ`) now opens a live
+      "BOQ Check & Export" dialog (`crates/ui-egui/src/managers/boq.rs`, wired through
+      `managers::route`/`managers::dialog` the same way Dimension Style Manager etc. already work)
+      showing the current drawing's layer/length/area/block/cost breakdown in a table, with an
+      Export row (path field, CSV/Excel radio, Export button) that just calls `boq` again with
+      `exportCsv`/`exportXlsx` — no dialog-local file writing. `BOQPUF` keeps its JSON-only
+      workflow (it needs a room/meta/door setup first, not a one-click table); its own CSV/XLSX
+      export columns are unchanged otherwise. No AutoCAD precedent for this dialog (BOQ itself has
+      none) — original UI, no clean-room citation needed.
 
 ### Phase 1 — small alpha-adjacent stubs (≈1–5h each, no new subsystem)
 - [x] F1 (colour books only): -LAYER/-ATTEDIT Colorbook keyword (`48cea109`)
