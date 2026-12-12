@@ -133,6 +133,9 @@ pub struct CanvasState {
     /// Array count grips of the selection (cached), and the one being dragged.
     pub(crate) array_grips: crate::arraygrips::Cache,
     pub(crate) array_hot: Option<(Handle, cadcraft_engine::doc::ArrayGripWhich)>,
+    /// A Block Editor authored-parameter grip being dragged on the editor's own canvas (see
+    /// `crate::bedit_grips`).
+    pub(crate) bedit_grip_drag: Option<crate::bedit_grips::Drag>,
     /// Zoom to extents once the canvas size is known (after opening a drawing).
     pub zoom_pending: bool,
     pub build_ms: f64,
@@ -175,6 +178,12 @@ impl CanvasState {
     /// The rows of the open selection cycling list (screen rectangle, object), top to bottom.
     pub fn cycle_rows(&self) -> Vec<(Rect, Handle)> {
         self.cycle.as_ref().map(|c| c.rows.iter().copied().zip(c.items.iter().map(|(h, _, _)| *h)).collect()).unwrap_or_default()
+    }
+
+    /// Whether a Block Editor authored-parameter grip drag is in progress (see
+    /// [`crate::bedit_grips`]); exposed for tests driving a real canvas drag end to end.
+    pub fn bedit_grip_dragging(&self) -> bool {
+        self.bedit_grip_drag.is_some()
     }
 
     /// Whether a rebuild for the current view is still running in the background (the canvas
@@ -1843,6 +1852,26 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
             app.session.echo(e.to_string());
         }
     }
+    // A Block Editor own-parameter grip drag: a real press-drag-release gesture (unlike the
+    // reference grips' click-click flow above) starts where the press began, independent of
+    // PICKDRAG, and commits with the raw-world point under the cursor on release — wherever the
+    // button comes up, inside or outside the canvas (a release outside has no world point, so
+    // the drag is dropped rather than committed with a stale one).
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && !middle_down
+        && app.canvas.bedit_grip_drag.is_none()
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        && rect.contains(origin)
+        && let Some(g) = crate::bedit_grips::at(app, &xf, Some(origin))
+    {
+        crate::bedit_grips::start(app, g);
+    }
+    if crate::bedit_grips::dragging(app) && resp.drag_stopped_by(egui::PointerButton::Primary) {
+        crate::bedit_grips::finish(app, raw_world);
+    }
+    if crate::bedit_grips::dragging(app) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        crate::bedit_grips::cancel(app);
+    }
     // Press-and-drag selection window (PICKDRAG = 2; click-click still works): a drag
     // that starts while objects are being selected opens a window where the button went down,
     // and letting go closes it. Drags on grips and drags while drawing are left alone.
@@ -1859,6 +1888,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         && grip_at(app, &xf, Some(origin)).is_none()
         && crate::dyngrips::at(app, &xf, Some(origin)).is_none()
         && crate::arraygrips::at(app, &xf, Some(origin)).is_none()
+        && crate::bedit_grips::at(app, &xf, Some(origin)).is_none()
     {
         app.canvas.drag_window = app.session.begin_window(xf.to_world(origin));
     }
@@ -2148,6 +2178,10 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         crate::dyngrips::draw(app, &painter, &xf, rect, hover_pos);
         crate::arraygrips::draw(app, &painter, &xf, rect, hover_pos);
     }
+    // The Block Editor's own authored-parameter grip(s), independent of any selection (there is
+    // no reference to select inside the editor; the parameter belongs to the block's own
+    // definition).
+    crate::bedit_grips::draw(app, &painter, &xf, rect, hover_pos);
     // Rubber band preview of the active command.
     // `xf` is the space being edited: paper space, or model space inside the active viewport.
     let drag = match (app.canvas.cursor, app.canvas.gpu.is_some()) {

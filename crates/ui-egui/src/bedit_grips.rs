@@ -1,0 +1,214 @@
+//! The Block Editor's own authored-parameter grip(s) on its own canvas (BEDIT): the first,
+//! narrowly-scoped slice of a draggable authoring UI (`docs/gaps.md`'s F3 row). Reuses
+//! `crate::dyngrips`'s own grip-shape outline/hit-test and drawing style — the visual language a
+//! block reference's dynamic grips already use elsewhere — just fed from the block's own saved
+//! parameter geometry (`cadcraft_doc::dynblock::authoring_grips`) instead of a reference's
+//! evaluated one. Dragging one calls the existing "edit a saved parameter's own geometry" engine
+//! command (BPARAMETER's `{node, base/end/at}` existing-node form, `cadcraft_doc::dynblock::
+//! edited_parameter_fields` under it) on release — not a new backend, and not `dynblock::apply`'s
+//! `drag_grip` (that one changes a *reference's* own override value, a different thing).
+//!
+//! Scope: a parameter authored this session but not yet BSAVEd (`BlockEdit::pending_param`) has
+//! no graph node yet to edit, so it has no grip here — a safe no-op, never a crash. Nor does a
+//! parameter freshly BSAVEd *within the same still-open BEDIT session*: BSAVE commits the graph
+//! into the Block Editor's host drawing (`BlockEdit::host`), not into the editor's own live
+//! document that this module (and BPARAMETER's own existing-node edit path) reads — the same
+//! "edit a graph already saved before this session, or closed and reopened since" precondition
+//! `crates/engine/src/cmd/blocks/bparam.rs`'s `edit_existing_parameter` already has (see its
+//! `bparameter_existing.rs` test fixtures' own close+reopen). A grip shows, and drags, for any
+//! parameter the editor's current `state().doc` can already read a saved graph node for. Only
+//! Linear, Rotation, Point and Flip parameters get a grip (the kinds `authoring_grips`/
+//! `edited_parameter_fields` support); paired actions (a Stretch frame…) are not drawn or
+//! editable through this slice, only the parameter's own grip.
+
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
+use serde_json::json;
+
+use crate::CadApp;
+use crate::canvas::Xf;
+use crate::dyngrips::{hit, outline};
+use crate::theme::Tokens;
+use cadcraft_engine::blockedit::CURRENT_DRAWING;
+use cadcraft_engine::doc::dynblock::{DynGrip, GripPart, authoring_grips};
+use cadcraft_engine::geom::Vec2;
+
+/// A Block Editor grip being dragged: which parameter/part, where it started (editor-space, for
+/// the rubber band), and the shift (block-space minus editor-space) to add back when writing the
+/// final point to the engine (the backend works in the block's own raw, unshifted coordinates).
+#[derive(Clone, Debug)]
+pub(crate) struct Drag {
+    node: i32,
+    part: GripPart,
+    from: Vec2,
+    shift: Vec2,
+}
+
+/// The dynamic-block graph's own block name (`*Model_Space` for the drawing itself) and the
+/// editor's origin shift (the block's base point), when the Block Editor is open — `None`
+/// otherwise, or if the session has no readable state.
+fn block_and_shift(app: &CadApp) -> Option<(String, Vec2)> {
+    let st = app.session.state().ok()?;
+    let name = st.block_editor()?;
+    if name.eq_ignore_ascii_case(CURRENT_DRAWING) {
+        Some(("*Model_Space".to_string(), Vec2::ZERO))
+    } else {
+        let shift = st.doc.block(name).map(|b| b.base.xy()).unwrap_or_default();
+        Some((name.to_string(), shift))
+    }
+}
+
+/// The Block Editor's own authored-parameter grips, in the editor's own (re-based) coordinates —
+/// empty when the Block Editor is not open, or the block has no readable dynamic-block graph.
+pub(crate) fn of_editor(app: &CadApp) -> Vec<DynGrip> {
+    let Some((block, shift)) = block_and_shift(app) else { return Vec::new() };
+    let Ok(st) = app.session.state() else { return Vec::new() };
+    authoring_grips(&st.doc, &block, shift)
+}
+
+/// Draw the Block Editor's own grips; the one under the cursor warm, the one being dragged hot
+/// (shown following the cursor, with a rubber band from where it started).
+pub(crate) fn draw(app: &mut CadApp, painter: &Painter, xf: &Xf, rect: Rect, hover: Option<Pos2>) {
+    let t = Tokens::get();
+    let gs = app.session.settings.gripsize as f32;
+    let hot = app.canvas.bedit_grip_drag.clone();
+    let cursor = app.canvas.cursor;
+    for mut g in of_editor(app) {
+        let is_hot = hot.as_ref().is_some_and(|d| d.node == g.node && d.part == g.part);
+        if is_hot && let Some(c) = cursor {
+            g.at = c;
+        }
+        if !rect.contains(xf.to_screen(g.at)) {
+            continue;
+        }
+        if is_hot && let Some(d) = &hot {
+            painter.line_segment([xf.to_screen(d.from), xf.to_screen(g.at)], Stroke::new(1.0, t.accent));
+        }
+        let pts = outline(xf, &g, gs);
+        let warm = !is_hot && hover.is_some_and(|p| hit(xf, &g, gs, p));
+        let fill = if is_hot {
+            t.grip_hot
+        } else if warm {
+            Color32::from_rgb(0xff, 0x7f, 0x9f)
+        } else {
+            t.grip_dyn
+        };
+        painter.add(Shape::convex_polygon(pts, fill, Stroke::new(1.0, Color32::from_rgb(0x10, 0x30, 0x80))));
+    }
+}
+
+/// The Block Editor's own grip under `hover`, if any.
+pub(crate) fn at(app: &CadApp, xf: &Xf, hover: Option<Pos2>) -> Option<DynGrip> {
+    let p = hover?;
+    let gs = app.session.settings.gripsize as f32;
+    of_editor(app).into_iter().find(|g| hit(xf, g, gs, p))
+}
+
+/// Whether a Block Editor grip drag is in progress.
+pub(crate) fn dragging(app: &CadApp) -> bool {
+    app.canvas.bedit_grip_drag.is_some()
+}
+
+/// A press on grip `g`: start tracking the drag (no engine call yet; it commits on release).
+pub(crate) fn start(app: &mut CadApp, g: DynGrip) {
+    let Some((_, shift)) = block_and_shift(app) else { return };
+    app.canvas.bedit_grip_drag = Some(Drag { node: g.node, part: g.part, from: g.at, shift });
+}
+
+/// Release: commit the drag by editing the saved parameter's own geometry through BPARAMETER's
+/// existing-node form (`edited_parameter_fields` underneath), converting the released editor-
+/// space point back to the block's own raw coordinates first (`+ shift`). A no-op if no drag was
+/// in progress; any engine refusal (a concurrent edit dropped the node, a pending authoring
+/// session blocking it, …) is reported, never panicked on.
+pub(crate) fn finish(app: &mut CadApp, to: Option<Vec2>) {
+    let Some(drag) = app.canvas.bedit_grip_drag.take() else { return };
+    let Some(to) = to else { return };
+    let point = to + drag.shift;
+    let mut params = serde_json::Map::new();
+    params.insert("node".to_string(), json!(drag.node));
+    params.insert(drag.part.name().to_string(), json!([point.x, point.y, 0.0]));
+    if let Err(e) = app.run("bparameter", serde_json::Value::Object(params)) {
+        app.session.echo(e);
+    }
+}
+
+/// Cancel a drag in progress without editing anything (Escape, or the Block Editor closing).
+pub(crate) fn cancel(app: &mut CadApp) {
+    app.canvas.bedit_grip_drag = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadcraft_engine::Session;
+    use serde_json::json as j;
+
+    /// Open the Block Editor on a fresh block "B" and author+save one Linear parameter
+    /// (base (0,0), end (5,0)) through the real BPARAMETER/BSAVE commands.
+    fn harness_with_linear() -> CadApp {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.run("bedit", j!({"name": "B", "create": true})).unwrap();
+        app.run("bparameter", j!({"type": "linear", "base": [0.0, 0.0], "end": [5.0, 0.0]})).unwrap();
+        app.run("bsave", j!({})).unwrap();
+        // `bsave` only commits the authored graph into the *host* drawing (`BlockEdit::host`);
+        // the editor's own live document (what `state()`/`dynamic_block` read while BEDIT stays
+        // open) isn't refreshed until a close+reopen — the same "edit an existing SAVED graph"
+        // precondition `crates/engine/src/cmd/blocks/bparam.rs`'s own `edit_existing_parameter`
+        // and its `bparameter_existing.rs` fixtures already rely on (see `editor_for()` there).
+        app.run("bclose", j!({"save": true})).unwrap();
+        app.run("bedit", j!({"name": "B"})).unwrap();
+        app
+    }
+
+    #[test]
+    fn a_saved_linear_parameter_shows_base_and_end_grips_on_the_editor_canvas() {
+        let app = harness_with_linear();
+        let grips = of_editor(&app);
+        assert_eq!(grips.len(), 2, "{grips:?}");
+        assert!(grips.iter().any(|g| g.part == GripPart::Base && (g.at.x, g.at.y) == (0.0, 0.0)));
+        assert!(grips.iter().any(|g| g.part == GripPart::End && (g.at.x, g.at.y) == (5.0, 0.0)));
+    }
+
+    #[test]
+    fn a_pending_unsaved_parameter_has_no_grip_and_is_not_a_crash() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.run("bedit", j!({"name": "B", "create": true})).unwrap();
+        app.run("bparameter", j!({"type": "linear", "base": [0.0, 0.0], "end": [5.0, 0.0]})).unwrap();
+        // Not BSAVEd yet: no graph node exists, so no grip — and nothing panics computing it.
+        assert!(of_editor(&app).is_empty());
+    }
+
+    #[test]
+    fn finish_with_no_drag_in_progress_is_a_no_op() {
+        let mut app = harness_with_linear();
+        finish(&mut app, Some(Vec2::new(1.0, 1.0)));
+        assert!(app.canvas.bedit_grip_drag.is_none());
+    }
+
+    #[test]
+    fn start_then_finish_moves_the_saved_parameters_end_point() {
+        let mut app = harness_with_linear();
+        let end = of_editor(&app).into_iter().find(|g| g.part == GripPart::End).unwrap();
+        start(&mut app, end);
+        assert!(dragging(&app));
+        finish(&mut app, Some(Vec2::new(8.0, 3.0)));
+        assert!(!dragging(&app));
+        let grips = of_editor(&app);
+        let moved = grips.iter().find(|g| g.part == GripPart::End).unwrap();
+        assert_eq!((moved.at.x, moved.at.y), (8.0, 3.0));
+        // The base grip is untouched.
+        let base = grips.iter().find(|g| g.part == GripPart::Base).unwrap();
+        assert_eq!((base.at.x, base.at.y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn finish_with_no_target_point_is_a_no_op() {
+        let mut app = harness_with_linear();
+        let end = of_editor(&app).into_iter().find(|g| g.part == GripPart::End).unwrap();
+        start(&mut app, end);
+        finish(&mut app, None);
+        assert!(!dragging(&app));
+        let grips = of_editor(&app);
+        let moved = grips.iter().find(|g| g.part == GripPart::End).unwrap();
+        assert_eq!((moved.at.x, moved.at.y), (5.0, 0.0), "unchanged");
+    }
+}
