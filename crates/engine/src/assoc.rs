@@ -337,12 +337,17 @@ pub fn update(after: &mut Arc<Drawing>, before: &Drawing) -> usize {
 pub fn after_command(s: &mut crate::Session, before: Option<&Arc<Drawing>>, uid: Option<u64>) {
     let Some(before) = before else { return };
     let mut notes = Vec::new();
+    let mut run_array_path = false;
     if let Ok(st) = s.state_mut()
         && uid.is_none_or(|u| u == st.uid)
         && !Arc::ptr_eq(before, &st.doc)
     {
         update(&mut st.doc, before);
         notes = crate::cmd::hatch::refill_associative(&mut st.doc, before);
+        run_array_path = true;
+    }
+    if run_array_path {
+        crate::cmd::array::path::after_command(s, before);
     }
     notes.into_iter().for_each(|n| s.echo(n));
 }

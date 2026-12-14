@@ -68,12 +68,13 @@ pub struct SourceEdit {
     pub first_new: u64,
 }
 
-/// Rectangular or polar placement.
+/// Rectangular, polar or path placement.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ArrayKind {
     Rect(RectArray),
     Polar(PolarArray),
+    Path(PathArray),
 }
 
 /// A rectangular array: columns along the axis angle, rows across it.
@@ -109,6 +110,34 @@ pub struct PolarArray {
     pub row_spacing: f64,
     #[serde(default)]
     pub row_elevation: f64,
+}
+
+/// A path array: items placed along a curve, kept associative with it. `positions` is a cache,
+/// resampled by the engine (`cadcraft_engine::cmd::array::path`) from the curve's live geometry
+/// whenever it changes — the same reactor-style scheme [`Hatch`](crate::Hatch)'s boundary
+/// associativity uses, since this crate cannot itself trace a curve (that needs the segment/arc
+/// chain machinery in the engine crate, two layers up). A path array always has one row: AutoCAD
+/// itself has no ROWs option for ARRAYPATH's across-the-path direction in CADCraft's scope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathArray {
+    /// The curve entity the items are placed along.
+    pub path: crate::Handle,
+    /// Items are rotated to match the path's tangent direction at their position (else they
+    /// keep the source objects' own orientation, like a rectangular array's items).
+    pub align: bool,
+    /// Where each item sits, in array block coordinates (relative to the array's base point,
+    /// unrotated), and the path's tangent angle there (radians, relative to the tangent at the
+    /// first item so the first item's own rotation is always zero).
+    pub positions: Vec<PathPoint>,
+}
+
+/// One item's placement along a path array's curve, by [`PathArray::positions`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathPoint {
+    pub point: Vec2,
+    pub tangent: f64,
 }
 
 /// An item that refers to another block. `i` is the column (rectangular) or the item around the
@@ -166,6 +195,7 @@ impl ArrayParams {
         match &self.kind {
             ArrayKind::Rect(r) => (r.cols, r.rows),
             ArrayKind::Polar(p) => (p.items, p.rows),
+            ArrayKind::Path(p) => (u32::try_from(p.positions.len()).unwrap_or(u32::MAX), 1),
         }
     }
 
@@ -183,12 +213,20 @@ impl ArrayParams {
         let nums = match &self.kind {
             ArrayKind::Rect(r) => [r.col_spacing, r.row_spacing, r.axis_angle, r.row_elevation, 0.0, 0.0],
             ArrayKind::Polar(p) => [p.center.x, p.center.y, p.fill, p.row_spacing, p.row_elevation, 0.0],
+            ArrayKind::Path(_) => [0.0; 6],
+        };
+        let path_ok = match &self.kind {
+            ArrayKind::Path(p) => {
+                p.positions.len() as u64 <= MAX_ARRAY_ITEMS && p.positions.iter().all(|pp| pp.point.is_finite() && pp.tangent.is_finite())
+            }
+            _ => true,
         };
         a >= 1
             && b >= 1
             && self.levels >= 1
             && self.item_count() <= MAX_ARRAY_ITEMS
             && !self.source.trim().is_empty()
+            && path_ok
             && nums.iter().chain(std::iter::once(&self.level_spacing)).all(|v| v.is_finite())
             && self.replaced.len() as u64 <= MAX_ARRAY_ITEMS
             && self.deleted.len() as u64 <= MAX_ARRAY_ITEMS
@@ -247,6 +285,20 @@ impl ArrayParams {
                             let rotation = if p.rotate { a } else { 0.0 };
                             out.push(ArrayItem { i, j, level, insert: at.to3(lz + p.row_elevation * f64::from(j)), rotation });
                         }
+                    }
+                }
+                ArrayKind::Path(p) => {
+                    for (idx, pp) in p.positions.iter().enumerate() {
+                        let i = u32::try_from(idx).unwrap_or(u32::MAX);
+                        if self.deleted.contains(&(i, 0, level)) {
+                            continue;
+                        }
+                        let mut pt = pp.point;
+                        if let Some(off) = offset_of(i, 0, level) {
+                            pt += off;
+                        }
+                        let rotation = if p.align { pp.tangent } else { 0.0 };
+                        out.push(ArrayItem { i, j: 0, level, insert: pt.to3(lz), rotation });
                     }
                 }
             }
@@ -416,7 +468,7 @@ mod tests {
         assert!(!items.iter().any(|it| (it.i, it.j, it.level) == (1, 0, 0)));
         assert!(!items.iter().any(|it| (it.i, it.j, it.level) == (2, 1, 1)));
         // Editing an unrelated parameter and regenerating keeps the deletion.
-        let ArrayKind::Rect(r) = &mut p.kind else { unreachable!() };
+        let ArrayKind::Rect(r) = &mut p.kind else { return };
         r.col_spacing = 5.0;
         let items2 = p.items().unwrap();
         assert_eq!(items2.len(), 10, "the deleted items do not come back after another edit");

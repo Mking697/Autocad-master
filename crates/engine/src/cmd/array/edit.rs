@@ -432,6 +432,9 @@ fn apply_params(a: &mut ArrayParams, p: &Value, to_local: &Mat3) -> Result<()> {
                 k.center = to_local.apply(c);
             }
         }
+        // Path arrays don't take ARRAYEDIT's rectangular/polar parameters; re-run ARRAYPATH (or
+        // let the automatic path-change pass, `cmd::array::path::after_command`) to change them.
+        ArrayKind::Path(_) => {}
     }
     Ok(())
 }
@@ -702,11 +705,11 @@ impl Interactive for EditM {
         let p = self.params(s);
         let rect = p.as_ref().and_then(|p| match &p.kind {
             ArrayKind::Rect(r) => Some(r.clone()),
-            ArrayKind::Polar(_) => None,
+            ArrayKind::Polar(_) | ArrayKind::Path(_) => None,
         });
         let polar = p.as_ref().and_then(|p| match &p.kind {
             ArrayKind::Polar(k) => Some(k.clone()),
-            ArrayKind::Rect(_) => None,
+            ArrayKind::Rect(_) | ArrayKind::Path(_) => None,
         });
         let (levels, ls) = p.as_ref().map(|p| (p.levels, p.level_spacing)).unwrap_or((1, 0.0));
         let (cols, rows, cs, rs, elev) = match (&rect, &polar) {
@@ -833,6 +836,7 @@ impl Interactive for EditM {
                         match &mut p.kind {
                             ArrayKind::Rect(r) => r.cols = n,
                             ArrayKind::Polar(k) => k.items = n,
+                            ArrayKind::Path(_) => {}
                         }
                         Ok(())
                     })?;
@@ -847,6 +851,7 @@ impl Interactive for EditM {
                         match &mut p.kind {
                             ArrayKind::Rect(r) => r.rows = n,
                             ArrayKind::Polar(k) => k.rows = n,
+                            ArrayKind::Path(_) => {}
                         }
                         Ok(())
                     })?;
@@ -904,6 +909,7 @@ impl Interactive for EditM {
                         match &mut p.kind {
                             ArrayKind::Rect(r) => r.row_elevation = z,
                             ArrayKind::Polar(k) => k.row_elevation = z,
+                            ArrayKind::Path(_) => {}
                         }
                         Ok(())
                     })?;

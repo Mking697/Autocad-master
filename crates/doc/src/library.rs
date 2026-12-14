@@ -234,6 +234,129 @@ pub fn standard_patterns() -> Vec<HatchPattern> {
             },
             16.0,
         ),
+        HatchPattern {
+            name: "TRIANGLE",
+            description: "Triangular tiling: three line families 60 degrees apart",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.2), &[]), pl(60.0, (0.0, 0.0), (0.0, 0.2), &[]), pl(120.0, (0.0, 0.0), (0.0, 0.2), &[])],
+        },
+        HatchPattern {
+            name: "DIAMOND",
+            description: "Diamond lattice: dashed lines at plus/minus 45 degrees",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.1875), &[0.1875, -0.09375]), pl(135.0, (0.0, 0.0), (0.0, 0.1875), &[0.1875, -0.09375])],
+        },
+        HatchPattern {
+            name: "CHECKER",
+            description: "Checkerboard grid: dashed horizontal and vertical lines, offset half a cell",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.25), &[0.25, -0.25]), pl(90.0, (0.125, 0.0), (0.0, 0.25), &[0.25, -0.25])],
+        },
+        HatchPattern {
+            name: "SHINGLE",
+            description: "Shingle courses: horizontal coursing with staggered vertical joints",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.6), &[0.3, -0.3]),
+                pl(90.0, (0.3, 0.0), (0.0, 0.6), &[-0.3, 0.3]),
+            ],
+        },
+        HatchPattern {
+            name: "MASONRY",
+            description: "Concrete masonry unit coursing: tall block courses with staggered joints",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.4), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.8), &[0.4, -0.4]),
+                pl(90.0, (0.4, 0.0), (0.0, 0.8), &[-0.4, 0.4]),
+            ],
+        },
+        HatchPattern {
+            name: "MESH",
+            description: "Fine wire mesh: tight horizontal/vertical grid with a diagonal accent",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.0625), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.0625), &[]),
+                pl(45.0, (0.0, 0.0), (0.0, 0.25), &[0.0625, -0.1875]),
+            ],
+        },
+        HatchPattern {
+            name: "WAVE",
+            description: "Water ripples: horizontal lines with alternating long and short dashes",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.1875), &[0.3, -0.0625, 0.1, -0.0625])],
+        },
+        HatchPattern {
+            name: "INSULATION",
+            description: "Batt insulation: wide zigzag from two diagonal dashed families",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.25, 0.25), &[0.3, -0.05]), pl(135.0, (0.25, 0.0), (0.25, 0.25), &[0.3, -0.05])],
+        },
+        HatchPattern {
+            name: "TERRAZZO",
+            description: "Terrazzo flooring: scattered dot-and-dash speckles at three angles",
+            lines: vec![
+                pl(20.0, (0.0, 0.0), (0.09, 0.07), &[0.0, -0.18, 0.0, -0.09]),
+                pl(80.0, (0.0, 0.0), (0.11, 0.08), &[0.0, -0.2, 0.0, -0.1]),
+                pl(140.0, (0.0, 0.0), (0.085, 0.095), &[0.0, -0.15, 0.0, -0.08]),
+            ],
+        },
+        HatchPattern {
+            name: "GRAVEL",
+            description: "Loose gravel or aggregate: coarse angled dash-dot speckles",
+            lines: vec![pl(25.0, (0.0, 0.0), (0.3, 0.22), &[0.05, -0.35, 0.0, -0.18]), pl(110.0, (0.0, 0.0), (0.26, 0.2), &[0.05, -0.3, 0.0, -0.2])],
+        },
+        HatchPattern {
+            name: "PLANK",
+            description: "Wood plank flooring: long board lines with staggered end-seam ticks",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.5), &[]),
+                pl(90.0, (0.0, 0.0), (2.0, 1.0), &[0.05, -1.95]),
+                pl(90.0, (1.0, 0.5), (2.0, 1.0), &[0.05, -1.95]),
+            ],
+        },
+        HatchPattern {
+            name: "CORK",
+            description: "Cork texture: fine short dashes at three angles",
+            lines: vec![
+                pl(10.0, (0.0, 0.0), (0.05, 0.045), &[0.015, -0.05]),
+                pl(95.0, (0.0, 0.0), (0.055, 0.05), &[0.015, -0.055]),
+                pl(170.0, (0.0, 0.0), (0.045, 0.04), &[0.015, -0.045]),
+            ],
+        },
+        HatchPattern {
+            name: "BASKETWEAVE",
+            description: "Basket-weave tiling: alternating horizontal and vertical dashed strips",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.5), &[0.5, -0.5]), pl(90.0, (0.25, 0.25), (0.0, 0.5), &[0.5, -0.5])],
+        },
+        HatchPattern {
+            name: "SCALES",
+            description: "Fish-scale shingles: shallow alternating dashed rows",
+            lines: vec![pl(15.0, (0.0, 0.0), (0.0, 0.2), &[0.25, -0.05]), pl(-15.0, (0.0, 0.1), (0.0, 0.2), &[0.25, -0.05])],
+        },
+        HatchPattern {
+            name: "STARS",
+            description: "Scattered small stars: four short-dash families 45 degrees apart",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.3, 0.3), &[0.06, -0.24]),
+                pl(45.0, (0.0, 0.0), (0.3, 0.3), &[0.06, -0.24]),
+                pl(90.0, (0.0, 0.0), (0.3, 0.3), &[0.06, -0.24]),
+                pl(135.0, (0.0, 0.0), (0.3, 0.3), &[0.06, -0.24]),
+            ],
+        },
+        HatchPattern {
+            name: "CLAYTILE",
+            description: "Clay roof tile: vertical ribs with coarse horizontal coursing",
+            lines: vec![pl(90.0, (0.0, 0.0), (0.0, 0.1875), &[]), pl(0.0, (0.0, 0.0), (0.0, 0.75), &[0.5, -0.25])],
+        },
+        HatchPattern {
+            name: "FLAGSTONE",
+            description: "Flagstone paving: irregular joints from three angled dashed families",
+            lines: vec![
+                pl(5.0, (0.0, 0.0), (0.0, 0.6), &[0.4, -0.2, 0.15, -0.15]),
+                pl(100.0, (0.0, 0.0), (0.0, 0.55), &[0.35, -0.25, 0.2, -0.1]),
+                pl(205.0, (0.0, 0.0), (0.0, 0.5), &[0.3, -0.2]),
+            ],
+        },
+        HatchPattern {
+            name: "TWEED",
+            description: "Woven fabric texture: fine short dashes crossing at a shallow angle",
+            lines: vec![pl(10.0, (0.0, 0.0), (0.04, 0.05), &[0.08, -0.04]), pl(100.0, (0.0, 0.0), (0.04, 0.05), &[0.08, -0.04])],
+        },
     ]
 }
 

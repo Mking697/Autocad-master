@@ -116,6 +116,10 @@ pub fn array_grips(d: &Drawing, insert: Handle) -> Vec<ArrayGrip> {
             ]
         }
         ArrayKind::Polar(k) => polar_grips(&p, k, &world, &toward),
+        // A path array's count is edited by re-running ARRAYPATH (no count/angle grip yet, as
+        // AutoCAD's own path array exposes a different grip set — the items/items-row handles —
+        // that CADCraft does not draw).
+        ArrayKind::Path(_) => Vec::new(),
     };
     out.retain(|g| g.at.is_finite() && g.dir.is_finite());
     out
