@@ -1068,3 +1068,64 @@ fn wide_polyline_centre_line_is_drawn_on_screen_only() {
         assert_eq!(lines(&see_through), 0, "{lt}: a transparent band gets no hairline");
     }
 }
+
+// ---------- hatch pattern library breadth (gaps/hatch-pattern-library) ----------
+
+#[test]
+fn pattern_library_grew_well_beyond_the_original_23() {
+    let names: Vec<&str> = cadcraft_doc::library::standard_patterns().iter().map(|p| p.name).collect();
+    assert!(names.len() >= 40, "expected the library to grow meaningfully past 23 patterns: {} ({names:?})", names.len());
+    // Every name is still unique (a duplicate would silently shadow an existing preset).
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), names.len(), "duplicate pattern name in the library: {names:?}");
+    for new in ["TRIANGLE", "DIAMOND", "CHECKER", "SHINGLE", "MASONRY", "MESH", "WAVE", "INSULATION", "TERRAZZO", "GRAVEL", "PLANK", "CORK"] {
+        assert!(names.contains(&new), "missing new pattern {new}");
+    }
+}
+
+/// Every pattern in the library renders (produces finite geometry, never panics) on ordinary,
+/// degenerate and extreme-scale boundary geometry — the never-crash regression this task asked
+/// for new pattern definitions to carry.
+#[test]
+fn every_library_pattern_renders_on_edge_case_geometry_without_panicking() {
+    let d = cadcraft_doc::Drawing::new_imperial();
+    // A normal square, a degenerate (zero-area, collinear) "loop", and a single repeated point.
+    let boxes: [&[(f64, f64)]; 3] =
+        [&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)], &[(0.0, 0.0), (4.0, 0.0), (8.0, 0.0)], &[(1.0, 1.0), (1.0, 1.0), (1.0, 1.0)]];
+    for p in cadcraft_doc::library::standard_patterns() {
+        if p.lines.is_empty() {
+            continue; // SOLID has no line families to sweep.
+        }
+        for scale in [1e-6, 1.0, 1e6] {
+            for pts in &boxes {
+                let verts: Vec<PolyVertex> = pts.iter().map(|&(x, y)| PolyVertex::new(Vec2::new(x, y))).collect();
+                let h = Hatch {
+                    pattern: p.name.into(),
+                    solid: false,
+                    loops: vec![HatchLoop { vertices: verts, outer: true, sources: Vec::new() }],
+                    scale,
+                    angle: 0.3,
+                    associative: false,
+                    style: 0,
+                    elevation: 0.0,
+                    gradient: None,
+                    origin: Vec2::ZERO,
+                    background: None,
+                    pattern_lines: Vec::new(),
+                    mpolygon: false,
+                };
+                let loops = loops_of(&h);
+                // Full detail and a coarse on-screen pass both must stay finite.
+                for px in [0.0, 0.01] {
+                    let runs = crate::hatch::pattern_lines(&d, &h, &loops, px, None);
+                    for run in &runs {
+                        assert!(run.iter().all(|v| v.is_finite()), "{}: non-finite point at scale {scale}", p.name);
+                    }
+                }
+                assert!(!crate::hatch::reads_solid(&d, &h, f64::NAN), "{}: a NaN pixel size must not be treated as solid (never-crash)", p.name);
+            }
+        }
+    }
+}

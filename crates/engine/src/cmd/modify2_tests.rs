@@ -653,15 +653,28 @@ fn arraypath_json_and_command_line() {
     let mut s = Session::new();
     let dot = h(&s.execute("circle", &json!({"center": [0, 1], "radius": 0.25})).unwrap());
     let path = h(&s.execute("line", &json!({"points": [[0, 0], [10, 0]]})).unwrap());
+    // Associative by default (ARRAYASSOCIATIVITY): the result is one block reference, not a
+    // flat list of copies.
     let r = s.execute("arraypath", &json!({"handles": [dot], "path": path, "count": 6})).unwrap();
-    assert_eq!(r["handles"].as_array().unwrap().len(), 5);
+    assert!(r["associative"].as_bool().unwrap_or(false), "{r}");
+    let arr_handle = r["handle"].as_str().unwrap().to_string();
+    let d = s.doc().unwrap();
+    let e = d.entity(Handle::parse_hex(&arr_handle).unwrap()).unwrap();
+    let p = d.array_params(e).unwrap();
+    assert!(matches!(&p.kind, cadcraft_doc::ArrayKind::Path(pa) if pa.positions.len() == 6));
+    s.execute("u", &json!({})).unwrap();
+
+    // Non-associative (plain copies), as the previous behaviour: a flat list of handles, the
+    // last one translated to the far end of the path.
+    let r = s.execute("arraypath", &json!({"handles": [dot], "path": path, "count": 6, "associative": false})).unwrap();
+    assert_eq!(r["created"].as_u64(), Some(5));
     assert!(matches!(last(&s), EntityKind::Circle(c) if near(c.center.xy(), 10.0, 1.0)));
-    let r = s.execute("arraypath", &json!({"handles": [dot], "path": path, "spacing": 4})).unwrap();
-    assert_eq!(r["handles"].as_array().unwrap().len(), 2);
+    let r = s.execute("arraypath", &json!({"handles": [dot], "path": path, "spacing": 4, "associative": false})).unwrap();
+    assert_eq!(r["created"].as_u64(), Some(2));
     // Aligned along an arc: the copy turns with the tangent.
     let arc = h(&s.execute("arc", &json!({"center": [0, 20], "radius": 5, "start": 0, "end": 180})).unwrap());
     let tick = h(&s.execute("line", &json!({"points": [[5, 20], [6, 20]]})).unwrap());
-    s.execute("arraypath", &json!({"handles": [tick], "path": arc, "count": 2})).unwrap();
+    s.execute("arraypath", &json!({"handles": [tick], "path": arc, "count": 2, "associative": false})).unwrap();
     assert!(matches!(last(&s), EntityKind::Line(l) if near(l.a.xy(), -5.0, 20.0) && near(l.b.xy(), -6.0, 20.0)));
     assert!(s.execute("arraypath", &json!({"handles": [dot], "path": dot})).is_err());
 
@@ -672,7 +685,59 @@ fn arraypath_json_and_command_line() {
     s.cmdline("").unwrap();
     s.cmdline("5,0 3").unwrap();
     assert!(s.running.is_none(), "{}", s.prompt_text());
-    assert_eq!(s.doc().unwrap().model.len(), 4);
+    // Associative: the circle moved into a source block and the array adds one block reference
+    // beside the path, instead of 2 more flat copies.
+    assert_eq!(s.doc().unwrap().model.len(), 2);
+    let d = s.doc().unwrap();
+    let arr = d.model.iter().find(|e| d.array_params(e).is_some()).unwrap();
+    let p = d.array_params(arr).unwrap();
+    assert!(matches!(&p.kind, cadcraft_doc::ArrayKind::Path(pa) if pa.positions.len() == 3));
+}
+
+/// Associativity: a path array's items follow the path curve's own edits (#gaps/arraypath).
+#[test]
+fn arraypath_associative_follows_the_path_after_it_is_edited() {
+    let mut s = Session::new();
+    let dot = h(&s.execute("circle", &json!({"center": [0, 0], "radius": 0.1})).unwrap());
+    let path = h(&s.execute("line", &json!({"points": [[0, 0], [10, 0]]})).unwrap());
+    let r = s.execute("arraypath", &json!({"handles": [dot], "path": path, "count": 3})).unwrap();
+    let arr = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+
+    let positions_of = |s: &Session| -> Vec<cadcraft_geom::Vec2> {
+        let d = s.doc().unwrap();
+        let e = d.entity(arr).unwrap();
+        let p = d.array_params(e).unwrap();
+        let cadcraft_doc::ArrayKind::Path(pa) = &p.kind else { panic!("not a path array") };
+        pa.positions.iter().map(|pp| pp.point).collect()
+    };
+    let before = positions_of(&s);
+    assert_eq!(before.len(), 3);
+    assert!(before[2].near(cadcraft_geom::Vec2::new(10.0, 0.0), 1e-6), "{before:?}");
+
+    // Stretch the path to twice its length: the array's items re-follow it without another
+    // ARRAYPATH call.
+    s.execute("stretch", &json!({"handles": [path], "window": [[9, -1], [11, 1]], "delta": [10, 0]})).unwrap();
+    let after = positions_of(&s);
+    assert_eq!(after.len(), 3, "the item count does not change, only their spacing");
+    assert!(after[2].near(cadcraft_geom::Vec2::new(20.0, 0.0), 1e-6), "{after:?}");
+    assert_ne!(before, after, "the array did resample from the stretched path");
+}
+
+/// Erasing the path leaves the array's last placement untouched (like a hatch that loses its
+/// boundary keeps its last shape) instead of panicking or silently vanishing.
+#[test]
+fn arraypath_associative_survives_the_path_being_erased() {
+    let mut s = Session::new();
+    let dot = h(&s.execute("circle", &json!({"center": [0, 0], "radius": 0.1})).unwrap());
+    let path = h(&s.execute("line", &json!({"points": [[0, 0], [10, 0]]})).unwrap());
+    let r = s.execute("arraypath", &json!({"handles": [dot], "path": path, "count": 3})).unwrap();
+    let arr = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+    s.execute("erase", &json!({"handles": [path]})).unwrap();
+    // The array's block reference is still there with its last-known placement; nothing panics.
+    let d = s.doc().unwrap();
+    assert!(d.entity(arr).is_some());
+    let e = d.entity(arr).unwrap();
+    assert!(d.array_params(e).is_some(), "the array keeps its parameters even though the path is gone");
 }
 
 #[test]

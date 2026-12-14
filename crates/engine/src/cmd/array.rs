@@ -23,6 +23,7 @@ use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, St
 
 mod edit;
 mod grip;
+pub(crate) mod path;
 
 /// Most preview entities drawn while the array is edited.
 const PREVIEW_LIMIT: usize = 2000;
@@ -53,13 +54,14 @@ pub fn specs() -> Vec<CommandSpec> {
     .into_iter()
     .chain(edit::specs())
     .chain(grip::specs())
+    .chain(path::specs())
     .collect()
 }
 
 // ---------------- geometry ----------------
 
 /// Array parameters around `kind` (the source block is named when the array is made).
-fn params(kind: ArrayKind, levels: u64, level_spacing: f64) -> ArrayParams {
+pub(super) fn params(kind: ArrayKind, levels: u64, level_spacing: f64) -> ArrayParams {
     ArrayParams {
         source: "*".into(),
         kind,
@@ -78,7 +80,7 @@ fn count32(n: u64) -> u32 {
 
 /// World transforms of the items of `p` with its base point at `base`, except the first item
 /// (the source objects themselves) and items above the first level (copies are flat).
-fn item_mats(p: &ArrayParams, base: Vec2) -> Vec<Mat3> {
+pub(super) fn item_mats(p: &ArrayParams, base: Vec2) -> Vec<Mat3> {
     p.items()
         .unwrap_or_default()
         .into_iter()
@@ -111,7 +113,7 @@ fn nesting(d: &Drawing, ents: &[&Entity], memo: &mut HashMap<String, usize>, dep
 }
 
 /// ARRAYASSOCIATIVITY: whether new arrays start associative (on unless set to 0).
-fn assoc_default(s: &Session) -> bool {
+pub(super) fn assoc_default(s: &Session) -> bool {
     s.doc().map(|d| d.header.i64("ARRAYASSOCIATIVITY", 1) != 0).unwrap_or(true)
 }
 
@@ -171,7 +173,7 @@ pub(crate) fn make_assoc(s: &mut Session, objs: &[Handle], base: Vec2, mut p: Ar
 
 /// Create the array: associative (one block reference) or separate copies. Returns the JSON
 /// result: the array's handle when associative, and the number of copies the array adds.
-fn create(s: &mut Session, objs: &[Handle], base: Vec2, p: ArrayParams, assoc: bool) -> Result<Value> {
+pub(super) fn create(s: &mut Session, objs: &[Handle], base: Vec2, p: ArrayParams, assoc: bool) -> Result<Value> {
     let copies = p.item_count().saturating_sub(1).saturating_mul(objs.len() as u64);
     if assoc {
         let h = make_assoc(s, objs, base, p)?;
@@ -442,7 +444,7 @@ impl Interactive for ArrayM {
         };
         let objs = self.objs.clone();
         let (m, step): (Box<dyn Interactive>, Step) = match kind {
-            "PAth" => (Box::new(super::modify2::PathArrayM::with_objects(objs)), Step::Continue),
+            "PAth" => (Box::new(path::PathArrayM::with_objects(objs)), Step::Continue),
             "POlar" => {
                 let mut m = PolarM::with_objects(objs);
                 let step = m.ready(s);
