@@ -73,13 +73,16 @@ Breakdown by what's left, cheapest/most-blocking first:
    `docs/gaps.md`'s Top-10 #3 entry): ellipse∩ellipse and ellipse∩spline/spline∩spline exact
    intersection (currently tessellated chord approximations); ellipse/spline OFFSET as a real
    curve, not a tessellated polyline. Line∩ellipse is already exact (closed 2026-11-24).
-3. **Annotation depth** (≈60–90 h): DimStyle's remaining 11 colour/block/linetype/lineweight
-   pickers and 7-tab layout; MTEXT in-place editing + FIELD; MLEADER collection block model +
-   `blockAttribs` key/value UI; table formulas as real FIELD objects. (The Geometric Tolerance
-   dialog landed — see F8.)
-4. **Hatch, arrays, attributes depth** (≈25–40 h): ARRAYPATH associativity, ARRAYEDIT item
-   deletion/key points (array grip editing itself landed 2026-12-12); MPOLYGON creation/edit;
-   pattern-library breadth (23/~85 today).
+3. **Annotation depth** (≈55–85 h): DimStyle's 7-tab layout (all 13 colour/block/linetype/lineweight
+   pickers were already landed 2026-12-01, per the F7 row below — re-verified 2026-12-14: zero
+   `DimStyle` fields of those kinds remain on a raw numeric/text widget); MTEXT in-place editing +
+   FIELD; MLEADER collection block model + `blockAttribs` key/value UI; table formulas as real
+   FIELD objects. (The Geometric Tolerance dialog and LEADER/QLEADER GD&T annotation landed
+   2026-12-14 — see F8, re-verified the same day.)
+4. **Hatch, arrays, attributes depth** (≈20–30 h): ARRAYPATH associativity and pattern-library
+   breadth (23/~85 today) remain; ARRAYEDIT item deletion/key-point editing landed 2026-12-14
+   (array grip editing itself landed 2026-12-12), and MPOLYGON creation/edit (a real
+   `mpolygon`/`mpolygonedit` command pair, not just DXF-import-as-Hatch) landed the same day.
 5. **File-exchange depth for 2D files specifically** (≈100–160 h + owner): whole custom-class DWG
    entities (acadrust gap), a real licensed DWG/DXF corpus and an actual AutoCAD black-box
    comparison (needs the owner's files + AutoCAD access — can't be scheduled in agent-hours
