@@ -32,6 +32,12 @@ libc = "0.2"
 # BOQ/BOQPUF Excel (.xlsx) export (MIT OR Apache-2.0, pure Rust).
 rust_xlsxwriter = "0.89"
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Same BOQ/BOQPUF .xlsx export, built fully in memory (`save_to_buffer`, no filesystem) for a
+# browser download; the `wasm` feature swaps its document-created timestamp to a JS clock since
+# wasm32 has no native `SystemTime::now()`.
+rust_xlsxwriter = { version = "0.89", features = ["wasm"] }
+
 [dev-dependencies]
 # Real DXF files for the external reference tests (io is a lower layer).
 cadcraft-io = { workspace = true }

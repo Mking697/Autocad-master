@@ -27,7 +27,7 @@ pub(super) const PARAMS: &str = "{space?: current|model|all (default all)|<layou
     ratesFile?: path (a JSON file shaped like `rates`; used only when `rates` itself is not given), \
     includeImpliedLoops?: boolean (default false; gross XY areas, no hole/overlap subtraction), \
     exportCsv?: path, exportXlsx?: path (a real .xlsx workbook, same breakdown as exportCsv; \
-    native only, not available on the web build)} → \
+    native: written to that path; web: delivered as a browser download named after it)} → \
     {layers: {layer: {lengthTotal, areaTotal, blocks: {name: count}}}, costByLayer?, totalCost?, \
     impliedLoopCount, impliedLoops: [{layer, area, members: [handle]}], \
     csvPath?, xlsxPath?, entityCount, message}";
@@ -183,12 +183,12 @@ fn write_csv(cmd: &str, path: &str, totals: &BTreeMap<String, LayerTotals>, rate
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = out;
-        Err(bad(cmd, "exportCsv is not available on the web; there is no file system"))
+        deliver_to_browser(cmd, path, "text/csv", out.as_bytes())
     }
 }
 
-/// Write the same layer breakdown to `path` as a real .xlsx workbook.
+/// Write the same layer breakdown to `path` as a real .xlsx workbook (native: a file at `path`;
+/// web: a browser download named after `path`, via [`deliver_to_browser`]).
 fn write_xlsx(cmd: &str, path: &str, totals: &BTreeMap<String, LayerTotals>, rates: Option<&BTreeMap<String, LayerRate>>) -> Result<()> {
     let headers = ["Layer", "Length Total", "Area Total", "Blocks", "Cost"];
     let rows: Vec<Vec<String>> = totals
@@ -199,7 +199,24 @@ fn write_xlsx(cmd: &str, path: &str, totals: &BTreeMap<String, LayerTotals>, rat
             vec![layer.clone(), t.length.to_string(), t.area.to_string(), blocks, cost]
         })
         .collect();
-    crate::xlsx_export::write_table(path, &headers, &rows).map_err(|e| bad(cmd, e))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::xlsx_export::write_table(path, &headers, &rows).map_err(|e| bad(cmd, e))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = crate::xlsx_export::table_bytes(&headers, &rows).map_err(|e| bad(cmd, e))?;
+        deliver_to_browser(cmd, path, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", &bytes)
+    }
+}
+
+/// On the web build (no filesystem), hand `bytes` to the host's installed browser-download hook
+/// ([`crate::cmd::file::deliver`]) under the file name part of `path`, with the right MIME type.
+#[cfg(target_arch = "wasm32")]
+fn deliver_to_browser(cmd: &str, path: &str, mime: &str, bytes: &[u8]) -> Result<()> {
+    let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    let deliver = crate::cmd::file::deliver().ok_or_else(|| bad(cmd, "export is not available in this build"))?;
+    deliver(name, mime, bytes).map_err(|e| bad(cmd, format!("{name}: {e}")))
 }
 
 /// Add implied closed-loop areas (loose LINE/ARC chains that close up, detected by

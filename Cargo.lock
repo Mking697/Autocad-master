@@ -3707,6 +3707,8 @@ version = "0.89.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a34eb37ee39e82b74f8a56cf0fe425586cee6e721839f14469d2648352651db"
 dependencies = [
+ "js-sys",
+ "wasm-bindgen",
  "zip 4.6.1",
 ]
 

@@ -35,8 +35,8 @@ pub(super) const PARAMS: &str = "{job?: JobSpec, room?: RoomSpec (either one; `r
     alongside `fromDrawing` overrides that one field on top of what was read), \
     density?: number (default 40, PUF chemical density kg/m3; ignored when `job` \
     already states it), at?: [x,y] (insert one printed table per room, stacked downward), \
-    exportCsv?: path, exportXlsx?: path (a real .xlsx workbook, same shop columns; native \
-    only, not available on the web build)} → \
+    exportCsv?: path, exportXlsx?: path (a real .xlsx workbook, same shop columns; native: \
+    written to that path; web: delivered as a browser download named after it)} → \
     {blocks: [{title, spec, rows: [...], totals}], flashing: [{room, rows, totalRmtr}], \
     tableHandles?: [handle], csvPath?, xlsxPath?, message}";
 
@@ -246,13 +246,13 @@ fn write_csv(cmd: &str, path: &str, blocks: &[BoqBlock]) -> Result<()> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = out;
-        Err(bad(cmd, "exportCsv is not available on the web; there is no file system"))
+        deliver_to_browser(cmd, path, "text/csv", out.as_bytes())
     }
 }
 
 /// All blocks' rows as one .xlsx workbook, same shop columns as [`insert_tables`]'s printed
-/// table (`COLUMNS`/`row_cells`) plus a leading `Room` column distinguishing the blocks.
+/// table (`COLUMNS`/`row_cells`) plus a leading `Room` column distinguishing the blocks. Native:
+/// a file at `path`; web: a browser download named after `path`, via [`deliver_to_browser`].
 fn write_xlsx(cmd: &str, path: &str, blocks: &[BoqBlock]) -> Result<()> {
     let mut headers: Vec<&str> = vec!["Room"];
     headers.extend_from_slice(COLUMNS);
@@ -264,7 +264,24 @@ fn write_xlsx(cmd: &str, path: &str, blocks: &[BoqBlock]) -> Result<()> {
             rows.push(row);
         }
     }
-    crate::xlsx_export::write_table(path, &headers, &rows).map_err(|e| bad(cmd, e))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::xlsx_export::write_table(path, &headers, &rows).map_err(|e| bad(cmd, e))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = crate::xlsx_export::table_bytes(&headers, &rows).map_err(|e| bad(cmd, e))?;
+        deliver_to_browser(cmd, path, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", &bytes)
+    }
+}
+
+/// On the web build (no filesystem), hand `bytes` to the host's installed browser-download hook
+/// ([`crate::cmd::file::deliver`]) under the file name part of `path`, with the right MIME type.
+#[cfg(target_arch = "wasm32")]
+fn deliver_to_browser(cmd: &str, path: &str, mime: &str, bytes: &[u8]) -> Result<()> {
+    let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    let deliver = crate::cmd::file::deliver().ok_or_else(|| bad(cmd, "export is not available in this build"))?;
+    deliver(name, mime, bytes).map_err(|e| bad(cmd, format!("{name}: {e}")))
 }
 
 fn run_boqpuf(s: &mut Session, p: &Value) -> Result<Value> {
