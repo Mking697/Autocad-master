@@ -345,6 +345,62 @@ struct Style {
     fields: Vec<Field>,
 }
 
+impl Field {
+    /// The command-param key every variant carries as its first element.
+    fn key(&self) -> &'static str {
+        match self {
+            Field::Num(k, ..)
+            | Field::Bool(k, ..)
+            | Field::Choice(k, ..)
+            | Field::NumericChoice(k, ..)
+            | Field::DxfLineweight(k, ..)
+            | Field::Color(k, ..)
+            | Field::NameChoice(k, ..)
+            | Field::BlockChoice(k, ..) => k,
+        }
+    }
+}
+
+/// AutoCAD's real Dimension Style dialog tabs, in the order the tab bar shows them.
+const DIMSTYLE_TABS: &[&str] = &["Lines", "Symbols and Arrows", "Text", "Fit", "Primary Units", "Alternate Units", "Tolerances"];
+
+/// Which [`DIMSTYLE_TABS`] index a DimStyle field key belongs on, matching AutoCAD's grouping.
+/// Exhaustive over every key `dimstyle()` constructs; `_` catches the Tolerances-tab keys
+/// (`tolerance`, `tolPlus`, `tolMinus`, `tolDecimals`, `tolScale`, `tolZeroSuppression`,
+/// `tolJust`, `limits`) so a future field defaults onto the tab it is most likely to belong to.
+fn dimstyle_tab(key: &str) -> usize {
+    match key {
+        "dimLineweight" | "extLineweight" | "dimLineColor" | "extLineColor" | "dimLinetype" | "extLinetype1" | "extLinetype2" | "extOffset"
+        | "extExtend" | "baselineSpacing" | "dimLineExtend" | "suppressExt1" | "suppressExt2" | "suppressDim1" | "suppressDim2" | "fixedExt"
+        | "fixedExtLength" => 0, // Lines
+        "arrowBlock" | "arrowBlock1" | "arrowBlock2" | "leaderArrowBlock" | "arrowSize" | "tickSize" | "centerMark" | "arcSymbol" | "jogAngle" => 1, // Symbols and Arrows
+        "textColor"
+        | "textFillColor"
+        | "textFill"
+        | "textHeight"
+        | "textGap"
+        | "textAbove"
+        | "textVerticalPos"
+        | "textStyle"
+        | "textJust"
+        | "textInsideHorizontal"
+        | "textOutsideHorizontal"
+        | "textInside" => 2, // Text
+        "fit" | "scale" | "annotative" | "suppressOutsideArrows" | "forceLineInside" | "userPositionedText" => 3, // Fit
+        "linearUnit"
+        | "decimals"
+        | "angularDecimals"
+        | "linearFactor"
+        | "zeroSuppression"
+        | "round"
+        | "fractionFormat"
+        | "angularUnit"
+        | "angularZeroSuppression" => 4, // Primary Units
+        "alt" | "altUnit" | "altDecimals" | "altRound" | "altFactor" | "altZeroSuppression" | "altTolDecimals" | "altTolZeroSuppression" => 5, // Alternate Units
+        _ => 6, // Tolerances
+    }
+}
+
 fn text_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     let Ok(d) = app.session.doc() else {
         no_drawing(ctx, "Text Style", open);
@@ -368,7 +424,7 @@ fn text_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action 
         styles.push(Style { name: s.name, fields: Vec::new() });
     }
     let current = d.header.str("TEXTSTYLE", "Standard");
-    style_manager(ctx, open, "Text Style", "style", &current, &styles)
+    style_manager(ctx, open, "Text Style", "style", &current, &styles, None)
 }
 
 fn table_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
@@ -394,7 +450,7 @@ fn table_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action
         styles.push(Style { name: s.name, fields: Vec::new() });
     }
     let current = d.header.str("CTABLESTYLE", "Standard");
-    style_manager(ctx, open, "Table Style", "tablestyle", &current, &styles)
+    style_manager(ctx, open, "Table Style", "tablestyle", &current, &styles, None)
 }
 
 fn mleader_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
@@ -427,7 +483,7 @@ fn mleader_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Acti
         styles.push(Style { name: s.name, fields: Vec::new() });
     }
     let current = d.header.str("CMLEADERSTYLE", "Standard");
-    style_manager(ctx, open, "Multileader Style", "mleaderstyle", &current, &styles)
+    style_manager(ctx, open, "Multileader Style", "mleaderstyle", &current, &styles, None)
 }
 
 /// Numeric (incl. 0/255 small-integer) field, label, DimStyle field accessor.
@@ -604,12 +660,23 @@ fn dimstyle(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         styles.push(Style { name: s.name, fields: Vec::new() });
     }
     let current = d.header.str("DIMSTYLE", "Standard");
-    style_manager(ctx, open, "Dimension Style Manager", "dimstyle", &current, &styles)
+    style_manager(ctx, open, "Dimension Style Manager", "dimstyle", &current, &styles, Some((DIMSTYLE_TABS, dimstyle_tab)))
 }
 
 /// A style list (set current, new) beside the selected style's properties. `cmd` takes
-/// `{name, <field>: value, current?}`.
-fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'static str, current: &str, styles: &[Style]) -> Action {
+/// `{name, <field>: value, current?}`. `tabs`, when given, is AutoCAD's named tab bar (e.g.
+/// DimStyle's Lines / Symbols and Arrows / Text / Fit / Primary Units / Alternate Units /
+/// Tolerances) plus the function mapping a field key to its tab index; the other style managers
+/// pass `None` and keep the flat single-page grid.
+fn style_manager(
+    ctx: &egui::Context,
+    open: &mut bool,
+    title: &str,
+    cmd: &'static str,
+    current: &str,
+    styles: &[Style],
+    tabs: Option<(&'static [&'static str], fn(&str) -> usize)>,
+) -> Action {
     let t = Tokens::get();
     let sel_key = format!("{cmd}_sel");
     let new_key = format!("{cmd}_new");
@@ -651,9 +718,29 @@ fn style_manager(ctx: &egui::Context, open: &mut bool, title: &str, cmd: &'stati
             });
             right.label(RichText::new(format!("Properties of {sel}")).strong());
             let Some(style) = styles.iter().find(|s| s.name == sel) else { return };
+            let tab_key = format!("{cmd}_tab");
+            let selected_tab = tabs.map(|(names, _)| {
+                let saved = temp::<usize>(right.ctx(), &tab_key).unwrap_or(0);
+                let mut sel_tab = saved.min(names.len().saturating_sub(1));
+                right.horizontal_wrapped(|ui| {
+                    for (i, name) in names.iter().enumerate() {
+                        if ui.selectable_label(i == sel_tab, *name).clicked() {
+                            sel_tab = i;
+                        }
+                    }
+                });
+                right.separator();
+                set_temp(right.ctx(), &tab_key, sel_tab);
+                sel_tab
+            });
             egui::ScrollArea::vertical().id_salt((cmd, "props_scroll")).max_height(400.0).auto_shrink([false, true]).show(right, |ui| {
                 egui::Grid::new((cmd, "props")).num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
                     for f in &style.fields {
+                        if let (Some((_, tab_of)), Some(wanted)) = (tabs, selected_tab)
+                            && tab_of(f.key()) != wanted
+                        {
+                            continue;
+                        }
                         let change = match f {
                             Field::Num(key, label, v) => {
                                 // Not clamped to >= 0 here: some fields are meaningfully negative
