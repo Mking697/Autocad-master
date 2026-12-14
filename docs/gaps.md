@@ -781,6 +781,52 @@ a phase is fine.
         curve, not just intersection points) and don't reduce to the root-finding work above.
       Pick up any of these three only with dedicated session time budgeted for research,
       implementation and extensive correctness testing -- not as a quick continuation.
+      **Session, 2026-12-14 (subagent/exact-geometry): all three remaining geometry primitives
+      landed in `crates/geom`** -- `ellipse_ellipse`, `ellipse_spline` and `spline_spline`
+      (`curve_intersect.rs`) plus `Ellipse::offset_curve`/`Spline::offset_curve`
+      (`offset_curve.rs`). Approach actually used (the "Newton-refine from a tessellated
+      estimate" option this row itself flagged as acceptable, not the quartic-resultant one):
+      an ellipse converts losslessly to a rational quadratic B-spline (`Spline::from_ellipse`,
+      already exact and already tested by `nurbs.rs`'s `conic_arcs_are_exact`), so
+      ellipse∩ellipse and ellipse∩spline both reduce to the one general spline∩spline problem --
+      recursive Bézier subdivision with control-polygon bounding-box rejection (an exact,
+      industry-standard curve-curve intersection method, not "more segments"), converging each
+      candidate to machine precision with a two-variable Newton polish on the curves' own exact
+      derivatives. Proved against known analytic cases: two circles-as-ellipses at a known
+      3-4-5 crossing, a tangent pair, a non-intersecting pair, two identical (coincident)
+      ellipses correctly reporting no discrete intersections (same convention `circle_circle`
+      already uses for identical circles), two ellipses crossing at an algebraically-checked
+      point, an ellipse crossing a straight-line spline at a known point and at a tangency, and
+      two crossing line-splines -- 9 new tests in `curve_intersect.rs`, all independently
+      verified (e.g. each hit's recovered ellipse/spline parameter is checked to re-evaluate to
+      the same point). Offsets: the true analytic offset of an ellipse is in general a quartic
+      algebraic curve (not an ellipse -- a circle is the one exception, tested), and a NURBS
+      offset is in general not even rational (Farouki & Neff); both are honestly documented as
+      such in `offset_curve.rs`'s module doc, and both use the same adaptive-sample-the-exact-
+      formula-then-fit-a-B-spline-within-tolerance approach, the accepted practice in mainstream
+      CAD kernels for exactly this reason. Proved with a circle-stays-a-circle case (the offset
+      of a circle *is* exact), a brute-force-angular-scan independent nearest-point check on a
+      genuinely elliptical case, an elliptical arc's trimmed endpoints, a straight line spline's
+      exact perpendicular offset, and a circular-arc spline's offset matching its known radius --
+      6 new tests in `offset_curve.rs`. Both modules also carry a dedicated hostile-input test
+      (NaN/infinite/zero-length/negative-ratio ellipses and splines, NaN weights, NaN knots,
+      extreme `d`/`tol`) proving no panic, matching the project's `hostile_params_never_panic`
+      pattern. All work is bounded against hostile/degenerate/coincident input: a shared node
+      budget (200,000) and candidate cap (512) on the subdivision search, and a shared sample
+      budget (65,536) plus depth cap (24) on the offset sampler, so pathological or fully
+      overlapping curves return a capped-but-safe result rather than hanging; discovered along
+      the way (not fixed, out of this row's scope and already independently tested/shipped):
+      `Ellipse::closest` (landed 2026-11-24, see above) returns a measurably wrong (too-small)
+      distance for at least one off-centre, non-circular, eccentric ellipse case -- confirmed by
+      an independent brute-force angular scan in this session's own tests, which is why the new
+      offset tests verify nearest-point distance by brute-force scan rather than by calling
+      `Ellipse::closest`. **Still open, and why this row isn't closed yet:** none of the engine
+      consumers (OSNAP, TRIM/EXTEND, the OFFSET command) have been wired to the new
+      `ellipse_ellipse`/`ellipse_spline`/`spline_spline`/`offset_curve` functions -- they exist
+      and are proven correct in `crates/geom` but nothing outside it calls them yet (deliberately
+      out of scope for this session: the engine/doc crates were other agents' concurrent work);
+      and the `Ellipse::closest` inaccuracy above needs its own investigation before anything
+      downstream trusts it on eccentric ellipses.
 - [ ] Top-10 #4 / F3 **[alpha blocker]** (partial, 2026-11-27): BPARAMETER/BACTIONTOOL author
       either a Linear parameter + paired Stretch action, a Point parameter + paired Move action,
       a Visibility parameter with named states (no action), or a Rotation parameter + paired
