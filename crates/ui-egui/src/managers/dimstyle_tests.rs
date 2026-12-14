@@ -30,6 +30,7 @@ fn harness() -> Harness<'static, State> {
 }
 
 fn choose(h: &mut Harness<'_, State>, row: &str, option: &str) {
+    goto_tab(h, row);
     h.get_by_role_and_label(Role::ComboBox, row).scroll_to_me();
     h.run_steps(5);
     h.get_by_role_and_label(Role::ComboBox, row).click();
@@ -38,6 +39,31 @@ fn choose(h: &mut Harness<'_, State>, row: &str, option: &str) {
     h.run_steps(5);
     h.get_by_label(option).click();
     h.run_steps(4);
+}
+
+/// Which of [`super::DIMSTYLE_TABS`] a field's dialog label renders on, mirroring
+/// `super::dimstyle_tab` but keyed by the human label the tests click rather than the JSON key
+/// (both must group the same field the same way, and every row the tests touch is listed here).
+fn tab_for_label(row: &str) -> &'static str {
+    match row {
+        "Main arrow (DIMBLK)" | "First arrow (DIMBLK1)" | "Second arrow (DIMBLK2)" | "Leader arrow (DIMLDRBLK)" => "Symbols and Arrows",
+        "Dimension text color" | "Text fill color" | "Text justification (DIMJUST)" => "Text",
+        row if row.starts_with("Text background") => "Text",
+        "Fit priority (DIMATFIT)" => "Fit",
+        "Linear unit format (DIMLUNIT)" => "Primary Units",
+        _ => "Lines",
+    }
+}
+
+/// Selects the tab a row lives on (idempotent: clicking an already-active tab is harmless), so
+/// a direct widget access that bypasses [`choose`] still lands on the right tab after the dialog
+/// is freshly opened or rebuilt (each new `Harness` starts back on the first tab, "Lines").
+fn goto_tab(h: &mut Harness<'_, State>, row: &str) {
+    let tab = tab_for_label(row);
+    if h.query_by_label(tab).is_some() {
+        h.get_by_label(tab).click();
+        h.run_steps(3);
+    }
 }
 
 #[test]
@@ -93,6 +119,7 @@ fn numeric_enum_widgets_dispatch_integer_choices_to_a_non_current_style_and_reop
             let mut reopened = harness_with(h.into_state().app);
             reopened.get_by_label("F7 enums").click();
             reopened.run_steps(5);
+            goto_tab(&mut reopened, row);
             let node = reopened.get_by_role_and_label(Role::ComboBox, row);
             assert_eq!(node.value().as_deref(), Some(option));
             assert_eq!(node.accesskit_node().labelled_by().count(), 1);
@@ -126,6 +153,7 @@ fn loaded_unsupported_numeric_enums_survive_drawing_and_unrelated_edits_until_ex
     ];
     assert!(h.state().last.is_none());
     for (row, _, value, _, _) in fields {
+        goto_tab(&mut h, row);
         assert_eq!(h.get_by_role_and_label(Role::ComboBox, row).value(), Some(format!("Unsupported ({value})")));
     }
     choose(&mut h, "Dimension lineweight", "0.25 mm");
@@ -134,6 +162,7 @@ fn loaded_unsupported_numeric_enums_survive_drawing_and_unrelated_edits_until_ex
     for (row, key, value, option, replacement) in fields {
         let listed = h.state_mut().app.run("dimstyle.list", json!({"name": "Standard"})).unwrap();
         assert_eq!(listed["style"][key], json!(value));
+        goto_tab(&mut h, row);
         h.get_by_role_and_label(Role::ComboBox, row).scroll_to_me();
         h.run_steps(5);
         h.get_by_role_and_label(Role::ComboBox, row).click();
@@ -157,6 +186,7 @@ fn text_fill_mode_activates_fill_color_without_switching_the_current_style() {
     h.get_by_label("F7 custom").click();
     h.run_steps(5);
     let row = "Text background (0 none, 1 drawing, 2 fill color)";
+    goto_tab(&mut h, row);
     for mode in [2, 1, 0] {
         h.get_by_role_and_label(Role::TextInput, row).scroll_to_me();
         h.run_steps(5);
@@ -237,8 +267,9 @@ fn color_widgets_use_the_shared_palette_and_preserve_logical_and_true_colors() {
         assert_eq!(style["style"][key], json!(Color::True(Rgb(255, 0, 0))));
         assert_eq!(h.get_by_role_and_label(Role::ComboBox, row).accesskit_node().labelled_by().count(), 1);
     }
-    let h = harness_with(h.into_state().app);
+    let mut h = harness_with(h.into_state().app);
     for row in ["Dimension line color", "Extension line color", "Dimension text color", "Text fill color"] {
+        goto_tab(&mut h, row);
         assert_eq!(h.get_by_role_and_label(Role::ComboBox, row).value().as_deref(), Some("255,0,0"));
     }
 }
@@ -275,6 +306,7 @@ fn name_widgets_preserve_empty_defaults_and_choose_supported_names() {
     let mut h = harness_with(h.into_state().app);
     choose(&mut h, "Main arrow (DIMBLK)", "_Open30");
     let mut h = harness_with(h.into_state().app);
+    goto_tab(&mut h, "Main arrow (DIMBLK)");
     assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Main arrow (DIMBLK)").value().as_deref(), Some("_Open30"));
     choose(&mut h, "First arrow (DIMBLK1)", "_Dot");
     assert_eq!(h.state().app.session.doc().unwrap().dim_style("Standard").unwrap().arrow_block, "_Open30");
@@ -295,11 +327,38 @@ fn custom_arrow_blocks_are_preserved_but_not_offered_as_renderable_choices() {
     let mut h = harness_with(app);
     choose(&mut h, "Dimension lineweight", "0.25 mm");
     assert_eq!(h.state().app.session.doc().unwrap().dim_style("Standard").unwrap().arrow_block, "F7 Unsupported Arrow");
+    goto_tab(&mut h, "Main arrow (DIMBLK)");
     h.get_by_role_and_label(Role::ComboBox, "Main arrow (DIMBLK)").scroll_to_me();
     h.run_steps(5);
     h.get_by_role_and_label(Role::ComboBox, "Main arrow (DIMBLK)").click();
     h.run_steps(5);
     assert!(h.query_by_label("F7 Unsupported Arrow").is_none(), "custom block geometry cannot render as an arrow yet");
+}
+
+#[test]
+fn seven_tabs_render_and_switching_shows_only_that_tabs_fields() {
+    let h = harness();
+    // All seven of AutoCAD's real Dimension Style tabs render, in AutoCAD's order — this is
+    // the actual structural change: DimStyle used to be one flat page, not seven named tabs.
+    for name in super::DIMSTYLE_TABS {
+        assert!(h.query_by_label(name).is_some(), "tab {name:?} must render");
+    }
+    // The default tab (Lines) shows a Lines-only field and hides a Symbols-and-Arrows-only
+    // and a Text-only field; after selecting Symbols and Arrows, the reverse holds. This proves
+    // the fields are actually partitioned per tab, not all shown on one page with a tab-looking
+    // decoration on top.
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Dimension lineweight").is_some());
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Main arrow (DIMBLK)").is_none());
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Dimension text color").is_none());
+    let mut h = h;
+    h.get_by_label("Symbols and Arrows").click();
+    h.run_steps(5);
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Main arrow (DIMBLK)").is_some());
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Dimension lineweight").is_none());
+    h.get_by_label("Text").click();
+    h.run_steps(5);
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Dimension text color").is_some());
+    assert!(h.query_by_role_and_label(Role::ComboBox, "Main arrow (DIMBLK)").is_none());
 }
 
 #[test]
