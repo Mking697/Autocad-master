@@ -39,11 +39,14 @@ const POINT_SIZE: f32 = 1.5;
 /// The canvas hides the OS pointer and draws its own crosshair, so every frame the swapchain holds
 /// back is visible as cursor lag. With FIFO (vsync) wgpu asks for one queued frame, but Vulkan
 /// clamps that to the driver's minimum swapchain size, which is three images on X11 (two frames
-/// queued behind the one on screen; Windows DX12 honours one). `low_latency` (the
-/// app passes it on Linux/BSD) prefers a mode that never queues: `AutoNoVsync` picks Immediate,
-/// then Mailbox, then falls back to FIFO, so it is valid on every surface; under a compositor the
-/// compositor still syncs to the display. `vsync` is the `CADCRAFT_VSYNC` override: `1`/`on`
-/// forces FIFO (tear-free without a compositor), `0`/`off` forces the low-latency mode.
+/// queued behind the one on screen). Windows DX12 was assumed to honour exactly one queued frame
+/// under FIFO, but live reports on two different Windows machines (one with no real GPU, one with
+/// a real discrete GPU) both showed visible cursor lag confined to the canvas, so the app now
+/// defaults to low-latency presentation on Windows too, not just Linux/BSD. `low_latency` prefers
+/// a mode that never queues: `AutoNoVsync` picks Immediate, then Mailbox, then falls back to FIFO,
+/// so it is valid on every surface; under a compositor the compositor still syncs to the display.
+/// `vsync` is the `CADCRAFT_VSYNC` override: `1`/`on` forces FIFO (tear-free without a
+/// compositor), `0`/`off` forces the low-latency mode.
 pub fn surface_config(vsync: Option<&str>, low_latency: bool) -> egui_wgpu::SurfaceConfig {
     let no_vsync = match vsync.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => false,

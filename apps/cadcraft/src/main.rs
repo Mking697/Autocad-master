@@ -6,8 +6,9 @@
 //! `{"id":1,"method":"cmdline.input","params":{"text":"circle 0,0 5"}}` → `{"id":1,"ok":true,…}`.
 //! See `cadcraft_ui_egui::control` for the methods.
 //!
-//! `CADCRAFT_VSYNC=1` presents with vsync on Linux/BSD, where the default is the low-latency
-//! present mode (`CADCRAFT_VSYNC=0` selects that elsewhere); see `cadcraft_ui_egui::gpu::surface_config`.
+//! `CADCRAFT_VSYNC=1` restores vsync (the default is low-latency presentation on every desktop
+//! platform except macOS); `CADCRAFT_VSYNC=0` forces low-latency explicitly; see
+//! `cadcraft_ui_egui::gpu::surface_config`.
 //!
 //! `log` records go to standard error and `<settings dir>/logs/cadcraft.log` (`RUST_LOG` sets the
 //! levels); see [`logging`] and [`config_dir`].
@@ -308,10 +309,16 @@ fn main() -> eframe::Result {
         }
     }
     install_io();
-    let surface = cadcraft_ui_egui::gpu::surface_config(std::env::var("CADCRAFT_VSYNC").ok().as_deref(), cfg!(all(unix, not(target_os = "macos"))));
+    // Low-latency presentation (no vsync queue) by default on every desktop platform except
+    // macOS: Windows DX12 was assumed to only ever queue one frame (so vsync's lag there would
+    // be negligible), but two independent live reports — a software/WARP fallback host and a
+    // real (if old) discrete GPU — both showed the crosshair visibly lagging the mouse inside
+    // the canvas specifically, with the rest of the OS responsive, pointing at this swapchain
+    // queue rather than at either machine's hardware. `CADCRAFT_VSYNC=1` restores vsync.
+    let surface = cadcraft_ui_egui::gpu::surface_config(std::env::var("CADCRAFT_VSYNC").ok().as_deref(), !cfg!(target_os = "macos"));
     let mut options = eframe::NativeOptions {
-        // The crosshair is drawn by the app: present without a queue on Linux/BSD, where X11
-        // swapchains hold two frames back under vsync (`CADCRAFT_VSYNC=1` restores vsync).
+        // The crosshair is drawn by the app: present without a queue by default (see above);
+        // `CADCRAFT_VSYNC=1` restores vsync (e.g. to avoid tearing without a compositor).
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration::default().with_surface_config(surface),
         viewport: egui::ViewportBuilder::default()
             .with_title("CADCraft")
