@@ -357,6 +357,133 @@ pub fn standard_patterns() -> Vec<HatchPattern> {
             description: "Woven fabric texture: fine short dashes crossing at a shallow angle",
             lines: vec![pl(10.0, (0.0, 0.0), (0.04, 0.05), &[0.08, -0.04]), pl(100.0, (0.0, 0.0), (0.04, 0.05), &[0.08, -0.04])],
         },
+        HatchPattern {
+            name: "HERRINGBONE",
+            description: "Herringbone weave: staggered 45/135 degree dashed courses forming V chevrons",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.35), &[0.5, -0.2]), pl(135.0, (0.175, 0.0), (0.0, 0.35), &[0.5, -0.2])],
+        },
+        HatchPattern {
+            name: "PICKET",
+            description: "Picket fence: evenly spaced continuous vertical boards",
+            lines: vec![pl(90.0, (0.0, 0.0), (0.0, 0.2), &[])],
+        },
+        HatchPattern {
+            name: "SHAKE",
+            description: "Wood shake roofing: ragged staggered coursing with irregular joint lengths",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.35), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.7), &[0.2, -0.15, 0.35, -0.35]),
+                pl(90.0, (0.35, 0.35), (0.0, 0.7), &[0.35, -0.35, 0.2, -0.15]),
+            ],
+        },
+        HatchPattern {
+            name: "SOIL",
+            description: "Ground / soil: dense short horizontal dashes staggered row to row",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.15, 0.1), &[0.1, -0.08]), pl(0.0, (0.075, 0.05), (0.15, 0.1), &[0.08, -0.1])],
+        },
+        HatchPattern {
+            name: "ROCK",
+            description: "Rockfill / riprap: coarse irregular dash-dot speckles at three angles",
+            lines: vec![
+                pl(15.0, (0.0, 0.0), (0.4, 0.3), &[0.12, -0.45, 0.0, -0.2]),
+                pl(95.0, (0.0, 0.0), (0.35, 0.28), &[0.1, -0.4, 0.0, -0.22]),
+                pl(160.0, (0.0, 0.0), (0.38, 0.32), &[0.11, -0.42, 0.0, -0.18]),
+            ],
+        },
+        HatchPattern {
+            name: "SAND",
+            description: "Fine stipple: a dense grid of tiny dots",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.02, 0.025), &[0.0, -0.025])],
+        },
+        HatchPattern {
+            name: "WATER",
+            description: "Still water: widely spaced horizontal lines with long-short surface dashes",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.3), &[0.6, -0.3, 0.2, -0.2])],
+        },
+        HatchPattern {
+            name: "CONCRETE",
+            description: "Poured concrete: fine two-angle dot-dash speckle, lighter than a gravel fill",
+            lines: vec![pl(30.0, (0.0, 0.0), (0.12, 0.09), &[0.0, -0.1, 0.0, -0.06]), pl(120.0, (0.0, 0.0), (0.1, 0.11), &[0.0, -0.09, 0.0, -0.07])],
+        },
+        HatchPattern {
+            name: "ICE",
+            description: "Fractured ice: three steep crossing dashed line families forming angular facets",
+            lines: vec![
+                pl(20.0, (0.0, 0.0), (0.0, 0.3), &[0.4, -0.15, 0.1, -0.1]),
+                pl(70.0, (0.0, 0.0), (0.0, 0.28), &[0.35, -0.12, 0.08, -0.12]),
+                pl(160.0, (0.0, 0.0), (0.0, 0.32), &[0.3, -0.18]),
+            ],
+        },
+        HatchPattern {
+            name: "FOAM",
+            description: "Foam bubbles: small short dashes crossing at right angles, offset half a cell",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.12, 0.1), &[0.04, -0.08, 0.0, -0.06]),
+                pl(90.0, (0.06, 0.05), (0.12, 0.1), &[0.04, -0.08, 0.0, -0.06]),
+            ],
+        },
+        HatchPattern {
+            name: "ACOUSTIC",
+            description: "Acoustic tile perforation: a regular grid of fine round dots",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.1, 0.1), &[0.0, -0.1])],
+        },
+        HatchPattern {
+            name: "RUBBER",
+            description: "Ribbed rubber matting: crossing 45/135 degree dashed diagonal ribs",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.2), &[0.15, -0.05]), pl(135.0, (0.0, 0.0), (0.0, 0.2), &[0.15, -0.05])],
+        },
+        HatchPattern {
+            name: "GLASSBLOCK",
+            description: "Glass block wall: a coarse square grid with a diagonal glint accent per block",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.8), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.8), &[]),
+                pl(45.0, (0.0, 0.0), (0.0, 1.131), &[0.1, -1.031]),
+            ],
+        },
+        HatchPattern {
+            name: "STEELPLATE",
+            description: "Diamond-plate texture: a tight grid of small offset diagonal dashed bumps",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.15), &[0.08, -0.07]), pl(135.0, (0.075, 0.0), (0.0, 0.15), &[0.08, -0.07])],
+        },
+        HatchPattern {
+            name: "ROOFING",
+            description: "Asphalt shingle roofing: coarse horizontal coursing with a granular texture overlay",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.4), &[]), pl(10.0, (0.0, 0.0), (0.1, 0.08), &[0.02, -0.1])],
+        },
+        HatchPattern {
+            name: "COBBLE",
+            description: "Cobblestone paving: a coarse stone-joint grid with a diagonal rounded-stone accent",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.35), &[0.2, -0.15]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.35), &[0.2, -0.15]),
+                pl(45.0, (0.175, 0.175), (0.0, 0.495), &[0.1, -0.4]),
+            ],
+        },
+        HatchPattern {
+            name: "THATCH",
+            description: "Thatched roofing: dense layered near-horizontal dashes, staggered row to row",
+            lines: vec![pl(10.0, (0.0, 0.0), (0.0, 0.08), &[0.5, -0.05]), pl(10.0, (0.0, 0.04), (0.0, 0.08), &[0.35, -0.05])],
+        },
+        HatchPattern {
+            name: "CARPET",
+            description: "Carpet pile texture: a fine, dense crosshatch of short dashes",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.05, 0.045), &[0.02, -0.03]), pl(90.0, (0.0, 0.0), (0.05, 0.045), &[0.02, -0.03])],
+        },
+        HatchPattern {
+            name: "WICKER",
+            description: "Woven wicker / rattan: diagonal over-under weave of dashed line families",
+            lines: vec![pl(30.0, (0.0, 0.0), (0.0, 0.2), &[0.3, -0.1]), pl(150.0, (0.0, 0.0), (0.0, 0.2), &[0.3, -0.1])],
+        },
+        HatchPattern {
+            name: "BAMBOO",
+            description: "Bamboo slats: continuous vertical slats with periodic staggered node bands",
+            lines: vec![
+                pl(90.0, (0.0, 0.0), (0.0, 0.25), &[]),
+                pl(0.0, (0.0, 0.0), (0.0, 0.6), &[0.05, -0.2]),
+                pl(0.0, (0.0, 0.3), (0.0, 0.6), &[0.05, -0.2]),
+            ],
+        },
     ]
 }
 
