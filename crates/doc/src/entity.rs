@@ -800,6 +800,12 @@ pub struct Hatch {
     /// standard library (unit scale and angle, like the library's; empty otherwise).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pattern_lines: Vec<crate::library::PatternLine>,
+    /// True for an MPOLYGON (DXF group 70, its version, is unrelated; CADCraft draws and edits
+    /// an MPolygon exactly like a Hatch — AutoCAD's own ObjectARX reference describes
+    /// AcDbMPolygon as wrapping an internal AcDbHatch — and keeps only this flag to tell MPOLYGON
+    /// and HATCH apart on save).
+    #[serde(default)]
+    pub mpolygon: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

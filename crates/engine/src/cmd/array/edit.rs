@@ -26,7 +26,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("arrayedit", "Edit Array", run_arrayedit)
             .menu(&["Modify", "Object", "Array"])
             .params(
-                "{handle, cols?, rows?, colSpacing?, rowSpacing?, axisAngle? (degrees), rowElevation?, levels?, levelSpacing?, items?, angle? (fill, degrees), angleBetween?, rotate?: bool, center? ([x, y]), base? ([x, y], the new base point), reset?: bool, replace?: {handles, base? ([x, y], default the objects' centre), items: [[i, j, level]…] | \"source\"}, source?: {item? ([i, j, level], default [0, 0, 0])} (places the source objects for editing; ARRAYCLOSE ends)}",
+                "{handle, cols?, rows?, colSpacing?, rowSpacing?, axisAngle? (degrees), rowElevation?, levels?, levelSpacing?, items?, angle? (fill, degrees), angleBetween?, rotate?: bool, center? ([x, y]), base? ([x, y], the new base point), reset?: bool, replace?: {handles, base? ([x, y], default the objects' centre), items: [[i, j, level]…] | \"source\"}, deleteItems?: [[i, j, level]…] (exclude items; they stay excluded until restoreItems or reset), restoreItems?: [[i, j, level]…], moveItem?: {item: [i, j, level], to: [x, y]} (the item's own key point, distinct from the whole array's grips), source?: {item? ([i, j, level], default [0, 0, 0])} (places the source objects for editing; ARRAYCLOSE ends)}",
             )
             .interactive(|_| Ok(Box::new(EditM::default()))),
         CommandSpec::new("arrayclose", "Close Array Editing", run_arrayclose)
@@ -65,6 +65,16 @@ fn item_place(p: &ArrayParams, item: (u32, u32, u32)) -> Result<Mat3> {
     let it =
         p.items().unwrap_or_default().into_iter().find(|it| (it.i, it.j, it.level) == item).ok_or_else(|| other("The array has no such item."))?;
     Ok(Mat3::translate(it.insert.xy()).then_before(Mat3::rotate(it.rotation)))
+}
+
+/// Item `item`'s insertion point as [`ArrayParams::items`] would place it with no move offset
+/// (`moved` cleared): the point ARRAYEDIT's item key-point edit (and `moveItem`) measures a new
+/// offset from, so repeated edits of the same item replace rather than accumulate. `None` when
+/// the item does not exist.
+pub(super) fn nominal_local(p: &ArrayParams, item: (u32, u32, u32)) -> Option<Vec2> {
+    let mut np = p.clone();
+    np.moved.clear();
+    np.items()?.into_iter().find(|it| (it.i, it.j, it.level) == item).map(|it| it.insert.xy())
 }
 
 /// Whether `e` refers to one of `names`, through nested block references.
@@ -457,6 +467,8 @@ fn run_arrayedit(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_or(p, "reset", false) {
         let (_, _, mut a) = array_of(s.doc()?, h)?;
         a.replaced.clear();
+        a.deleted.clear();
+        a.moved.clear();
         rebuild(s, h, a, None)?;
     }
     if let Some(r) = p.get("replace").filter(|v| !v.is_null()) {
@@ -474,6 +486,45 @@ fn run_arrayedit(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => return Err(bad("arrayedit", "`replace.items` must be a list of [i, j, level] or \"source\"")),
         }
+        rebuild(s, h, a, None)?;
+    }
+    if let Some(v) = p.get("deleteItems").filter(|v| !v.is_null()) {
+        let raw = v.as_array().ok_or_else(|| bad("arrayedit", "`deleteItems` is an array of [i, j, level]"))?;
+        if raw.len() as u64 > cadcraft_doc::MAX_ARRAY_ITEMS {
+            return Err(bad("arrayedit", "too many `deleteItems`"));
+        }
+        let (_, _, mut a) = array_of(s.doc()?, h)?;
+        for v in raw {
+            let item = item_param(v).ok_or_else(|| bad("arrayedit", "`deleteItems` holds [i, j, level] item numbers"))?;
+            if !a.deleted.contains(&item) {
+                a.deleted.push(item);
+            }
+        }
+        rebuild(s, h, a, None)?;
+    }
+    if let Some(v) = p.get("restoreItems").filter(|v| !v.is_null()) {
+        let raw = v.as_array().ok_or_else(|| bad("arrayedit", "`restoreItems` is an array of [i, j, level]"))?;
+        if raw.len() as u64 > cadcraft_doc::MAX_ARRAY_ITEMS {
+            return Err(bad("arrayedit", "too many `restoreItems`"));
+        }
+        let (_, _, mut a) = array_of(s.doc()?, h)?;
+        for v in raw {
+            let item = item_param(v).ok_or_else(|| bad("arrayedit", "`restoreItems` holds [i, j, level] item numbers"))?;
+            a.deleted.retain(|d| *d != item);
+        }
+        rebuild(s, h, a, None)?;
+    }
+    if let Some(mv) = p.get("moveItem").filter(|v| !v.is_null()) {
+        let item = mv.get("item").and_then(item_param).ok_or_else(|| bad("arrayedit", "`moveItem.item` is [i, j, level]"))?;
+        let to = point_param(mv, "to").ok_or_else(|| bad("arrayedit", "`moveItem.to` [x, y] is required"))?;
+        let (_, _, mut a) = array_of(s.doc()?, h)?;
+        let local = to_local.apply(to);
+        if !local.is_finite() {
+            return Err(bad("arrayedit", "`moveItem.to` must be a finite point"));
+        }
+        let nominal = nominal_local(&a, item).ok_or_else(|| bad("arrayedit", "`moveItem.item` is not an item of this array"))?;
+        a.moved.retain(|m| (m.i, m.j, m.level) != item);
+        a.moved.push(cadcraft_doc::ItemOffset { i: item.0, j: item.1, level: item.2, offset: local - nominal });
         rebuild(s, h, a, None)?;
     }
     if let Some(b) = point_param(p, "base") {
@@ -527,6 +578,10 @@ enum Stage {
     RepSelect,
     RepBase,
     RepItems,
+    /// Delete item: pick items to exclude, one at a time, until Enter.
+    DeleteItem,
+    /// Move item: pick the item, then its new key point.
+    MoveItem,
     /// Source: the item whose objects are placed for editing.
     SourceItem,
 }
@@ -539,6 +594,8 @@ struct EditM {
     sel: SelectPhase,
     rep_objs: Vec<Handle>,
     rep_block: Option<String>,
+    /// Move item: the item picked, waiting for its new key point.
+    move_item: Option<(u32, u32, u32)>,
 }
 
 impl EditM {
@@ -604,12 +661,19 @@ impl EditM {
             "Angle between" => Stage::Between,
             "Fill angle" => Stage::Fill,
             "ROTate items" => Stage::Rotate,
+            "Delete item" => Stage::DeleteItem,
+            "Move item" => {
+                self.move_item = None;
+                Stage::MoveItem
+            }
             "RESet" => {
                 self.change(s, |p| {
                     p.replaced.clear();
+                    p.deleted.clear();
+                    p.moved.clear();
                     Ok(())
                 })?;
-                s.echo("Replaced items were restored.");
+                s.echo("Replaced, deleted and moved items were restored.");
                 Stage::Main
             }
             _ => return Err(other("Invalid option keyword.")),
@@ -655,10 +719,24 @@ impl Interactive for EditM {
         match self.stage {
             Select => Prompt::new("Select array", Accept::SELECT),
             Main if polar.is_some() => Prompt::new("Enter an option", KEYWORDS)
-                .kw(&["Source", "REPlace", "Base point", "Items", "Angle between", "Fill angle", "Rows", "Levels", "ROTate items", "RESet", "eXit"])
+                .kw(&[
+                    "Source",
+                    "REPlace",
+                    "Base point",
+                    "Items",
+                    "Angle between",
+                    "Fill angle",
+                    "Rows",
+                    "Levels",
+                    "ROTate items",
+                    "Delete item",
+                    "Move item",
+                    "RESet",
+                    "eXit",
+                ])
                 .default("eXit"),
             Main => Prompt::new("Enter an option", KEYWORDS)
-                .kw(&["Source", "REPlace", "Base point", "Rows", "Columns", "Levels", "RESet", "eXit"])
+                .kw(&["Source", "REPlace", "Base point", "Rows", "Columns", "Levels", "Delete item", "Move item", "RESet", "eXit"])
                 .default("eXit"),
             Base => Prompt::new("Specify base point", Accept::POINT).kw(&["Key point"]).default("centroid"),
             ColsCount => Prompt::new("Enter the number of columns", Accept::NUMBER).default(cols.to_string()),
@@ -681,6 +759,11 @@ impl Interactive for EditM {
             RepSelect => Prompt::new("Select replacement objects", Accept::SELECT),
             RepBase => Prompt::new("Select base point of replacement objects", Accept::POINT).kw(&["Key point"]).default("centroid"),
             RepItems => Prompt::new("Select an item in array to replace", Accept::POINT).kw(&["Source objects"]),
+            DeleteItem => Prompt::new("Select an item in array to delete", Accept::POINT),
+            MoveItem => match self.move_item {
+                None => Prompt::new("Select an item in array to move", Accept::POINT),
+                Some(_) => Prompt::new("Specify the item's new location", Accept::POINT),
+            },
             SourceItem => Prompt::new("Select item in array", Accept::POINT),
         }
     }
@@ -883,6 +966,45 @@ impl Interactive for EditM {
                 Main
             }
             (RepItems, Input::Enter) => Main,
+            (DeleteItem, Input::Point(at)) => {
+                let tol = s.pixel_size() * s.settings.pickbox;
+                let item = item_at(s.doc()?, h, *at, tol).ok_or_else(|| other("No array item there; select an item of the array."))?;
+                self.change(s, |p| {
+                    if !p.deleted.contains(&item) {
+                        p.deleted.push(item);
+                    }
+                    Ok(())
+                })?;
+                DeleteItem
+            }
+            (DeleteItem, Input::Enter) => Main,
+            (MoveItem, Input::Point(at)) => match self.move_item {
+                None => {
+                    let tol = s.pixel_size() * s.settings.pickbox;
+                    let item = item_at(s.doc()?, h, *at, tol).ok_or_else(|| other("No array item there; select an item of the array."))?;
+                    self.move_item = Some(item);
+                    MoveItem
+                }
+                Some(item) => {
+                    let (ins, blk, p) = array_of(s.doc()?, h)?;
+                    let local = ins.transform(blk.base.xy()).inverse().ok_or_else(|| other("The array's scale is zero."))?.apply(*at);
+                    if !local.is_finite() {
+                        return Err(other("Requires a valid point."));
+                    }
+                    let nominal = nominal_local(&p, item).unwrap_or(Vec2::ZERO);
+                    self.change(s, |p| {
+                        p.moved.retain(|m| (m.i, m.j, m.level) != item);
+                        p.moved.push(cadcraft_doc::ItemOffset { i: item.0, j: item.1, level: item.2, offset: local - nominal });
+                        Ok(())
+                    })?;
+                    self.move_item = None;
+                    Main
+                }
+            },
+            (MoveItem, Input::Enter) => {
+                self.move_item = None;
+                Main
+            }
             (SourceItem, Input::Point(at)) => {
                 let tol = s.pixel_size() * s.settings.pickbox;
                 let item = item_at(s.doc()?, h, *at, tol).ok_or_else(|| other("No array item there; select an item of the array."))?;

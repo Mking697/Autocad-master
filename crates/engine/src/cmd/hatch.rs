@@ -33,6 +33,13 @@ pub fn specs() -> Vec<CommandSpec> {
             .enabled(has_doc)
             .noundo()
             .interactive(|_| Ok(Box::new(pick::HatchPickM::default()))),
+        CommandSpec::new("mpolygon", "Multiple Boundary...", run_mpolygon)
+            .menu(&["Draw", "Multiple Boundary..."])
+            .params("{points?: [[x,y]] (internal points) and/or handles?: [hex] (closed objects), pattern?: \"SOLID\" (default) or a hatch pattern name, scale?, angle? (degrees), associative? (default true), separate?: bool, origin?: [x,y] | originMode?, style?} — an MPOLYGON: a filled polygon region, its own entity, created from a picked boundary exactly like HATCH's")
+            .interactive(|s| Ok(Box::new(HatchM::new_mpolygon(s)))),
+        CommandSpec::new("mpolygonedit", "Edit Multiple Boundary", run_mpolygonedit)
+            .menu(&["Modify", "Object", "Multiple Boundary..."])
+            .params("{handles?, pattern?, scale?, angle?, associative?: bool, boundary?: [hex], addPoints?: [[x,y]], addBoundary?: [hex], removeLoops?: [zero-based index], style?, origin? | originMode?} — edits MPOLYGON entities only (refuses plain HATCH objects); reuses HATCHEDIT's boundary add/remove"),
     ]
 }
 
@@ -291,6 +298,10 @@ struct HatchSettings {
     origin: Vec2,
     origin_mode: OriginMode,
     style: u8,
+    /// True for MPOLYGON (a filled polygon region, the same entity as HATCH with this flag set —
+    /// AutoCAD's own ObjectARX reference describes AcDbMPolygon as wrapping an internal
+    /// AcDbHatch).
+    mpolygon: bool,
 }
 
 impl HatchSettings {
@@ -328,6 +339,7 @@ impl HatchSettings {
             style: str_param(p, "style")
                 .and_then(island_style)
                 .unwrap_or_else(|| s.doc().map_or(0, |d| d.header.i64("HPISLANDDETECTION", 0).clamp(0, 2) as u8)),
+            mpolygon: false,
         }
     }
     fn hatch(&self, mut loops: Vec<HatchLoop>) -> EntityKind {
@@ -348,14 +360,21 @@ impl HatchSettings {
             gradient: self.gradient.clone(),
             background: None,
             pattern_lines: patfile::lines_for(&self.pattern),
+            mpolygon: self.mpolygon,
         })
     }
 }
 
-fn make(s: &mut Session, p: &Value, gradient: bool) -> Result<Value> {
+fn make(s: &mut Session, p: &Value, gradient: bool, mpolygon: bool) -> Result<Value> {
     // A zero or negative pattern scale would be clamped to a near-zero spacing.
-    size_param(if gradient { "gradient" } else { "hatch" }, p, "scale", false)?;
-    let cmd = if gradient { "gradient" } else { "hatch" };
+    let cmd = if mpolygon {
+        "mpolygon"
+    } else if gradient {
+        "gradient"
+    } else {
+        "hatch"
+    };
+    size_param(cmd, p, "scale", false)?;
     if str_param(p, "style").is_some_and(|t| island_style(t).is_none()) {
         return Err(bad(cmd, "`style` is \"normal\", \"outer\" or \"ignore\""));
     }
@@ -365,7 +384,8 @@ fn make(s: &mut Session, p: &Value, gradient: bool) -> Result<Value> {
     if gradient && str_param(p, "name").is_some_and(|t| gradient_name(t).is_none()) {
         return Err(bad(cmd, format!("unknown gradient `name`; use one of {}", GRADIENT_NAMES.join(", "))));
     }
-    let st = HatchSettings::from(s, p, gradient);
+    let mut st = HatchSettings::from(s, p, gradient);
+    st.mpolygon = mpolygon;
     // Loops by picked point or selected object: one hatch each when separate.
     let mut groups: Vec<Vec<HatchLoop>> = Vec::new();
     // Internal points and boundary objects can come together (the dialog's Pick points and
@@ -385,7 +405,7 @@ fn make(s: &mut Session, p: &Value, gradient: bool) -> Result<Value> {
         }
     }
     if groups.iter().all(Vec::is_empty) {
-        return Err(bad("hatch", "give internal `points` or boundary `handles`"));
+        return Err(bad(cmd, "give internal `points` or boundary `handles`"));
     }
     let hs = add_hatches(s, &st, groups)?;
     let hex: Vec<String> = hs.iter().map(|h| h.hex()).collect();
@@ -471,10 +491,54 @@ fn run_hatch(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad("hatch", format!("unknown pattern {up}: not built in; load it with patternFile or patternText (a .pat file)")));
     }
-    make(s, p, false)
+    make(s, p, false, false)
 }
 fn run_gradient(s: &mut Session, p: &Value) -> Result<Value> {
-    make(s, p, true)
+    make(s, p, true, false)
+}
+
+/// MPOLYGON: a filled polygon region, created from the same boundary picks as HATCH, but its own
+/// entity (`Hatch::mpolygon`), defaulting to a solid fill like AutoCAD's MPOLYGON tool.
+fn run_mpolygon(s: &mut Session, p: &Value) -> Result<Value> {
+    patfile::load_param(p)?;
+    let mut p = p.clone();
+    if p.get("pattern").is_none_or(|v| v.is_null())
+        && let Some(o) = p.as_object_mut()
+    {
+        o.insert("pattern".into(), json!("SOLID"));
+    }
+    if let Some(up) = str_param(&p, "pattern").map(str::to_ascii_uppercase)
+        && cadcraft_doc::library::pattern(&up).is_none()
+        && patfile::user_pattern(&up).is_none()
+    {
+        return Err(bad("mpolygon", format!("unknown pattern {up}: not built in; load it with patternFile or patternText (a .pat file)")));
+    }
+    make(s, &p, false, true)
+}
+
+/// The handles among `targets(s, p)` that are MPOLYGON entities (plain HATCH objects are left
+/// out: MPOLYGONEDIT only edits MPolygons, matching HATCHEDIT staying off them).
+fn mpolygon_handles(s: &Session, p: &Value) -> Result<Vec<Handle>> {
+    let hs = targets(s, p)?;
+    let d = s.doc()?;
+    let out: Vec<Handle> = hs.into_iter().filter(|h| matches!(d.entity(*h).map(|e| &e.kind), Some(EntityKind::Hatch(x)) if x.mpolygon)).collect();
+    if out.is_empty() {
+        return Err(bad("mpolygonedit", "select one or more MPOLYGON objects"));
+    }
+    Ok(out)
+}
+
+/// MPOLYGONEDIT: the same edits as HATCHEDIT (pattern/scale/angle, associativity, boundary
+/// add/remove via `addPoints`/`addBoundary`/`removeLoops`), restricted to MPolygon entities —
+/// reuses `edit::run_hatchedit` rather than a parallel implementation.
+fn run_mpolygonedit(s: &mut Session, p: &Value) -> Result<Value> {
+    let hs = mpolygon_handles(s, p)?;
+    let mut p = p.clone();
+    if let Some(o) = p.as_object_mut() {
+        o.insert("handles".into(), json!(hs.iter().map(|h| h.hex()).collect::<Vec<_>>()));
+        o.remove("handle");
+    }
+    edit::run_hatchedit(s, &p)
 }
 
 fn boundary_at(s: &mut Session, q: Vec2) -> Result<Vec<Handle>> {
@@ -546,6 +610,9 @@ enum HatchAsk {
 
 struct HatchM {
     gradient: bool,
+    /// MPOLYGON instead of HATCH: same picking machine, a different command name and default
+    /// fill, and the created entity's `Hatch::mpolygon` flag set.
+    mpolygon: bool,
     settings: HatchSettings,
     /// Loops by pick (one hatch each when separate).
     loops: Vec<Vec<HatchLoop>>,
@@ -558,11 +625,21 @@ impl HatchM {
     fn new(s: &Session, gradient: bool) -> Self {
         HatchM {
             gradient,
+            mpolygon: false,
             settings: HatchSettings::from(s, &Value::Null, gradient),
             loops: Vec::new(),
             asking: None,
             selecting: s.last_used.hatch_select,
         }
+    }
+    /// MPOLYGON: like HATCH, but its own entity flag and a solid fill by default (AutoCAD's
+    /// MPOLYGON tool default).
+    fn new_mpolygon(s: &Session) -> Self {
+        let mut m = HatchM::new(s, false);
+        m.mpolygon = true;
+        m.settings.mpolygon = true;
+        m.settings.pattern = "SOLID".into();
+        m
     }
     fn set_mode(&mut self, s: &mut Session, selecting: bool) {
         self.selecting = selecting;
@@ -628,7 +705,13 @@ impl HatchM {
 
 impl Interactive for HatchM {
     fn name(&self) -> &'static str {
-        if self.gradient { "GRADIENT" } else { "HATCH" }
+        if self.mpolygon {
+            "MPOLYGON"
+        } else if self.gradient {
+            "GRADIENT"
+        } else {
+            "HATCH"
+        }
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         s.echo(format!(
@@ -936,5 +1019,89 @@ mod tests {
         s.execute("gradient", &json!({ "points": [[2, 2], [8, 8]], "color1": "1", "color2": "3" })).unwrap();
         let (_, hg) = only_hatch(&s);
         assert_eq!(hg.loops.len(), 1, "gradient with repeated picks in same region must deduplicate loops");
+    }
+
+    #[test]
+    fn mpolygon_creates_its_own_flagged_entity_with_a_solid_default_fill() {
+        let mut s = Session::new();
+        s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+        s.execute("mpolygon", &json!({ "points": [[5, 5]] })).unwrap();
+        let (_, m) = only_hatch(&s);
+        assert!(m.mpolygon, "mpolygon must set the entity's own flag");
+        assert!(m.solid, "MPOLYGON defaults to a solid fill, like AutoCAD's tool");
+        assert_eq!(m.loops.len(), 1);
+
+        // A pattern can still be given, same as HATCH.
+        let mut s = Session::new();
+        s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+        s.execute("mpolygon", &json!({ "points": [[5, 5]], "pattern": "ANSI31" })).unwrap();
+        let (_, m) = only_hatch(&s);
+        assert!(m.mpolygon);
+        assert!(!m.solid);
+        assert_eq!(m.pattern, "ANSI31");
+
+        // A plain HATCH never sets the flag.
+        let mut s = Session::new();
+        s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+        s.execute("hatch", &json!({ "points": [[5, 5]], "pattern": "SOLID" })).unwrap();
+        assert!(!only_hatch(&s).1.mpolygon);
+    }
+
+    #[test]
+    fn mpolygon_refuses_an_undefined_pattern_and_requires_a_boundary() {
+        let mut s = Session::new();
+        s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+        let e = s.execute("mpolygon", &json!({ "points": [[5, 5]], "pattern": "NOPE" })).unwrap_err();
+        assert!(e.to_string().contains("unknown pattern NOPE"), "{e}");
+        assert_eq!(s.doc().unwrap().model.len(), 1, "only the rectangle");
+        let e = s.execute("mpolygon", &json!({})).unwrap_err();
+        assert!(!e.to_string().is_empty(), "an empty call is refused with some message");
+    }
+
+    #[test]
+    fn mpolygonedit_edits_an_mpolygon_and_refuses_a_plain_hatch() {
+        let mut s = Session::new();
+        s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+        s.execute("mpolygon", &json!({ "points": [[5, 5]] })).unwrap();
+        let (h, _) = only_hatch(&s);
+        s.execute("mpolygonedit", &json!({ "handles": [h.clone()], "pattern": "ANSI31" })).unwrap();
+        let m = only_hatch(&s).1;
+        assert!(m.mpolygon, "the edit keeps the MPOLYGON flag");
+        assert_eq!(m.pattern, "ANSI31");
+        assert!(!m.solid);
+
+        // Boundary add/remove, mirroring HATCHEDIT's own pattern.
+        s.execute("rectang", &json!({ "p1": [20, 0], "p2": [30, 10] })).unwrap();
+        s.execute("mpolygonedit", &json!({ "handles": [h.clone()], "addPoints": [[25, 5]] })).unwrap();
+        assert_eq!(only_hatch(&s).1.loops.len(), 2);
+        s.execute("mpolygonedit", &json!({ "handles": [h], "removeLoops": [1] })).unwrap();
+        assert_eq!(only_hatch(&s).1.loops.len(), 1);
+
+        // A plain HATCH is refused by MPOLYGONEDIT.
+        let mut s2 = Session::new();
+        s2.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+        s2.execute("hatch", &json!({ "points": [[5, 5]], "pattern": "SOLID" })).unwrap();
+        let (h2, _) = only_hatch(&s2);
+        let e = s2.execute("mpolygonedit", &json!({ "handles": [h2] })).unwrap_err();
+        assert!(e.to_string().contains("MPOLYGON"), "{e}");
+    }
+
+    /// Hostile MPOLYGONEDIT input (a handle that is not a hatch at all, an empty handle list,
+    /// unreasonable numbers) never panics (#never-crash).
+    #[test]
+    fn hostile_mpolygonedit_params_never_panic() {
+        let mut s = Session::new();
+        let r = s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+        let rect_handle = r["handle"].as_str().unwrap();
+        for p in [
+            json!({ "handles": [] }),
+            json!({ "handles": [rect_handle] }),
+            json!({ "handles": ["not a handle"] }),
+            json!({ "handles": Value::Null }),
+            json!({ "handles": [rect_handle], "scale": f64::NAN }),
+            json!({ "handles": [rect_handle], "removeLoops": [u64::MAX] }),
+        ] {
+            assert!(s.execute("mpolygonedit", &p).is_err());
+        }
     }
 }
