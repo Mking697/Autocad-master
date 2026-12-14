@@ -262,6 +262,69 @@ fn arrayedit_changes_parameters_of_one_array() {
 }
 
 #[test]
+fn arrayedit_delete_restore_and_move_item() {
+    let mut s = Session::new();
+    let a = rect_array(&mut s);
+    // Delete item 1: it disappears and does not regenerate on a later, unrelated edit.
+    s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[1, 0, 0]]})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (4000, 0)]);
+    s.execute("arrayedit", &json!({"handle": a, "colSpacing": 3})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (6000, 0)]);
+    // Deleting the same item twice, and an out-of-range item, change nothing further / are refused.
+    s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[1, 0, 0]]})).unwrap();
+    assert_eq!(centres(&s, &a).len(), 2);
+    assert!(s.execute("arrayedit", &json!({"handle": a, "deleteItems": "not an array"})).is_err());
+
+    // Restore brings it back.
+    s.execute("arrayedit", &json!({"handle": a, "restoreItems": [[1, 0, 0]]})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (3000, 0), (6000, 0)]);
+
+    // Move item 2's own key point, distinct from stretching the whole array: the other items
+    // keep their generated placement.
+    s.execute("arrayedit", &json!({"handle": a, "moveItem": {"item": [2, 0, 0], "to": [100, 50]}})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (3000, 0), (100_000, 50_000)]);
+    // Moving it again replaces the offset rather than accumulating it.
+    s.execute("arrayedit", &json!({"handle": a, "moveItem": {"item": [2, 0, 0], "to": [6, 1]}})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (3000, 0), (6000, 1000)]);
+
+    // Delete it too, then RESet restores the deletion, the move and the spacing edit stays.
+    s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[2, 0, 0]]})).unwrap();
+    assert_eq!(centres(&s, &a).len(), 2);
+    s.execute("arrayedit", &json!({"handle": a, "reset": true})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (3000, 0), (6000, 0)]);
+
+    // A non-finite destination is refused and changes nothing.
+    let before = centres(&s, &a);
+    assert!(s.execute("arrayedit", &json!({"handle": a, "moveItem": {"item": [0, 0, 0], "to": [f64::NAN, 0.0]}})).is_err());
+    assert_eq!(centres(&s, &a), before);
+    // An item that does not exist is refused too.
+    assert!(s.execute("arrayedit", &json!({"handle": a, "moveItem": {"item": [99, 0, 0], "to": [1, 1]}})).is_err());
+}
+
+#[test]
+fn typed_arrayedit_delete_and_move_item() {
+    let mut s = Session::new();
+    let a = rect_array(&mut s);
+    // Delete item (interactively): pick a point on item 1, Enter to return to the main prompt.
+    typed(&mut s, &["arrayedit", "1,0"]);
+    typed(&mut s, &["Delete item"]);
+    assert!(s.prompt_text().contains("Select an item in array to delete"), "{}", s.prompt_text());
+    typed(&mut s, &["2,0", ""]);
+    assert!(s.prompt_text().contains("Enter an option"), "{}", s.prompt_text());
+    assert_eq!(centres(&s, &a), vec![(0, 0), (4000, 0)]);
+
+    // Move item (interactively): pick the item, then its new location.
+    typed(&mut s, &["Move item"]);
+    assert!(s.prompt_text().contains("Select an item in array to move"), "{}", s.prompt_text());
+    typed(&mut s, &["4,0"]);
+    assert!(s.prompt_text().contains("new location"), "{}", s.prompt_text());
+    typed(&mut s, &["9,3"]);
+    assert!(s.prompt_text().contains("Enter an option"), "{}", s.prompt_text());
+    typed(&mut s, &["x"]);
+    assert_eq!(centres(&s, &a), vec![(0, 0), (9000, 3000)]);
+}
+
+#[test]
 fn arrayedit_base_replace_and_reset() {
     let mut s = Session::new();
     let a = rect_array(&mut s);
@@ -336,7 +399,7 @@ fn typed_arrayedit() {
     let a = rect_array(&mut s);
     typed(&mut s, &["arrayedit", "l"]);
     let p = s.prompt_text();
-    assert!(p.contains("Enter an option or [Source/REPlace/Base point/Rows/Columns/Levels/RESet/eXit] <eXit>"), "{p}");
+    assert!(p.contains("Enter an option or [Source/REPlace/Base point/Rows/Columns/Levels/Delete item/Move item/RESet/eXit] <eXit>"), "{p}");
     typed(&mut s, &["c", "4", "t", "9", "r", "2", "5", ""]);
     assert!(s.prompt_text().contains("Enter an option"), "{}", s.prompt_text());
     assert_eq!(centres(&s, &a).len(), 8);

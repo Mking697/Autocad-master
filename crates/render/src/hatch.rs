@@ -439,6 +439,7 @@ pub fn pattern_swatch(lines: &[PatternLine], side: f64) -> Vec<Vec<Vec2>> {
         origin: Vec2::ZERO,
         background: None,
         pattern_lines: lines.to_vec(),
+        mpolygon: false,
     };
     let square = vec![Vec2::new(0.0, 0.0), Vec2::new(side, 0.0), Vec2::new(side, side), Vec2::new(0.0, side)];
     let mut runs = pattern_lines(&Drawing::default(), &h, &[square], 0.0, None);
@@ -609,6 +610,7 @@ mod tests {
             gradient: None,
             background: None,
             pattern_lines: vec![],
+            mpolygon: false,
         };
         let loops = fill_loops(&hatch, 1e-4);
         assert_eq!(loops.len(), 1, "fill_loops must deduplicate duplicate loops");

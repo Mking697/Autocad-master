@@ -188,6 +188,8 @@ mod tests {
             levels: 1,
             level_spacing: 0.0,
             replaced: Vec::new(),
+            deleted: Vec::new(),
+            moved: Vec::new(),
             editing: None,
         };
         let mut blk = Block::new("*U1");
@@ -235,6 +237,8 @@ mod tests {
             levels: 1,
             level_spacing: 0.0,
             replaced: Vec::new(),
+            deleted: Vec::new(),
+            moved: Vec::new(),
             editing: None,
         };
         let mut blk = Block::new("*U1");

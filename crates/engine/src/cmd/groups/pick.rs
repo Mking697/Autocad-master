@@ -175,6 +175,7 @@ mod recovery_tests {
             origin: Vec2::ZERO,
             background: None,
             pattern_lines: vec![],
+            mpolygon: false,
         };
         s.doc_mut().unwrap().add(&Space::Model, Common::default(), EntityKind::Hatch(h)).unwrap()
     }

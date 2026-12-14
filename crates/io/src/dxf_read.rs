@@ -856,6 +856,7 @@ fn hatch(tags: &[Tag], t: &T, is_mpolygon: bool) -> Option<EntityKind> {
         origin,
         background,
         pattern_lines,
+        mpolygon: is_mpolygon,
     }))
 }
 
