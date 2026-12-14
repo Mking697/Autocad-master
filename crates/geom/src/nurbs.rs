@@ -342,6 +342,16 @@ impl Spline {
         Some((segs, breaks))
     }
 
+    /// Bézier decomposition exposed to the rest of the crate for curve-curve intersection
+    /// (`curve_intersect.rs`): each piece's homogeneous control points `(point * weight, weight)`
+    /// and the parameter range `[t0, t1]` it covers in this spline's own domain. `None` on
+    /// invalid input, the same cases `bezier_pieces` itself declines (over-degree, too many
+    /// pieces, a knot structure that doesn't decompose cleanly).
+    pub(crate) fn bezier_pieces_for_curves(&self) -> Option<Vec<(Vec<(Vec2, f64)>, f64, f64)>> {
+        let (pieces, breaks) = self.bezier_pieces()?;
+        Some(pieces.into_iter().zip(breaks.windows(2)).filter_map(|(p, w)| Some((p, *w.first()?, *w.get(1)?))).collect())
+    }
+
     /// The same curve at a higher (or equal) degree, clamped.
     pub fn elevated(&self, degree: usize) -> Option<Spline> {
         if degree < self.degree || degree > MAX_EDIT_DEGREE {
