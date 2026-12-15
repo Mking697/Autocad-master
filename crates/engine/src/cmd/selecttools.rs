@@ -1,9 +1,10 @@
 //! Selection tools: SELECTSIMILAR (objects like the selected ones, per SELECTSIMILARMODE) and
 //! object isolation — ISOLATEOBJECTS, HIDEOBJECTS, UNISOLATEOBJECTS.
 //!
-//! Isolation is temporary (OBJECTISOLATIONMODE 0): hidden objects are kept in
-//! [`Drawing::hidden_objects`], which display, selection, snapping and plotting skip and which
-//! is never written to a file. Hiding and showing are undoable like any other change.
+//! Isolation (`Drawing::hidden_objects`, which display, selection, snapping and plotting skip)
+//! persists with the drawing exactly when OBJECTISOLATIONMODE is on (the default, 1): see
+//! `CADCRAFT_ISOLATION` in `cadcraft_io::dxf_ext`. Hiding and showing are undoable like any
+//! other change.
 
 use cadcraft_doc::{Drawing, Entity, EntityKind, Handle};
 use serde_json::{Value, json};

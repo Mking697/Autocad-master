@@ -2258,6 +2258,12 @@ impl Objects {
         if let Some(states) = self.xrecord_text(crate::dxf_ext::LAYER_STATES_KEY).and_then(|t| crate::dxf_ext::parse_layer_states(&t)) {
             d.layer_states = states;
         }
+        // ISOLATEOBJECTS/HIDEOBJECTS state (OBJECTISOLATIONMODE): only handles that still name a
+        // real entity are kept, since a hand-edited or damaged file may list stale ones.
+        if let Some((mode, hidden)) = self.xrecord_text(crate::dxf_ext::ISOLATION_KEY).and_then(|t| crate::dxf_ext::parse_isolation(&t)) {
+            d.header.set_i64("OBJECTISOLATIONMODE", i64::from(mode));
+            d.hidden_objects = hidden.into_iter().filter(|h| d.entity(*h).is_some()).collect();
+        }
         // The drawing's plot style tables.
         if let Some(tables) = self.xrecord_text(crate::dxf_ext::PLOT_STYLES_KEY).and_then(|t| crate::dxf_ext::parse_plot_styles(&t)) {
             d.plot_style_tables = tables;

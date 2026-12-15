@@ -1892,6 +1892,14 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     {
         app.canvas.drag_window = app.session.begin_window(xf.to_world(origin));
     }
+    // While the drag is open, follow the pointer's path: a freehand curve (not just corner to
+    // corner) makes it AutoCAD's lasso selection instead of a plain rectangle.
+    if app.canvas.drag_window
+        && resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(cur) = ui.input(|i| i.pointer.interact_pos())
+    {
+        app.session.track_window(xf.to_world(cur));
+    }
     if app.canvas.drag_window && resp.drag_stopped_by(egui::PointerButton::Primary) {
         app.canvas.drag_window = false;
         if app.session.pending_window.is_some()
@@ -2205,21 +2213,33 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
             draw_list(&painter, &xf, &list, bg, false);
         }
     }
-    // Pending selection window.
+    // Pending selection window, or its freehand lasso outline when the drag has visibly curved.
     if let (Some(pw), Some(c)) = (app.session.pending_window, raw_world) {
-        let a = xf.to_screen(pw.corner);
-        let b = xf.to_screen(c);
-        let r = Rect::from_two_pos(a, b);
-        let crossing = b.x < a.x;
-        if let Some(fill) = selection_area_fill(&app.session.settings, crossing) {
-            painter.rect_filled(r, 0.0, fill);
-        }
-        let st = Stroke::new(1.0, if crossing { t.crossing_stroke } else { t.window_stroke });
-        if crossing {
-            let pts = vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        let crossing = cadcraft_engine::select::window_crossing(pw.corner, c, 0.0);
+        if app.session.is_lasso_drag(c) {
+            let mut pts: Vec<egui::Pos2> = app.session.lasso_path.iter().map(|p| xf.to_screen(*p)).collect();
+            pts.push(xf.to_screen(c));
+            if let Some(first) = pts.first().copied() {
+                pts.push(first);
+            }
+            // The freehand path is not generally convex, so only its outline is drawn (no fill,
+            // unlike the rectangle case below where a convex fill is always correct).
+            let st = Stroke::new(1.0, if crossing { t.crossing_stroke } else { t.window_stroke });
             painter.extend(Shape::dashed_line(&pts, st, 5.0, 3.0));
         } else {
-            painter.rect_stroke(r, 0.0, st, egui::StrokeKind::Middle);
+            let a = xf.to_screen(pw.corner);
+            let b = xf.to_screen(c);
+            let r = Rect::from_two_pos(a, b);
+            if let Some(fill) = selection_area_fill(&app.session.settings, crossing) {
+                painter.rect_filled(r, 0.0, fill);
+            }
+            let st = Stroke::new(1.0, if crossing { t.crossing_stroke } else { t.window_stroke });
+            if crossing {
+                let pts = vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                painter.extend(Shape::dashed_line(&pts, st, 5.0, 3.0));
+            } else {
+                painter.rect_stroke(r, 0.0, st, egui::StrokeKind::Middle);
+            }
         }
     }
     // Acquired tracking points and the polar / tracking paths under the cursor.
