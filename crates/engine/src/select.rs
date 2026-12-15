@@ -302,6 +302,25 @@ pub fn window_crossing(a: Vec2, b: Vec2, twist: f64) -> bool {
     (b - a).rotate(twist).x < 0.0
 }
 
+/// Whether a freehand drag path (its points in the order the pointer visited them) deviates
+/// from a straight line between its first and last point by more than `tol`: AutoCAD's lasso,
+/// rather than an ordinary straight window/crossing drag that happens to wobble a pixel or two.
+pub fn is_lasso_path(path: &[Vec2], tol: f64) -> bool {
+    let (Some(&a), Some(&b)) = (path.first(), path.last()) else { return false };
+    path.len() >= 3 && path.iter().any(|p| Line::new(a, b).dist(*p) > tol)
+}
+
+/// Freehand drag selection (AutoCAD's lasso): a closed polygon from the pointer's path when
+/// [`is_lasso_path`] says it visibly curves, reusing the WP/CP polygon machinery; otherwise the
+/// ordinary rectangle between its first and last point, exactly as a plain window/crossing drag
+/// would select. Either way, window vs crossing follows the net drag direction (left-to-right
+/// is a window, right-to-left a crossing), just as [`window_crossing`] decides it for a box.
+pub fn select_drag(d: &Drawing, space: &Space, path: &[Vec2], twist: f64, tol: f64) -> Vec<Handle> {
+    let (Some(&a), Some(&b)) = (path.first(), path.last()) else { return Vec::new() };
+    let crossing = window_crossing(a, b, twist);
+    if is_lasso_path(path, tol) { select_polygon(d, space, path, crossing) } else { select_view_window(d, space, a, b, crossing, twist) }
+}
+
 /// A screen-aligned window represented by two model-space points.
 pub fn select_view_window(d: &Drawing, space: &Space, a: Vec2, b: Vec2, crossing: bool, twist: f64) -> Vec<Handle> {
     if twist == 0.0 {
@@ -477,6 +496,82 @@ impl SelectMode {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod lasso_tests {
+    use super::*;
+
+    fn line_at(d: &mut Drawing, h: u64, a: (f64, f64), b: (f64, f64)) -> Handle {
+        let line = cadcraft_doc::Line { a: Vec2::new(a.0, a.1).to3(0.0), b: Vec2::new(b.0, b.1).to3(0.0) };
+        d.model.push(Entity::new(Handle(h), EntityKind::Line(line)));
+        Handle(h)
+    }
+
+    /// A dome-shaped freehand path (flat across the bottom at y=5, bowing up to ~9.5 at the
+    /// apex): entirely inside it, crossing its edge, and entirely below it.
+    fn dome() -> Vec<Vec2> {
+        [(0.0, 5.0), (2.0, 9.0), (5.0, 9.5), (8.0, 9.0), (10.0, 5.0)].iter().map(|&(x, y)| Vec2::new(x, y)).collect()
+    }
+
+    #[test]
+    fn freehand_path_is_recognised_as_a_lasso_not_a_straight_drag() {
+        let dome = dome();
+        assert!(is_lasso_path(&dome, 0.5), "a path bowing 4+ units off its chord is a lasso");
+        // A straight two-point drag, or one that only wobbles within tolerance, is not.
+        assert!(!is_lasso_path(&[Vec2::new(0.0, 5.0), Vec2::new(10.0, 5.0)], 0.5));
+        let jitter = vec![Vec2::new(0.0, 5.0), Vec2::new(5.0, 5.2), Vec2::new(10.0, 5.0)];
+        assert!(!is_lasso_path(&jitter, 0.5), "a pixel or two of wobble stays a rectangle");
+        assert!(is_lasso_path(&jitter, 0.05), "...but counts as a lasso under a tighter tolerance");
+    }
+
+    #[test]
+    fn lasso_window_drag_selects_only_what_is_entirely_inside() {
+        let mut d = Drawing::new_metric();
+        let inside = line_at(&mut d, 1, (5.0, 8.0), (5.0, 9.0)); // wholly under the dome
+        let outside = line_at(&mut d, 2, (5.0, 1.0), (5.0, 2.0)); // wholly below it
+        let crossing_edge = line_at(&mut d, 3, (5.0, 7.0), (5.0, 12.0)); // pokes through the apex
+        // Left-to-right drag direction: AutoCAD's window rule (entirely inside only).
+        let hs = select_drag(&d, &Space::Model, &dome(), 0.0, 0.5);
+        assert_eq!(hs, vec![inside], "window: only the wholly-enclosed line, not {outside:?} or {crossing_edge:?}");
+    }
+
+    #[test]
+    fn lasso_crossing_drag_also_selects_what_crosses_its_edge() {
+        let mut d = Drawing::new_metric();
+        let inside = line_at(&mut d, 1, (5.0, 8.0), (5.0, 9.0));
+        let outside = line_at(&mut d, 2, (5.0, 1.0), (5.0, 2.0));
+        let crossing_edge = line_at(&mut d, 3, (5.0, 7.0), (5.0, 12.0));
+        // Right-to-left drag direction over the same freehand shape: AutoCAD's crossing rule.
+        let mut reversed = dome();
+        reversed.reverse();
+        let mut hs = select_drag(&d, &Space::Model, &reversed, 0.0, 0.5);
+        hs.sort_by_key(|h| h.0);
+        assert_eq!(hs, vec![inside, crossing_edge], "crossing: the enclosed line and the one poking through the edge, not {outside:?}");
+    }
+
+    #[test]
+    fn a_plain_straight_drag_still_behaves_like_an_ordinary_window_or_crossing() {
+        let mut d = Drawing::new_metric();
+        let fully_in = line_at(&mut d, 1, (2.0, 2.0), (3.0, 3.0));
+        let straddling = line_at(&mut d, 2, (4.0, 4.0), (6.0, 6.0));
+        let path = [Vec2::new(0.0, 0.0), Vec2::new(5.0, 5.0)];
+        assert_eq!(select_drag(&d, &Space::Model, &path, 0.0, 0.5), vec![fully_in], "window: straight two-point drag");
+        let reversed = [Vec2::new(5.0, 5.0), Vec2::new(0.0, 0.0)];
+        let mut hs = select_drag(&d, &Space::Model, &reversed, 0.0, 0.5);
+        hs.sort_by_key(|h| h.0);
+        assert_eq!(hs, vec![fully_in, straddling], "crossing: straight two-point drag");
+    }
+
+    #[test]
+    fn hostile_paths_never_panic() {
+        let d = Drawing::new_metric();
+        assert!(select_drag(&d, &Space::Model, &[], 0.0, 1.0).is_empty());
+        assert!(select_drag(&d, &Space::Model, &[Vec2::new(0.0, 0.0)], 0.0, 1.0).is_empty());
+        let nan = vec![Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, f64::INFINITY), Vec2::new(-1.0, -1.0)];
+        let _ = select_drag(&d, &Space::Model, &nan, 0.0, 1.0);
+        let _ = is_lasso_path(&nan, f64::NAN);
     }
 }
 

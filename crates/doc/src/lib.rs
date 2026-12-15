@@ -123,8 +123,10 @@ pub struct Drawing {
     pub scales: Vec<AnnoScale>,
     /// Next free handle.
     pub handseed: u64,
-    /// Objects hidden for this session by ISOLATEOBJECTS / HIDEOBJECTS. Never written to a file:
-    /// a drawing opens with everything shown again.
+    /// Objects hidden by ISOLATEOBJECTS / HIDEOBJECTS. Written to a file's `CADCRAFT_ISOLATION`
+    /// XRECORD (see `cadcraft_io::dxf_ext`) when OBJECTISOLATIONMODE is on (the default) and the
+    /// set is non-empty; off, or opening an older file with no such record, the drawing opens
+    /// with everything shown.
     pub hidden_objects: BTreeSet<Handle>,
     /// What reading the file left out (a DWG's object records the reader couldn't decode), told
     /// to the user when the drawing opens. Never written to a file.

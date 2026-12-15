@@ -760,6 +760,10 @@ pub struct Session {
     pub clipboard: Vec<Entity>,
     pub clipboard_base: Vec2,
     pub pending_window: Option<PendingWindow>,
+    /// The freehand path the pointer has drawn so far for the pending window/crossing drag
+    /// above (its start corner first); on release, deviating from a straight line between the
+    /// drag's ends makes it AutoCAD's lasso selection rather than a plain rectangle.
+    pub lasso_path: Vec<Vec2>,
     /// A selection mode typed at "Select objects" (W, C, F, WP, CP) collecting its points.
     pub select_mode: Option<select::SelectMode>,
     /// SIngle typed at "Select objects": the next selection ends the prompt.
@@ -821,6 +825,7 @@ impl Session {
             clipboard: Vec::new(),
             clipboard_base: Vec2::ZERO,
             pending_window: None,
+            lasso_path: Vec::new(),
             select_mode: None,
             select_single: false,
             untitled_counter: 0,
@@ -1133,6 +1138,7 @@ impl Session {
                 }
                 self.running = Some(Running { id: spec.id.to_string(), machine, before, selection_before });
                 self.pending_window = None;
+                self.lasso_path.clear();
                 // Some commands complete immediately (e.g. ERASE with a pickfirst selection).
                 self.feed(None)?;
                 Ok(())
@@ -1230,6 +1236,7 @@ impl Session {
             && let Some(m) = select::SelectMode::from_keyword(t)
         {
             self.pending_window = None;
+            self.lasso_path.clear();
             self.select_mode = Some(m);
             return Ok(None);
         }
@@ -1253,14 +1260,20 @@ impl Session {
                 let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
                 if let Some(pw) = self.pending_window.take() {
                     let twist = self.state()?.view_twist();
-                    let crossing = select::window_crossing(pw.corner, p, twist);
-                    let hs = select::select_view_window(self.doc()?, &space, pw.corner, p, crossing, twist);
+                    let mut path = std::mem::take(&mut self.lasso_path);
+                    if path.is_empty() {
+                        path.push(pw.corner);
+                    }
+                    path.push(p);
+                    let tol = self.lasso_tol();
+                    let hs = select::select_drag(self.doc()?, &space, &path, twist, tol);
                     return Ok(Some(Input::Pick(cmd::groups::expand(self, hs))));
                 }
                 match select::pick(self.doc()?, &space, p, ap) {
                     Some(h) => Ok(Some(Input::Pick(cmd::groups::expand(self, vec![h])))),
                     None => {
                         self.pending_window = Some(PendingWindow { corner: p, during_command: true });
+                        self.lasso_path = vec![p];
                         Ok(None)
                     }
                 }
@@ -1282,6 +1295,7 @@ impl Session {
             }
             Input::Cancel => {
                 self.pending_window = None;
+                self.lasso_path.clear();
                 Ok(Some(Input::Cancel))
             }
             other => Ok(Some(other)),
@@ -1411,9 +1425,11 @@ impl Session {
         // one) records no undo step, as in `execute`.
         if find_command(&run.id).is_some_and(|c| !c.undoable) && self.state().is_ok_and(|st| !Arc::ptr_eq(&run.before, &st.doc)) {
             self.pending_window = None;
+            self.lasso_path.clear();
             return;
         }
         self.pending_window = None;
+        self.lasso_path.clear();
         self.select_mode = None;
         let label = find_command(&run.id).map(|c| c.label).unwrap_or("Command");
         let _ = cancelled;
@@ -1483,6 +1499,7 @@ impl Session {
             let _ = self.feed(Some(Input::Cancel));
         } else {
             self.pending_window = None;
+            self.lasso_path.clear();
             self.set_selection(Vec::new());
         }
     }
@@ -1783,7 +1800,39 @@ impl Session {
             return false;
         }
         self.pending_window = Some(PendingWindow { corner, during_command });
+        self.lasso_path = vec![corner];
         true
+    }
+
+    /// Record a point along the pointer's path while a window/crossing drag is open, for
+    /// [`Self::is_lasso_drag`] and the lasso selection it resolves into on release. A no-op with
+    /// no drag open; hostile/duplicate/non-finite points are dropped rather than growing without
+    /// bound.
+    pub fn track_window(&mut self, p: Vec2) {
+        if self.pending_window.is_none() || !p.is_finite() || self.lasso_path.len() >= select::MAX_MODE_POINTS {
+            return;
+        }
+        if self.lasso_path.last() != Some(&p) {
+            self.lasso_path.push(p);
+        }
+    }
+
+    /// How far a drag's path may wander off the straight line between its ends and still count
+    /// as a plain rectangle, not AutoCAD's lasso: a few screen pixels of wobble.
+    fn lasso_tol(&self) -> f64 {
+        self.pixel_size() * 6.0
+    }
+
+    /// Whether the pending window/crossing drag's path, plus `current` (where the pointer is
+    /// now), has become AutoCAD's lasso: the UI uses this to paint a freehand outline instead of
+    /// a rectangle while dragging.
+    pub fn is_lasso_drag(&self, current: Vec2) -> bool {
+        if self.pending_window.is_none() {
+            return false;
+        }
+        let mut path = self.lasso_path.clone();
+        path.push(current);
+        select::is_lasso_path(&path, self.lasso_tol())
     }
 
     /// A click with no command running: pick/toggle objects or start a selection window.
@@ -1795,8 +1844,13 @@ impl Session {
         let pickadd = self.settings.pickadd;
         if let Some(pw) = self.pending_window.take() {
             let twist = self.state()?.view_twist();
-            let crossing = select::window_crossing(pw.corner, p, twist);
-            let hs = select::select_view_window(self.doc()?, &space, pw.corner, p, crossing, twist);
+            let mut path = std::mem::take(&mut self.lasso_path);
+            if path.is_empty() {
+                path.push(pw.corner);
+            }
+            path.push(p);
+            let tol = self.lasso_tol();
+            let hs = select::select_drag(self.doc()?, &space, &path, twist, tol);
             let hs = cmd::groups::expand(self, hs);
             let mut sel = if pickadd || shift { self.selection() } else { Vec::new() };
             if shift && pickadd {
@@ -1810,7 +1864,10 @@ impl Session {
         let ap = self.pixel_size() * self.settings.pickbox.max(1.0) * 1.5;
         match select::pick(self.doc()?, &space, p, ap) {
             Some(h) => self.idle_pick(h, shift),
-            None => self.pending_window = Some(PendingWindow { corner: p, during_command: false }),
+            None => {
+                self.pending_window = Some(PendingWindow { corner: p, during_command: false });
+                self.lasso_path = vec![p];
+            }
         }
         Ok(())
     }

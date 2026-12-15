@@ -14,6 +14,13 @@ pub struct SelectPhase {
     pub removing: bool,
     /// What each selection so far changed, for Undo: (handles, whether they were removed).
     pub history: Vec<(Vec<Handle>, bool)>,
+    /// CLass: only objects of this DXF entity type (case-insensitive, e.g. "LINE", "CIRCLE",
+    /// "LWPOLYLINE") are kept from a pick, until a new CLass changes the filter or clears it
+    /// (an empty name). CADCraft has no ARX/.NET class hierarchy, so the DXF entity type name
+    /// is the class name AutoCAD's CLass option asks for.
+    pub class_filter: Option<String>,
+    /// Whether the prompt is currently asking for the CLass filter's object class name.
+    pub(crate) asking_class: bool,
 }
 
 /// Most selection steps Undo remembers.
@@ -43,6 +50,9 @@ impl SelectPhase {
         SelectPhase { single: true, ..Default::default() }
     }
     pub fn prompt(&self) -> Prompt {
+        if self.asking_class {
+            return Prompt::new("Enter object class name", Accept::TEXT);
+        }
         let msg = if self.removing {
             "Remove objects"
         } else if self.single {
@@ -50,11 +60,45 @@ impl SelectPhase {
         } else {
             "Select objects"
         };
-        Prompt::new(msg, Accept::SELECT)
+        Prompt::new(msg, Accept::SELECT).kw(&["CLass"])
+    }
+    /// The objects of `hs` that pass the CLass filter, in order (all of them with no filter).
+    fn class_pass<'a>(&self, s: &'a Session, hs: &'a [Handle]) -> Result<Vec<Handle>> {
+        let Some(class) = self.class_filter.as_deref() else { return Ok(hs.to_vec()) };
+        let d = s.doc()?;
+        Ok(hs.iter().copied().filter(|h| d.entity(*h).is_some_and(|e| e.kind.dxf_name().eq_ignore_ascii_case(class))).collect())
     }
     pub fn feed(&mut self, s: &mut Session, i: &Input) -> Result<SelOutcome> {
+        if self.asking_class {
+            self.asking_class = false;
+            return match i {
+                Input::Text(t) | Input::Keyword(t) => {
+                    let name = t.trim();
+                    if name.is_empty() {
+                        self.class_filter = None;
+                        s.echo("CLass filter cleared.".to_string());
+                    } else {
+                        s.echo(format!("Only {name} objects will be added to the selection set."));
+                        self.class_filter = Some(name.to_string());
+                    }
+                    Ok(SelOutcome::More)
+                }
+                Input::Enter => {
+                    self.class_filter = None;
+                    s.echo("CLass filter cleared.".to_string());
+                    Ok(SelOutcome::More)
+                }
+                Input::Cancel => Ok(SelOutcome::Empty),
+                _ => {
+                    s.echo("Enter an object class name.".to_string());
+                    self.asking_class = true;
+                    Ok(SelOutcome::More)
+                }
+            };
+        }
         match i {
             Input::Pick(hs) => {
+                let hs = &self.class_pass(s, hs)?;
                 let changed: Vec<Handle> = if self.removing {
                     let gone: Vec<Handle> = self.picked.iter().copied().filter(|h| hs.contains(h)).collect();
                     self.picked.retain(|h| !hs.contains(h));
@@ -91,6 +135,10 @@ impl SelectPhase {
                 match t.trim().to_ascii_lowercase().as_str() {
                     "r" | "remove" => self.removing = true,
                     "a" | "add" => self.removing = false,
+                    // CLass: asks for an object class name (the DXF entity type); after that,
+                    // picks that aren't that class are silently dropped from the pick, until a
+                    // new CLass changes it or an empty name clears it.
+                    "cl" | "class" => self.asking_class = true,
                     // Undo: take back the last selection that changed the set.
                     "u" | "undo" => {
                         match self.history.pop() {
@@ -262,6 +310,55 @@ mod tests {
         s.input(Input::Pick(vec![hs[0]])).unwrap();
         assert!(s.running.is_none());
         assert!(s.doc().unwrap().layer("A").is_some_and(|l| l.frozen));
+    }
+
+    /// CLass at "Select objects:" asks for an object class name, then rejects picks that aren't
+    /// that DXF entity type from the pick (an empty name, or Enter, clears the filter again).
+    #[test]
+    fn class_keyword_filters_picks_by_entity_type() {
+        let mut s = Session::new();
+        s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+        s.execute("circle", &json!({ "center": [0, 0], "radius": 5 })).unwrap();
+        let ents: Vec<(Handle, &'static str)> = s.doc().unwrap().model.iter().map(|e| (e.handle, e.kind.type_name())).collect();
+        let line_h = ents.iter().find(|(_, k)| *k == "Line").unwrap().0;
+        let circle_h = ents.iter().find(|(_, k)| *k == "Circle").unwrap().0;
+
+        s.start("cutclip").unwrap();
+        assert!(s.prompt_text().contains("Select objects"), "{}", s.prompt_text());
+        assert!(s.prompt_text().contains("CLass"), "CLass is offered: {}", s.prompt_text());
+        s.input(Input::Keyword("CLass".into())).unwrap();
+        assert!(s.prompt_text().contains("class name"), "{}", s.prompt_text());
+        s.input(Input::Text("LINE".into())).unwrap();
+        assert!(s.prompt_text().contains("Select objects"), "back to picking: {}", s.prompt_text());
+        s.input(Input::Pick(vec![line_h, circle_h])).unwrap();
+        assert_eq!(s.selection(), vec![line_h], "only the LINE passes the class filter");
+        s.input(Input::Enter).unwrap();
+        assert!(s.running.is_none());
+        let remaining: Vec<Handle> = s.doc().unwrap().model.iter().map(|e| e.handle).collect();
+        assert_eq!(remaining, vec![circle_h], "the filtered-out circle stays; only the line was cut");
+        assert_eq!(s.clipboard.len(), 1);
+    }
+
+    /// An empty class name (or Enter at the class-name prompt) clears the filter again.
+    #[test]
+    fn class_keyword_cleared_by_an_empty_name() {
+        let mut s = Session::new();
+        s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+        s.execute("circle", &json!({ "center": [0, 0], "radius": 5 })).unwrap();
+        let hs: Vec<Handle> = s.doc().unwrap().model.iter().map(|e| e.handle).collect();
+
+        s.start("cutclip").unwrap();
+        s.input(Input::Keyword("CLass".into())).unwrap();
+        s.input(Input::Text("CIRCLE".into())).unwrap();
+        s.input(Input::Pick(hs.clone())).unwrap();
+        assert_eq!(s.selection().len(), 1, "only the circle, once");
+        // Clearing the filter with an empty name lets the rest through.
+        s.input(Input::Keyword("CLass".into())).unwrap();
+        s.input(Input::Enter).unwrap();
+        s.input(Input::Pick(hs.clone())).unwrap();
+        assert_eq!(s.selection().len(), 2, "both objects now pick");
+        s.input(Input::Enter).unwrap();
+        assert_eq!(s.clipboard.len(), 2);
     }
 
     /// With a pickfirst selection the commands run at once; JSON calls never prompt.

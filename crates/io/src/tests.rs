@@ -572,6 +572,71 @@ fn roundtrip(d: &Drawing) -> Drawing {
     read_dxf(write_dxf(d).as_bytes()).unwrap()
 }
 
+/// OBJECTISOLATIONMODE on (the default): a hidden object set (ISOLATEOBJECTS/HIDEOBJECTS)
+/// survives a DXF save/reopen.
+#[test]
+fn isolated_objects_survive_dxf_roundtrip_when_mode_is_on() {
+    let mut d = sample();
+    let hs: Vec<Handle> = d.model.iter().map(|e| e.handle).collect();
+    d.hidden_objects = hs.iter().take(2).copied().collect();
+    assert_eq!(d.header.i64("OBJECTISOLATIONMODE", 1), 1, "on by default");
+    let back = roundtrip(&d);
+    assert_eq!(back.header.i64("OBJECTISOLATIONMODE", 1), 1);
+    assert_eq!(back.hidden_objects, d.hidden_objects);
+}
+
+/// OBJECTISOLATIONMODE off: the hidden set is session-only and does not survive the file.
+#[test]
+fn isolated_objects_do_not_survive_dxf_roundtrip_when_mode_is_off() {
+    let mut d = sample();
+    let hs: Vec<Handle> = d.model.iter().map(|e| e.handle).collect();
+    d.hidden_objects = hs.iter().take(2).copied().collect();
+    d.header.set_i64("OBJECTISOLATIONMODE", 0);
+    let back = roundtrip(&d);
+    assert_eq!(back.header.i64("OBJECTISOLATIONMODE", 1), 0, "the mode itself still round-trips");
+    assert!(back.hidden_objects.is_empty(), "but the hidden set does not, while the mode is off");
+}
+
+/// Nothing isolated and the mode left at its default: no isolation XRECORD is written at all
+/// (an ordinary drawing is unaffected).
+#[test]
+fn no_isolation_state_is_written_for_an_ordinary_drawing() {
+    let d = sample();
+    let text = write_dxf(&d);
+    assert!(!text.contains("CADCRAFT_ISOLATION"), "nothing to isolate, nothing written");
+    let back = roundtrip(&d);
+    assert_eq!(back.header.i64("OBJECTISOLATIONMODE", 1), 1);
+    assert!(back.hidden_objects.is_empty());
+}
+
+/// Stale handles (edited file, or an object deleted after the set was saved) are dropped
+/// silently rather than kept or panicking; a hostile/huge list is capped.
+#[test]
+fn stale_or_hostile_isolation_handles_never_panic() {
+    let mut d = sample();
+    let real = d.model.iter().next().unwrap().handle;
+    d.hidden_objects = [real, Handle(0xDEAD_BEEF)].into_iter().collect();
+    let back = roundtrip(&d);
+    assert_eq!(back.hidden_objects, [real].into_iter().collect(), "the handle that doesn't exist is dropped");
+
+    assert!(crate::dxf_ext::parse_isolation("not json").is_none());
+    assert!(crate::dxf_ext::parse_isolation(&"[".repeat(1 << 20)).is_none());
+    let huge = format!("{{\"version\":1,\"mode\":true,\"hidden\":[{}]}}", vec!["\"FF\""; 2_000_000].join(","));
+    assert!(crate::dxf_ext::parse_isolation(&huge).is_none(), "far more handles than any real drawing has");
+}
+
+/// A DWG save/reopen goes through the same DXF-text bridge, so isolation survives it too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn isolated_objects_survive_dwg_roundtrip() {
+    let mut d = sample();
+    let hs: Vec<Handle> = d.model.iter().map(|e| e.handle).collect();
+    d.hidden_objects = hs.iter().take(1).copied().collect();
+    let bytes = write(&d, "x.dwg").unwrap();
+    let back = read(&bytes, "x.dwg").unwrap();
+    assert_eq!(back.hidden_objects, d.hidden_objects);
+}
+
 #[test]
 fn viewport_frozen_layers_roundtrip() {
     let mut d = sample();
