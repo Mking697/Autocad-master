@@ -350,6 +350,34 @@ fn osnap_in_with_prims(
                         }
                     }
                 }
+                // Likewise additive for the remaining curve-curve pairs with an exact solver
+                // (docs/gaps.md Top-10 #3): ellipse-ellipse, ellipse-spline and spline-spline.
+                // Line/arc/circle-vs-spline and ellipse/spline-vs-infinite-edge pairs have no
+                // exact solver yet, so they keep relying on the chord-based candidates below.
+                match (near_prims.get(i), near_prims.get(j)) {
+                    (Some(Prim::Ellipse(e1)), Some(Prim::Ellipse(e2))) => {
+                        for (point, _, _) in cadcraft_geom::ellipse_ellipse(e1, e2) {
+                            if point.is_finite() && point.dist(cursor) <= aperture {
+                                cands.push((real, point));
+                            }
+                        }
+                    }
+                    (Some(Prim::Ellipse(e)), Some(Prim::Spline(sp))) | (Some(Prim::Spline(sp)), Some(Prim::Ellipse(e))) => {
+                        for (point, _, _) in cadcraft_geom::ellipse_spline(e, sp) {
+                            if point.is_finite() && point.dist(cursor) <= aperture {
+                                cands.push((real, point));
+                            }
+                        }
+                    }
+                    (Some(Prim::Spline(s1)), Some(Prim::Spline(s2))) => {
+                        for (point, _, _) in cadcraft_geom::spline_spline(s1, s2) {
+                            if point.is_finite() && point.dist(cursor) <= aperture {
+                                cands.push((real, point));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 // Extending a tessellated ellipse or spline chord means nothing.
                 let extend = osmode & mode::APP != 0 && [i, j].iter().all(|k| near_prims.get(*k).is_some_and(extendable));
                 for a in segs.get(i).into_iter().flatten() {
@@ -1118,7 +1146,7 @@ pub fn grid_frame(d: &Drawing) -> (Vec2, f64) {
 mod tests {
     use super::*;
     use cadcraft_doc::{Common, Line};
-    use cadcraft_geom::Vec3;
+    use cadcraft_geom::{TAU, Vec3};
 
     fn drawing() -> Drawing {
         let mut d = Drawing::new_imperial();
@@ -1237,6 +1265,82 @@ mod tests {
         assert!(osnap(&d, &Space::Model, Vec2::new(20.0, 2.1), 0.5, mode::QUA, None, false).unwrap().point.near(Vec2::new(20.0, 2.0), 1e-9));
         let t = osnap(&d, &Space::Model, Vec2::new(19.9, 1.9), 1.0, mode::TAN, Some(Vec2::new(10.0, 0.0)), false);
         assert!(t.is_some());
+    }
+
+    /// docs/gaps.md Top-10 #3: INT/APP on two ELLIPSE objects (and an ellipse and a SPLINE) now
+    /// uses `ellipse_ellipse`/`ellipse_spline`, exact, additive alongside the chord-tessellated
+    /// candidates below -- the cursor sitting exactly on the true crossing must rank it over any
+    /// approximate chord candidate nearby.
+    #[test]
+    fn ellipse_ellipse_and_ellipse_spline_snap_use_the_exact_crossing() {
+        // r=5 circles (as ellipses) centred 8 apart cross at (4, +/-3) by the 3-4-5 triangle.
+        let mut d = Drawing::new_imperial();
+        d.add(
+            &Space::Model,
+            Common::default(),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse { center: Vec3::ZERO, major: Vec3::new(5.0, 0.0, 0.0), ratio: 1.0, start: 0.0, end: TAU }),
+        )
+        .unwrap();
+        d.add(
+            &Space::Model,
+            Common::default(),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse {
+                center: Vec3::new(8.0, 0.0, 0.0),
+                major: Vec3::new(5.0, 0.0, 0.0),
+                ratio: 1.0,
+                start: 0.0,
+                end: TAU,
+            }),
+        )
+        .unwrap();
+        for exact in [Vec2::new(4.0, 3.0), Vec2::new(4.0, -3.0)] {
+            for mask in [mode::INT, mode::APP, mode::INT | mode::APP] {
+                let hit = osnap(&d, &Space::Model, exact, 0.5, mask, None, false).unwrap();
+                assert!(hit.point.near(exact, 1e-9), "{hit:?}");
+            }
+        }
+        // Ellipse-vs-spline: the circle crosses the line y=3 at x = +/-4 exactly.
+        let mut d2 = Drawing::new_imperial();
+        d2.add(
+            &Space::Model,
+            Common::default(),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse { center: Vec3::ZERO, major: Vec3::new(5.0, 0.0, 0.0), ratio: 1.0, start: 0.0, end: TAU }),
+        )
+        .unwrap();
+        d2.add(
+            &Space::Model,
+            Common::default(),
+            EntityKind::Spline(cadcraft_geom::Spline::from_line(Vec2::new(-10.0, 3.0), Vec2::new(10.0, 3.0), 1)),
+        )
+        .unwrap();
+        let exact = Vec2::new(4.0, 3.0);
+        let hit = osnap(&d2, &Space::Model, exact, 0.5, mode::INT, None, false).unwrap();
+        assert!(hit.point.near(exact, 1e-9), "{hit:?}");
+    }
+
+    /// Never-crash (AGENTS.md): a degenerate ellipse (zero major axis) or spline (coincident
+    /// control points) near the cursor must not panic the exact ellipse-ellipse/ellipse-spline/
+    /// spline-spline INT/APP candidates.
+    #[test]
+    fn ellipse_ellipse_and_spline_snap_never_panic_on_degenerate_curves() {
+        let mut d = Drawing::new_imperial();
+        d.add(
+            &Space::Model,
+            Common::default(),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse { center: Vec3::ZERO, major: Vec3::ZERO, ratio: 1.0, start: 0.0, end: TAU }),
+        )
+        .unwrap();
+        d.add(
+            &Space::Model,
+            Common::default(),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse { center: Vec3::ZERO, major: Vec3::new(5.0, 0.0, 0.0), ratio: 1.0, start: 0.0, end: TAU }),
+        )
+        .unwrap();
+        d.add(&Space::Model, Common::default(), EntityKind::Spline(cadcraft_geom::Spline::from_control(vec![Vec2::ZERO, Vec2::ZERO, Vec2::ZERO], 2)))
+            .unwrap();
+        for mask in [mode::INT, mode::APP, mode::INT | mode::APP] {
+            let _ = osnap(&d, &Space::Model, Vec2::ZERO, 1.0, mask, None, false);
+        }
     }
 
     /// Top-10 #3 (docs/gaps.md): NEA on an ellipse now uses `Ellipse::closest` (exact) directly,
