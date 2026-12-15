@@ -142,6 +142,14 @@ fn stroke_advance(c: char, h: f64, wf: f64) -> f64 {
     char_advance(c) * h * wf
 }
 
+/// A character no font has: a small box, like a missing-glyph rectangle (`k` = text height /
+/// cap height × width factor). Shared by the stroke font and [`shx`] (an SHX font's own missing
+/// glyphs draw the same box, since neither has anywhere else to fall back to).
+pub(crate) fn missing_glyph_box(out: &mut Shaped, x: f64, h: f64, k: f64) {
+    let w = 4.0 * k;
+    out.strokes.push(vec![Vec2::new(x, 0.0), Vec2::new(x + w, 0.0), Vec2::new(x + w, h), Vec2::new(x, h), Vec2::new(x, 0.0)]);
+}
+
 /// Shape a single line in the stroke font at `height`, with `width_factor` and `oblique`
 /// (radians). Characters the stroke font lacks are drawn from an installed font that has them
 /// (glyph outlines, sized like TrueType text), else as a missing-glyph box.
@@ -228,13 +236,6 @@ fn draw_stroke_glyph(out: &mut Shaped, spec: &str, x: f64, sc: f64, wf: f64, she
     }
 }
 
-/// A character no font has: a small box, like a missing-glyph rectangle (`k` = text height /
-/// cap height × width factor).
-fn missing_glyph_box(out: &mut Shaped, x: f64, h: f64, k: f64) {
-    let w = 4.0 * k;
-    out.strokes.push(vec![Vec2::new(x, 0.0), Vec2::new(x + w, 0.0), Vec2::new(x + w, h), Vec2::new(x, h), Vec2::new(x, 0.0)]);
-}
-
 /// Lay out a single line at `height`, with `width_factor` and `oblique` (radians), in the
 /// stroke font (fallback glyphs become closed outlines).
 pub fn layout_line(s: &str, height: f64, width_factor: f64, oblique: f64) -> Run {
@@ -265,27 +266,36 @@ pub fn line_width(s: &str, height: f64, width_factor: f64) -> f64 {
 /// Width of the gap MTEXT leaves between two words. Words are measured without their trailing
 /// letter gap, so the stroke font's gap is added on both sides of the space, as TEXT lays it out.
 pub fn space_width(font: &TextFont, height: f64, width_factor: f64) -> f64 {
-    if let TextFont::Outline(face) = font
-        && let Some(w) = ttf::width(face, " ", height, width_factor)
-    {
-        return w;
+    match font {
+        TextFont::Outline(face) => {
+            if let Some(w) = ttf::width(face, " ", height, width_factor) {
+                return w;
+            }
+        }
+        TextFont::Shx(f) => return shx::width(f, " ", height, width_factor),
+        TextFont::Stroke => {}
     }
     stroke_advance(' ', height, width_factor) + stroke::GAP / stroke::CAP * height * width_factor
 }
 
-/// The font a piece of text is set in: the built-in stroke font or an installed TrueType /
-/// OpenType face (outlines). Either way, characters the font lacks come from a fallback font.
+/// The font a piece of text is set in: the built-in stroke font, an installed TrueType /
+/// OpenType face (outlines), or a user-supplied SHX font ([`shx`]). Either way, characters the
+/// font lacks come from a fallback font (SHX: the stroke font's missing-glyph box only — see
+/// the [`shx`] module doc for what else an SHX style doesn't fall back to).
 #[derive(Clone, Debug, Default)]
 pub enum TextFont {
     #[default]
     Stroke,
     Outline(ttf::Face),
+    Shx(std::sync::Arc<ShxFont>),
 }
 
 impl TextFont {
-    /// Resolve a text style font name: an installed TTF/OTF/TTC when found; else, for a font we
-    /// can't find (an SHX file, a missing TTF), the FONTALT font ([`ttf::font_alt`]) when set;
-    /// else the stroke font.
+    /// Resolve a text style font name: an installed TTF/OTF/TTC when found; a user-supplied
+    /// `.shx`/`.shp` file ([`shx::find`]) when the name ends with one of those extensions and
+    /// such a file is configured and parses; else, for a font we can't find or draw (an SHX
+    /// file not configured/unreadable, a missing TTF), the FONTALT font ([`ttf::font_alt`])
+    /// when set; else the stroke font.
     pub fn resolve(name: &str) -> TextFont {
         if let Some(f) = ttf::find(name) {
             return TextFont::Outline(f);
@@ -294,10 +304,21 @@ impl TextFont {
         if n.is_empty() || n.eq_ignore_ascii_case(BUILTIN_FONT) {
             return TextFont::Stroke;
         }
+        let lower = n.to_ascii_lowercase();
+        if (lower.ends_with(".shx") || lower.ends_with(".shp"))
+            && let Some(f) = shx::find(n)
+        {
+            return TextFont::Shx(f);
+        }
         ttf::find(&ttf::font_alt()).map(TextFont::Outline).unwrap_or(TextFont::Stroke)
     }
     pub fn is_outline(&self) -> bool {
         matches!(self, TextFont::Outline(_))
+    }
+    /// Whether this is a user-supplied SHX font, drawn and measured from its own real glyph
+    /// shapes rather than a fallback (see the [`shx`] module doc for its disclosed limits).
+    pub fn is_shx(&self) -> bool {
+        matches!(self, TextFont::Shx(_))
     }
 }
 
@@ -416,20 +437,28 @@ pub(crate) fn decorations(spans: &[(f64, f64, bool, bool)], h: f64) -> Vec<Vec<V
 /// Shape one line in `font` (baseline at y = 0, x from 0). TrueType fonts that fail to parse
 /// fall back to the stroke font.
 pub fn shape_line(font: &TextFont, s: &str, height: f64, width_factor: f64, oblique: f64) -> Shaped {
-    if let TextFont::Outline(face) = font
-        && let Some(sh) = ttf::shape(face, s, height, width_factor, oblique)
-    {
-        return sh;
+    match font {
+        TextFont::Outline(face) => {
+            if let Some(sh) = ttf::shape(face, s, height, width_factor, oblique) {
+                return sh;
+            }
+        }
+        TextFont::Shx(f) => return shx::shape(f, s, height, width_factor, oblique),
+        TextFont::Stroke => {}
     }
     shape_stroke(s, height, width_factor, oblique)
 }
 
 /// Width of one line in `font`.
 pub fn text_width(font: &TextFont, s: &str, height: f64, width_factor: f64) -> f64 {
-    if let TextFont::Outline(face) = font
-        && let Some(w) = ttf::width(face, s, height, width_factor)
-    {
-        return w;
+    match font {
+        TextFont::Outline(face) => {
+            if let Some(w) = ttf::width(face, s, height, width_factor) {
+                return w;
+            }
+        }
+        TextFont::Shx(f) => return shx::width(f, s, height, width_factor),
+        TextFont::Stroke => {}
     }
     line_width(s, height, width_factor)
 }
@@ -797,5 +826,109 @@ mod ttf_tests {
         );
         assert!((crate::line_width("\u{4E2D}\u{6587}\u{5B57}\u{4F53}", h, wf) - four.width).abs() < 1e-9);
         assert!(crate::is_wide('\u{3042}') && crate::is_wide('\u{AC00}') && crate::is_wide('\u{FF21}') && !crate::is_wide('A'));
+    }
+}
+
+/// End-to-end tests of the FF8 wiring: an SHX text style (via [`TextFont::resolve`]) actually
+/// drawing with the SHX reader's own glyph shapes and advance widths, through the exact
+/// [`shape_line`]/[`text_width`] functions every caller (TEXT, MTEXT wrapping, dimension text
+/// placement, PDF/SVG/canvas export) already goes through.
+#[cfg(test)]
+mod shx_wiring_tests {
+    use super::*;
+
+    /// A tiny, self-authored synthetic "AutoCAD-86 shapes 1.0" font (never a real Autodesk
+    /// file): cap height ("above") 10, two glyphs — 'A' a single 4-unit vector (narrow), 'W' a
+    /// 12-unit vector (wide) — so switching styles changes measured width by a known amount.
+    fn synth_wiring_font() -> Vec<u8> {
+        const OLD_HEADER_LEN: usize = 0x17;
+        let mut rec0 = b"0\0".to_vec();
+        rec0.extend_from_slice(&[10, 2, 0, 0]); // above = 10, below = 2.
+        let mut rec_a = b"A\0".to_vec();
+        rec_a.extend_from_slice(&[0x40, 0]); // +4 in X (length nibble 4).
+        let mut rec_w = b"W\0".to_vec();
+        rec_w.extend_from_slice(&[0xC0, 0]); // +12 in X (length nibble 12).
+
+        let mut out = b"AutoCAD-86 shapes 1.0".to_vec();
+        out.resize(OLD_HEADER_LEN, 0);
+        out.push(0x1A);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(b'W' as u16).to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(rec0.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(b'A' as u16).to_le_bytes());
+        out.extend_from_slice(&(rec_a.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(b'W' as u16).to_le_bytes());
+        out.extend_from_slice(&(rec_w.len() as u16).to_le_bytes());
+        out.extend_from_slice(&rec0);
+        out.extend_from_slice(&rec_a);
+        out.extend_from_slice(&rec_w);
+        out.extend_from_slice(b"EOF");
+        out
+    }
+
+    #[test]
+    fn text_style_naming_an_shx_file_resolves_to_a_real_shx_font() {
+        shx::register("cadcraft-wiring-test-a.shx", &synth_wiring_font()).expect("registers");
+        let font = TextFont::resolve("cadcraft-wiring-test-a.shx");
+        assert!(font.is_shx() && !font.is_outline());
+    }
+
+    #[test]
+    fn shx_text_draws_real_vector_outline_data_not_empty_or_a_box() {
+        shx::register("cadcraft-wiring-test-b.shx", &synth_wiring_font()).expect("registers");
+        let font = TextFont::resolve("cadcraft-wiring-test-b.shx");
+        let sh = shape_line(&font, "A", 10.0, 1.0, 0.0);
+        // Real geometry: a single open 2-point stroke, not a missing-glyph box (which would be
+        // a 5-point closed rectangle) and not empty.
+        assert_eq!(sh.strokes.len(), 1);
+        assert_eq!(sh.strokes[0].len(), 2);
+        assert!(sh.glyphs.is_empty(), "SHX draws open strokes, not filled TrueType-style contours");
+        let (p0, p1) = (sh.strokes[0][0], sh.strokes[0][1]);
+        assert!((p0.y - p1.y).abs() < 1e-9 && (p1.x - p0.x - 4.0).abs() < 1e-9, "expected a flat 4-unit segment, got {p0:?}..{p1:?}");
+    }
+
+    #[test]
+    fn shx_and_truetype_styles_give_different_advance_widths_for_the_same_text() {
+        // The SHX font above draws 'A' at exactly 4 units (cap height 10 units) — a 0.4 em
+        // advance factor nothing else in this crate's fallback machinery would produce by
+        // coincidence (the stroke font's 'A' and any installed TrueType "A" differ from 0.4).
+        shx::register("cadcraft-wiring-test-c.shx", &synth_wiring_font()).expect("registers");
+        let shx_font = TextFont::resolve("cadcraft-wiring-test-c.shx");
+        let shx_width = text_width(&shx_font, "A", 10.0, 1.0);
+        assert!((shx_width - 4.0).abs() < 1e-9, "expected the SHX file's own 4-unit advance, got {shx_width}");
+
+        // Layout actually changes when switching text styles: the built-in stroke font's 'A' is
+        // a different width at the same height (never near-zero and never exactly the SHX one).
+        let stroke_width = text_width(&TextFont::Stroke, "A", 10.0, 1.0);
+        assert!(stroke_width > 0.0 && (stroke_width - shx_width).abs() > 1e-6, "stroke {stroke_width} vs shx {shx_width}");
+
+        // The 'W' shape (12 units) is 3x 'A' (4 units) at the same height: MTEXT wrapping/
+        // dimension placement, which call exactly this function, see that real ratio.
+        let w_width = text_width(&shx_font, "W", 10.0, 1.0);
+        assert!((w_width - 3.0 * shx_width).abs() < 1e-9, "W {w_width} should be 3x A {shx_width}");
+
+        // shape_line's own computed width (used by place()/baseline_start()) must agree.
+        let sh = shape_line(&shx_font, "A", 10.0, 1.0, 0.0);
+        assert!((sh.width - shx_width).abs() < 1e-9);
+    }
+
+    #[test]
+    fn missing_or_hostile_shx_file_falls_back_gracefully_never_panics() {
+        // Never registered, never found on disk (no CADCRAFT_SHX_DIRS in tests): resolves to
+        // the stroke font (or FONTALT, unset here), not a panic, not an SHX variant.
+        let font = TextFont::resolve("cadcraft-wiring-test-does-not-exist.shx");
+        assert!(!font.is_shx());
+        let sh = shape_line(&font, "ABC", 1.0, 1.0, 0.0);
+        assert!(!sh.is_empty());
+        assert!(text_width(&font, "ABC", 1.0, 1.0) > 0.0);
+
+        // A real but malformed "SHX" file: registration itself reports the error, never panics,
+        // and resolving its name still falls back cleanly.
+        assert!(shx::register("cadcraft-wiring-test-hostile.shx", b"not an shx file").is_err());
+        let font2 = TextFont::resolve("cadcraft-wiring-test-hostile.shx");
+        assert!(!font2.is_shx());
+        let _ = shape_line(&font2, "ABC", 1.0, 1.0, 0.0);
     }
 }
