@@ -1074,13 +1074,37 @@ fn wide_polyline_centre_line_is_drawn_on_screen_only() {
 #[test]
 fn pattern_library_grew_well_beyond_the_original_23() {
     let names: Vec<&str> = cadcraft_doc::library::standard_patterns().iter().map(|p| p.name).collect();
-    assert!(names.len() >= 40, "expected the library to grow meaningfully past 23 patterns: {} ({names:?})", names.len());
+    assert!(names.len() >= 60, "expected the library to grow meaningfully past 41 patterns: {} ({names:?})", names.len());
     // Every name is still unique (a duplicate would silently shadow an existing preset).
     let mut sorted = names.clone();
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(sorted.len(), names.len(), "duplicate pattern name in the library: {names:?}");
     for new in ["TRIANGLE", "DIAMOND", "CHECKER", "SHINGLE", "MASONRY", "MESH", "WAVE", "INSULATION", "TERRAZZO", "GRAVEL", "PLANK", "CORK"] {
+        assert!(names.contains(&new), "missing new pattern {new}");
+    }
+    for new in [
+        "HERRINGBONE",
+        "PICKET",
+        "SHAKE",
+        "SOIL",
+        "ROCK",
+        "SAND",
+        "WATER",
+        "CONCRETE",
+        "ICE",
+        "FOAM",
+        "ACOUSTIC",
+        "RUBBER",
+        "GLASSBLOCK",
+        "STEELPLATE",
+        "ROOFING",
+        "COBBLE",
+        "THATCH",
+        "CARPET",
+        "WICKER",
+        "BAMBOO",
+    ] {
         assert!(names.contains(&new), "missing new pattern {new}");
     }
 }
