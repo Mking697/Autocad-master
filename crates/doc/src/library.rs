@@ -484,6 +484,126 @@ pub fn standard_patterns() -> Vec<HatchPattern> {
                 pl(0.0, (0.0, 0.3), (0.0, 0.6), &[0.05, -0.2]),
             ],
         },
+        HatchPattern {
+            name: "ANGLE",
+            description: "Angle steel section: horizontal flanges with periodic vertical web ticks",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]), pl(90.0, (0.0, 0.0), (0.45, 0.3), &[0.3, -0.15])],
+        },
+        HatchPattern {
+            name: "BOX",
+            description: "Box steel tube section: tight square grid with a diagonal corner accent",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.2), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.2), &[]),
+                pl(45.0, (0.0, 0.0), (0.0, 0.4), &[0.08, -0.32]),
+            ],
+        },
+        HatchPattern {
+            name: "BRASS",
+            description: "Brass material: a continuous diagonal line paired with a dashed one",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.3), &[]), pl(45.0, (0.15, 0.0), (0.0, 0.3), &[0.2, -0.1])],
+        },
+        HatchPattern {
+            name: "STEEL",
+            description: "Structural steel: tight double diagonal hatching",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.18), &[]), pl(45.0, (0.0, 0.09), (0.0, 0.18), &[])],
+        },
+        HatchPattern {
+            name: "PLAST",
+            description: "Plastic material: three fine, evenly stepped horizontal lines per band",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.22), &[]), pl(0.0, (0.0, 0.055), (0.0, 0.22), &[]), pl(0.0, (0.0, 0.11), (0.0, 0.22), &[])],
+        },
+        HatchPattern {
+            name: "HEX",
+            description: "Hexagon tiling: three dashed line families 60 degrees apart forming hex outlines",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.3), &[0.2, -0.1]),
+                pl(60.0, (0.0, 0.0), (0.0, 0.3), &[0.2, -0.1]),
+                pl(120.0, (0.0, 0.0), (0.0, 0.3), &[0.2, -0.1]),
+            ],
+        },
+        HatchPattern {
+            name: "HOUND",
+            description: "Houndstooth check: a dashed horizontal/vertical grid with a diagonal broken accent",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.25), &[0.15, -0.1]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.25), &[0.15, -0.1]),
+                pl(45.0, (0.125, 0.125), (0.0, 0.3536), &[0.1, -0.25]),
+            ],
+        },
+        HatchPattern {
+            name: "SWAMP",
+            description: "Swamp / marsh ground: scattered reed-tuft ticks over widely spaced ground lines",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.6, 0.5), &[0.08, -0.52]), pl(90.0, (0.0, 0.0), (0.6, 0.5), &[0.15, -0.45])],
+        },
+        HatchPattern {
+            name: "GRATE",
+            description: "Floor grating: tight horizontal bars crossed by widely spaced vertical members",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.05), &[]), pl(90.0, (0.0, 0.0), (0.0, 0.4), &[])],
+        },
+        HatchPattern {
+            name: "ESCHER",
+            description: "Escher-style interlocking weave: three dashed line families at 60-degree steps",
+            lines: vec![
+                pl(60.0, (0.0, 0.0), (0.0, 0.35), &[0.3, -0.1]),
+                pl(180.0, (0.0, 0.0), (0.0, 0.35), &[0.3, -0.1]),
+                pl(300.0, (0.0, 0.0), (0.0, 0.35), &[0.3, -0.1]),
+            ],
+        },
+        HatchPattern {
+            name: "DOLMIT",
+            description: "Dolomite / rock layering: horizontal bedding lines with angled jog ticks",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]), pl(30.0, (0.0, 0.0), (0.0, 0.6), &[0.15, -0.45])],
+        },
+        HatchPattern {
+            name: "MUDST",
+            description: "Mud and sand: a long dash followed by a trailing pair of dots",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.5, 0.3), &[0.3, -0.2, 0.0, -0.2, 0.0, -0.2])],
+        },
+        HatchPattern {
+            name: "TRANS",
+            description: "Heat transfer material: alternating solid and dashed horizontal courses",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]), pl(0.0, (0.0, 0.15), (0.0, 0.3), &[0.15, -0.15])],
+        },
+        HatchPattern {
+            name: "FLEX",
+            description: "Flexible material: dashed horizontal courses with a diagonal zigzag accent",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.3), &[0.3, -0.3]), pl(45.0, (0.3, 0.0), (0.2, 0.2), &[0.08, -0.28, 0.08, -0.42])],
+        },
+        HatchPattern {
+            name: "BRSTONE",
+            description: "Brick and stone combined: running-bond brick coursing with a diagonal stone accent",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.6), &[0.3, -0.3]),
+                pl(90.0, (0.3, 0.0), (0.0, 0.6), &[-0.3, 0.3]),
+                pl(45.0, (0.0, 0.0), (0.0, 0.85), &[0.1, -0.75]),
+            ],
+        },
+        HatchPattern {
+            name: "NEWBRICK",
+            description: "Alternate brick bond: finer coursing with a Flemish-style double stagger",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.2), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.4), &[0.2, -0.2]),
+                pl(90.0, (0.4, 0.2), (0.0, 0.4), &[0.2, -0.2]),
+                pl(90.0, (0.2, 0.0), (0.0, 0.4), &[-0.2, 0.2]),
+            ],
+        },
+        HatchPattern {
+            name: "AR-HBONE",
+            description: "Herringbone brick paving at 45 degrees: coarse brick-scale chevrons",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.4), &[0.6, -0.1]), pl(135.0, (0.2, 0.0), (0.0, 0.4), &[0.6, -0.1])],
+        },
+        HatchPattern {
+            name: "AR-PARQ1",
+            description: "Parquet flooring: a square block grid with a diagonal grain accent per block",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.5), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.5), &[]),
+                pl(45.0, (0.0, 0.0), (0.0, 0.3536), &[0.1, -0.25]),
+            ],
+        },
     ]
 }
 
