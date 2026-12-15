@@ -94,9 +94,11 @@ fn color32(c: MTextColor) -> Color32 {
 }
 
 /// Both surfaces own the same temporary edit state, including the canvas selection and caret.
-fn editor_state(app: &CadApp, ctx: &egui::Context, style: &str) -> State {
+/// `contents` seeds the text itself: empty for a new MTEXT (built up as the user types), the
+/// entity's real current contents when re-opening an existing one (DDEDIT/MTEDIT).
+fn editor_state(app: &CadApp, ctx: &egui::Context, style: &str, contents: &str) -> State {
     ctx.data_mut(|d| d.get_temp::<State>(state_id())).unwrap_or_else(|| {
-        let mut fmt = Formatted::default();
+        let mut fmt = Formatted::from_contents(contents);
         if let Some(f) = app.session.doc().ok().and_then(|d| d.text_style(style).map(|s| s.font.clone())) {
             // A family name, not a font file (`txt.shx`, `arial.ttf`).
             if !f.is_empty() && !f.contains('.') {
@@ -116,7 +118,7 @@ pub(crate) fn ribbon_controls(app: &mut CadApp, ui: &mut egui::Ui) {
         ui.ctx().data_mut(|d| d.remove::<State>(state_id()));
         return;
     };
-    let mut st = editor_state(app, ui.ctx(), &mt.style);
+    let mut st = editor_state(app, ui.ctx(), &mt.style, &mt.contents);
     let base_h = if mt.height > 0.0 { mt.height } else { 0.2 };
     toolbar(ui, &mut st, base_h);
     ui.ctx().data_mut(|d| d.insert_temp(state_id(), st));
@@ -132,7 +134,7 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     };
     let t = Tokens::get();
     let (rect, scale) = app.canvas.xf.map_or((ctx.content_rect(), 20.0), |x| (x.rect, x.scale.max(1e-6)));
-    let mut st = editor_state(app, ctx, &mt.style);
+    let mut st = editor_state(app, ctx, &mt.style, &mt.contents);
     let base_h = if mt.height > 0.0 { mt.height } else { 0.2 };
     let px = ((base_h * scale) as f32).clamp(MIN_PX, MAX_PX);
     let width = if mt.width > 0.0 { ((mt.width * scale) as f32).clamp(280.0, rect.width().max(280.0) * 0.9) } else { 380.0 };

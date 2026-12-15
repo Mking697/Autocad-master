@@ -1073,3 +1073,85 @@ fn offset_spline_is_the_exact_analytic_offset_curve() {
         assert!((p.y - 2.0).abs() < 1e-6, "{p:?}");
     }
 }
+
+/// TEXTEDIT/DDEDIT on an existing MTEXT now exposes it through `Session::editing_mtext` (the
+/// same hook the in-place canvas editor uses while MTEXT creation collects its text), seeded
+/// with the entity's real position, height, width, attach point, style and current contents —
+/// so re-opening an existing MTEXT uses the same rich editor as creating a new one, instead of
+/// the bare command-line text prompt every other TEXTEDIT target still gets.
+/// (#F9: "existing MTEXT cannot be edited (no DDEDIT/MTEDIT)".)
+#[test]
+fn textedit_exposes_an_existing_mtext_to_the_in_place_editor() {
+    let mut s = Session::new();
+    let m = h(&s.execute("mtext", &json!({"at": [3.0, 4.0], "height": 0.5, "width": 8.0, "attach": 5, "text": "bold\nitalic"})).unwrap());
+    let t = h(&s.execute("text", &json!({"at": [0.0, 0.0], "text": "plain"})).unwrap());
+    assert!(s.editing_mtext().is_none(), "nothing running");
+
+    s.start("textedit").unwrap();
+    assert!(s.editing_mtext().is_none(), "nothing selected yet");
+    s.input(crate::Input::Point(Vec2::new(0.0, 0.0))).unwrap(); // picks the TEXT entity
+    assert!(s.editing_mtext().is_none(), "a plain TEXT has no rich in-place editor");
+    s.input(crate::Input::Text("still plain".into())).unwrap();
+    assert!(matches!(kind(&s, &t), EntityKind::Text(x) if x.value == "still plain"));
+
+    s.input(crate::Input::Point(Vec2::new(3.0, 4.0))).unwrap(); // picks the MTEXT entity
+    let editing = s.editing_mtext().expect("selecting an existing MTEXT opens the in-place editor");
+    assert!(near(editing.insert.xy(), 3.0, 4.0));
+    assert_eq!(editing.height, 0.5);
+    assert_eq!(editing.width, 8.0);
+    assert_eq!(editing.attach, 5);
+    assert_eq!(editing.contents, "bold\\Pitalic", "seeded with the entity's real current contents, not empty");
+
+    // Committing one new text (as the canvas editor's OK button sends) finishes the edit; the
+    // editor state is gone again and the entity's own position/height/width/attach are untouched.
+    s.input(crate::Input::Text("changed\\Pcontent".into())).unwrap();
+    assert!(s.editing_mtext().is_none());
+    let EntityKind::MText(after) = kind(&s, &m) else { panic!("still an MTEXT") };
+    assert_eq!(after.contents, "changed\\Pcontent");
+    assert!(near(after.insert.xy(), 3.0, 4.0));
+    assert_eq!(after.height, 0.5);
+    assert_eq!(after.width, 8.0);
+    assert_eq!(after.attach, 5);
+}
+
+/// The content TEXTEDIT writes into an existing MTEXT via the in-place editor is not just
+/// session state: it is the entity's real `contents`, so it survives a DXF export/import
+/// round trip exactly like any other edit to the drawing.
+#[test]
+fn textedit_on_an_existing_mtext_round_trips_through_dxf() {
+    let mut s = Session::new();
+    let m = h(&s.execute("mtext", &json!({"at": [3.0, 4.0], "height": 0.5, "width": 8.0, "text": "before"})).unwrap());
+
+    s.start("textedit").unwrap();
+    s.input(crate::Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.editing_mtext().is_some());
+    s.input(crate::Input::Text("after\\Pedit".into())).unwrap();
+    assert!(s.editing_mtext().is_none());
+
+    let EntityKind::MText(before_save) = kind(&s, &m) else { panic!("still an MTEXT") };
+    assert_eq!(before_save.contents, "after\\Pedit");
+
+    let bytes = cadcraft_io::write(s.doc().unwrap(), "roundtrip.dxf").unwrap();
+    let reopened = cadcraft_io::read(&bytes, "roundtrip.dxf").unwrap();
+    let found = reopened.model.iter().find_map(|e| match &e.kind {
+        EntityKind::MText(t) if t.contents == "after\\Pedit" => Some(t.clone()),
+        _ => None,
+    });
+    let after_load = found.expect("the edited contents must survive a DXF write/read round trip");
+    assert!(near(after_load.insert.xy(), 3.0, 4.0));
+    assert_eq!(after_load.height, 0.5);
+    assert_eq!(after_load.width, 8.0);
+}
+
+/// A TOLERANCE frame has `text_of`/`set_text` but is not an MTEXT, so TEXTEDIT must never
+/// expose it to the in-place canvas editor (it would otherwise lose the frame's `{\Fgdt;…}`
+/// symbol codes, which that editor's `Formatted` model does not understand).
+#[test]
+fn textedit_never_opens_the_mtext_editor_for_a_tolerance_frame() {
+    let mut s = Session::new();
+    let f = h(&s.execute("tolerance", &json!({"at": [1.0, 2.0], "symbol": "flatness", "tol1": "0.1"})).unwrap());
+    s.start("textedit").unwrap();
+    s.input(crate::Input::Point(Vec2::new(1.0, 2.0))).unwrap();
+    assert!(s.editing_mtext().is_none());
+    assert!(matches!(kind(&s, &f), EntityKind::Tolerance(_)));
+}
