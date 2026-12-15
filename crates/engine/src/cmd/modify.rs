@@ -197,8 +197,14 @@ fn run_copy(s: &mut Session, p: &Value) -> Result<Value> {
 fn run_rotate(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
     let base = point_req("rotate", p, "base")?;
-    let a = f64_req("rotate", p, "angle")?.to_radians();
-    let r = transform_entities(s, &hs, &Mat3::rotate_about(base, a), bool_or(p, "copy", false))?;
+    let angle = f64_req("rotate", p, "angle")?;
+    // Reference (like the command line's Reference keyword): `angle` is the new absolute angle
+    // and the rotation actually applied is `angle - reference`, not `angle` itself.
+    let turn = (angle - f64_or(p, "reference", 0.0)).to_radians();
+    if !turn.is_finite() {
+        return Err(bad("rotate", "`angle`/`reference` must be finite"));
+    }
+    let r = transform_entities(s, &hs, &Mat3::rotate_about(base, turn), bool_or(p, "copy", false))?;
     Ok(json!({ "handles": r.iter().map(|h| h.hex()).collect::<Vec<_>>() }))
 }
 
