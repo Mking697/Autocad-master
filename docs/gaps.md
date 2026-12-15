@@ -66,9 +66,10 @@ Breakdown by what's left, cheapest/most-blocking first:
    frames); every parameter kind, Rotate/Scale's own base-point grip, and now multiple
    parameter/action pairs per block (author via BEDIT/BSAVE/BCLOSE, then BEDIT the same block
    again for the next pair) all landed 2026-12-12; F14's remaining Plot dialog depth beyond
-   Scale/Preview/PUBLISH; precision input's last stubbed keywords (OFFSET Erase/Layer/Multiple,
-   ROTATE Reference, TRIM/EXTEND standard-mode options not yet covered by the Shift-swap landed
-   2026-12-12).
+   Scale/Preview/PUBLISH; TRIM/EXTEND standard-mode options not yet covered by the Shift-swap
+   landed 2026-12-12 (OFFSET Erase/Layer/Multiple and ROTATE Reference's command-line keywords,
+   plus the JSON-form `erase`/`layer`/`reference` params, landed 2026-12-15 with cmdline-driven
+   prompt-machine tests, DXF round-trip and hostile-input coverage).
 2. **Exact 2D geometry** (≈55–90 h, correctness-critical, each needs its own dedicated session per
    `docs/gaps.md`'s Top-10 #3 entry): ellipse∩ellipse and ellipse∩spline/spline∩spline exact
    intersection (currently tessellated chord approximations); ellipse/spline OFFSET as a real
@@ -195,8 +196,9 @@ Remaining in each row (none fully closed by this update): F3 — Lookup paramete
 match arms, no draggable Block Editor canvas UI, Alignment's own real align-to-geometry grip
 behaviour. FF1 — the two disclosed limitations above (version-change/handle-renumber silent drop,
 200k-record silent truncation). U1/U3/U4/F1 — object snap tracking/extension/parallel snaps, FROM/
-M2P/TK keywords, editable dynamic input, TRIM/EXTEND standard mode, OFFSET Erase/Layer/Multiple,
-ROTATE Reference. F14 — Plot dialog full depth, Plot Preview polish, plotter-device depth.
+M2P/TK keywords, editable dynamic input, TRIM/EXTEND standard mode. F14 — Plot dialog full
+depth, Plot Preview polish, plotter-device depth. (OFFSET Erase/Layer/Multiple and ROTATE
+Reference landed 2026-12-15.)
 
 ## F3 active update — 2026-12-08 (Polar parameter authoring, paired with Move)
 

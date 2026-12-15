@@ -1155,3 +1155,275 @@ fn textedit_never_opens_the_mtext_editor_for_a_tolerance_frame() {
     assert!(s.editing_mtext().is_none());
     assert!(matches!(kind(&s, &f), EntityKind::Tolerance(_)));
 }
+
+// ---------------- OFFSET Erase/Layer/Multiple, ROTATE Reference (docs/gaps.md) ----------------
+
+fn line_at(s: &mut Session, a: [f64; 2], b: [f64; 2]) -> Handle {
+    let hex = h(&s.execute("line", &json!({"points": [a, b]})).unwrap());
+    Handle::parse_hex(&hex).unwrap()
+}
+
+fn line_ab(s: &Session, h: Handle) -> (Vec2, Vec2) {
+    match s.doc().unwrap().entity(h).unwrap().kind.clone() {
+        EntityKind::Line(l) => (l.a.xy(), l.b.xy()),
+        k => panic!("not a line: {k:?}"),
+    }
+}
+
+/// OFFSET's Erase keyword (command line "e"/"Erase" then "y"/"Yes") actually removes the source
+/// entity after a successful offset, instead of just leaving a copy behind.
+#[test]
+fn offset_erase_keyword_removes_the_source_object() {
+    let mut s = Session::new();
+    let src = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    for t in ["offset", "e", "y", "1"] {
+        s.cmdline(t).unwrap();
+    }
+    assert_eq!(s.current_prompt().unwrap().message, "Select object to offset");
+    s.cmdline("5,0").unwrap(); // pick the source line
+    s.cmdline("5,5").unwrap(); // side point above -> offset copy at y=1
+    s.cmdline("").unwrap(); // Enter: end OFFSET
+    assert!(s.running.is_none());
+    assert!(s.doc().unwrap().entity(src).is_none(), "Erase=Yes must delete the source object");
+    assert_eq!(s.doc().unwrap().model.len(), 1, "only the offset copy should remain");
+    let copy = s.doc().unwrap().model.iter().next().unwrap().handle;
+    let (a, b) = line_ab(&s, copy);
+    assert!(near(a, 0.0, 1.0) && near(b, 10.0, 1.0), "{a:?} {b:?}");
+}
+
+/// Without Erase, the source survives (default is No) -- a control for the test above.
+#[test]
+fn offset_default_keeps_the_source_object() {
+    let mut s = Session::new();
+    let src = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    for t in ["offset", "1"] {
+        s.cmdline(t).unwrap();
+    }
+    s.cmdline("5,0").unwrap();
+    s.cmdline("5,5").unwrap();
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none());
+    assert!(s.doc().unwrap().entity(src).is_some(), "Erase defaults to No");
+    assert_eq!(s.doc().unwrap().model.len(), 2);
+}
+
+/// OFFSET's Layer keyword ("l"/"Layer" then "c"/"Current") puts the new copy on CLAYER instead
+/// of the source's layer, while the source itself is untouched.
+#[test]
+fn offset_layer_current_puts_the_copy_on_the_current_layer() {
+    let mut s = Session::new();
+    let src = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.execute("setvar", &json!({"name": "CLAYER", "value": "DEST"})).unwrap();
+    for t in ["offset", "l", "c", "1"] {
+        s.cmdline(t).unwrap();
+    }
+    s.cmdline("5,0").unwrap();
+    s.cmdline("5,5").unwrap();
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none());
+    let d = s.doc().unwrap();
+    assert_eq!(d.entity(src).unwrap().common.layer, "0", "the source layer is unchanged");
+    let copy = d.model.iter().find(|e| e.handle != src).unwrap();
+    assert_eq!(copy.common.layer, "DEST", "Layer=Current must put the copy on CLAYER");
+}
+
+/// The Layer keyword's default (Source) is a control: the copy lands on the source's own layer.
+#[test]
+fn offset_layer_source_default_keeps_the_source_layer() {
+    let mut s = Session::new();
+    let src = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.execute("setvar", &json!({"name": "CLAYER", "value": "DEST"})).unwrap();
+    for t in ["offset", "l", "s", "1"] {
+        s.cmdline(t).unwrap();
+    }
+    s.cmdline("5,0").unwrap();
+    s.cmdline("5,5").unwrap();
+    s.cmdline("").unwrap();
+    let d = s.doc().unwrap();
+    let copy = d.model.iter().find(|e| e.handle != src).unwrap();
+    assert_eq!(copy.common.layer, "0");
+}
+
+/// OFFSET's Multiple keyword keeps offsetting the newest copy at the same distance without
+/// re-selecting the object or re-entering the distance, until Enter ends the command.
+#[test]
+fn offset_multiple_produces_several_copies_from_one_selection() {
+    let mut s = Session::new();
+    line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    for t in ["offset", "1"] {
+        s.cmdline(t).unwrap();
+    }
+    s.cmdline("5,0").unwrap(); // pick the source line
+    s.cmdline("m").unwrap(); // enable Multiple
+    s.cmdline("5,5").unwrap(); // offset #1 at y=1
+    s.cmdline("5,5").unwrap(); // offset #2, from the new copy at y=1 -> y=2, no re-pick
+    s.cmdline("5,5").unwrap(); // offset #3 -> y=3
+    s.cmdline("").unwrap(); // Enter: Multiple returns to "Select object to offset" (stays running)
+    assert!(s.running.is_some());
+    assert_eq!(s.current_prompt().unwrap().message, "Select object to offset");
+    s.cmdline("").unwrap(); // Enter again: ends OFFSET
+    assert!(s.running.is_none());
+    let d = s.doc().unwrap();
+    assert_eq!(d.model.len(), 4, "the source plus 3 multiple copies");
+    let mut ys: Vec<i64> = d
+        .model
+        .iter()
+        .map(|e| match &e.kind {
+            EntityKind::Line(l) => l.a.y.round() as i64,
+            k => panic!("not a line: {k:?}"),
+        })
+        .collect();
+    ys.sort_unstable();
+    assert_eq!(ys, vec![0, 1, 2, 3], "{ys:?}");
+}
+
+/// Hostile input: a garbage keyword at OFFSET's Erase/Layer sub-prompts is rejected, echoed as
+/// an error, and the option prompt stays open (never a panic, never silently accepted) so the
+/// user can retype a valid answer.
+#[test]
+fn offset_erase_and_layer_prompts_reject_garbage_without_panicking() {
+    let mut s = Session::new();
+    line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.cmdline("offset").unwrap();
+    s.cmdline("e").unwrap();
+    s.cmdline("zzz").unwrap(); // rejected, not a panic
+    assert!(s.running.is_some(), "the command keeps running after a rejected keyword");
+    assert_eq!(s.current_prompt().unwrap().message, "Erase source object after offsetting?");
+    assert!(s.log.last().is_some_and(|m| m.contains("Invalid option keyword")), "{:?}", s.log.last());
+    s.cmdline("n").unwrap(); // recovers with a valid answer
+    s.cmdline("l").unwrap();
+    s.cmdline("???").unwrap();
+    assert!(s.running.is_some());
+    assert_eq!(s.current_prompt().unwrap().message, "Enter layer option for offset objects");
+    s.cancel();
+    assert!(s.running.is_none());
+}
+
+/// Erase + Layer survive a DXF write/read round trip: the erased source is gone and the new
+/// copy's layer is the one OFFSET actually assigned, not just in-memory session state.
+#[test]
+fn offset_erase_and_layer_survive_a_dxf_round_trip() {
+    let mut s = Session::new();
+    let src = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.execute("setvar", &json!({"name": "CLAYER", "value": "DEST"})).unwrap();
+    for t in ["offset", "e", "y", "l", "c", "1"] {
+        s.cmdline(t).unwrap();
+    }
+    s.cmdline("5,0").unwrap();
+    s.cmdline("5,5").unwrap();
+    s.cmdline("").unwrap();
+    assert!(s.doc().unwrap().entity(src).is_none());
+
+    let bytes = cadcraft_io::write(s.doc().unwrap(), "offset_roundtrip.dxf").unwrap();
+    let reopened = cadcraft_io::read(&bytes, "offset_roundtrip.dxf").unwrap();
+    assert_eq!(reopened.model.len(), 1, "the erased source must not come back from the file");
+    let copy = reopened.model.iter().next().unwrap();
+    assert_eq!(copy.common.layer, "DEST");
+}
+
+/// ROTATE's Reference keyword: a reference angle then a new angle rotate by their difference,
+/// not by the typed new angle directly (here 150 - 90 = 60 degrees, not 150).
+#[test]
+fn rotate_reference_turns_by_new_minus_reference() {
+    let mut s = Session::new();
+    let r = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.set_selection(vec![r]);
+    s.cmdline("rotate").unwrap();
+    s.cmdline("0,0").unwrap();
+    assert_eq!(s.current_prompt().unwrap().message, "Specify rotation angle");
+    s.cmdline("r").unwrap();
+    assert_eq!(s.current_prompt().unwrap().message, "Specify the reference angle");
+    s.cmdline("90").unwrap();
+    assert_eq!(s.current_prompt().unwrap().message, "Specify the new angle");
+    s.cmdline("150").unwrap();
+    assert!(s.running.is_none());
+    let (_, b) = line_ab(&s, r);
+    let expect = Vec2::polar(Vec2::new(0.0, 0.0), 10.0, 60f64.to_radians());
+    assert!(b.near(expect, 1e-6), "rotated by new-minus-reference (60deg): got {b:?}, want {expect:?}");
+}
+
+/// ROTATE Reference from two points (the `Points` keyword) instead of typed angles: the
+/// reference is the angle between the two reference points, the new angle from base to the
+/// cursor point.
+#[test]
+fn rotate_reference_from_points() {
+    let mut s = Session::new();
+    let r = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.set_selection(vec![r]);
+    s.cmdline("rotate").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("r").unwrap();
+    s.cmdline("0,0").unwrap(); // reference from point...
+    s.cmdline("10,0").unwrap(); // ...to point: reference angle = 0deg
+    s.cmdline("p").unwrap(); // Points: new angle from two points too
+    s.cmdline("0,0").unwrap();
+    s.cmdline("0,10").unwrap(); // new angle = 90deg
+    assert!(s.running.is_none());
+    let (_, b) = line_ab(&s, r);
+    let expect = Vec2::polar(Vec2::new(0.0, 0.0), 10.0, 90f64.to_radians());
+    assert!(b.near(expect, 1e-6), "got {b:?}, want {expect:?}");
+}
+
+/// Hostile input: the two reference points (or the two `Points` angle points) must differ --
+/// rejected and echoed, never a panic, with ROTATE still running afterwards so the user can
+/// retype.
+#[test]
+fn rotate_reference_rejects_degenerate_input_without_panicking() {
+    let mut s = Session::new();
+    let r = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.set_selection(vec![r]);
+    s.cmdline("rotate").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("r").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("0,0").unwrap(); // same point again: rejected, not a panic
+    assert!(s.running.is_some(), "the two reference points must differ, but the command keeps running");
+    assert_eq!(s.current_prompt().unwrap().message, "Specify second point");
+    assert!(s.log.last().is_some_and(|m| m.contains("must differ")), "{:?}", s.log.last());
+    s.cancel();
+    assert!(s.running.is_none());
+}
+
+/// The same Reference behaviour is available to the non-interactive JSON form (programmatic
+/// callers never see a dialog or keyword prompt): `angle` is the new absolute angle, `reference`
+/// (default 0) is subtracted from it before rotating.
+#[test]
+fn rotate_json_reference_param_rotates_by_angle_minus_reference() {
+    let mut s = Session::new();
+    let r = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.execute("rotate", &json!({"handle": r.hex(), "base": [0, 0], "angle": 150, "reference": 90})).unwrap();
+    let (_, b) = line_ab(&s, r);
+    let expect = Vec2::polar(Vec2::new(0.0, 0.0), 10.0, 60f64.to_radians());
+    assert!(b.near(expect, 1e-6), "got {b:?}, want {expect:?}");
+
+    // Omitting `reference` keeps today's behaviour: rotate by `angle` directly (reference 0).
+    let mut s2 = Session::new();
+    let r2 = line_at(&mut s2, [0.0, 0.0], [10.0, 0.0]);
+    s2.execute("rotate", &json!({"handle": r2.hex(), "base": [0, 0], "angle": 60})).unwrap();
+    let (_, b2) = line_ab(&s2, r2);
+    assert!(b2.near(expect, 1e-6), "got {b2:?}, want {expect:?}");
+}
+
+/// Hostile JSON params: an `angle`/`reference` combination that overflows to a non-finite turn
+/// is a plain `BadParams` error (the JSON form never opens a dialog or re-prompts), never a
+/// panic, and the drawing is left untouched.
+#[test]
+fn rotate_json_reference_hostile_params_never_panic() {
+    let mut s = Session::new();
+    let r = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    let before = line_ab(&s, r);
+    // Both finite JSON numbers, but `angle - reference` overflows f64 to +-infinity.
+    assert!(s.execute("rotate", &json!({"handle": r.hex(), "base": [0, 0], "angle": 1e308, "reference": -1e308})).is_err());
+    assert!(s.execute("rotate", &json!({"handle": r.hex(), "base": [0, 0], "angle": -1e308, "reference": 1e308})).is_err());
+    // A missing/non-numeric `angle` is a plain `BadParams` error, not a panic.
+    assert!(s.execute("rotate", &json!({"handle": r.hex(), "base": [0, 0], "angle": "not a number"})).is_err());
+    assert_eq!(line_ab(&s, r), before, "a rejected reference/angle must leave the drawing untouched");
+
+    // A non-numeric `reference` is not required, so it just falls back to the default (0):
+    // the command succeeds and rotates by `angle` alone, on a separate drawing.
+    let mut s2 = Session::new();
+    let r2 = line_at(&mut s2, [0.0, 0.0], [10.0, 0.0]);
+    s2.execute("rotate", &json!({"handle": r2.hex(), "base": [0, 0], "angle": 90, "reference": "nope"})).unwrap();
+    let (_, b2) = line_ab(&s2, r2);
+    assert!(b2.near(Vec2::polar(Vec2::new(0.0, 0.0), 10.0, 90f64.to_radians()), 1e-6), "got {b2:?}");
+}
