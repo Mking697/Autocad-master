@@ -1074,7 +1074,7 @@ fn wide_polyline_centre_line_is_drawn_on_screen_only() {
 #[test]
 fn pattern_library_grew_well_beyond_the_original_23() {
     let names: Vec<&str> = cadcraft_doc::library::standard_patterns().iter().map(|p| p.name).collect();
-    assert!(names.len() >= 60, "expected the library to grow meaningfully past 41 patterns: {} ({names:?})", names.len());
+    assert!(names.len() >= 79, "expected the library to grow meaningfully past 61 patterns: {} ({names:?})", names.len());
     // Every name is still unique (a duplicate would silently shadow an existing preset).
     let mut sorted = names.clone();
     sorted.sort_unstable();
@@ -1104,6 +1104,12 @@ fn pattern_library_grew_well_beyond_the_original_23() {
         "CARPET",
         "WICKER",
         "BAMBOO",
+    ] {
+        assert!(names.contains(&new), "missing new pattern {new}");
+    }
+    for new in [
+        "ANGLE", "BOX", "BRASS", "STEEL", "PLAST", "HEX", "HOUND", "SWAMP", "GRATE", "ESCHER", "DOLMIT", "MUDST", "TRANS", "FLEX", "BRSTONE",
+        "NEWBRICK", "AR-HBONE", "AR-PARQ1",
     ] {
         assert!(names.contains(&new), "missing new pattern {new}");
     }
