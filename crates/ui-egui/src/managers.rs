@@ -338,6 +338,10 @@ enum Field {
     /// A block-or-none choice (MLEADERSTYLE's default content block): `None` shows as
     /// `"(MText)"` and is sent as JSON `null`; `Some(name)` is sent as that block name.
     BlockChoice(&'static str, &'static str, Option<String>, Vec<String>),
+    /// A dynamic key/value table (MLEADERSTYLE's `blockAttribs`): default values for the
+    /// default content block's nonconstant attributes, keyed by tag. Add/edit/remove in the
+    /// dialog send the whole map through the style command on every change.
+    KeyValueTable(&'static str, &'static str, std::collections::BTreeMap<String, String>),
 }
 
 struct Style {
@@ -356,7 +360,8 @@ impl Field {
             | Field::DxfLineweight(k, ..)
             | Field::Color(k, ..)
             | Field::NameChoice(k, ..)
-            | Field::BlockChoice(k, ..) => k,
+            | Field::BlockChoice(k, ..)
+            | Field::KeyValueTable(k, ..) => k,
         }
     }
 }
@@ -475,6 +480,7 @@ fn mleader_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Acti
                 Field::BlockChoice("block", "Default content", s.block.clone(), block_names.clone()),
                 Field::Num("blockScale", "Block content scale", s.block_scale),
                 Field::Bool("blockCenter", "Attach block centre (not insertion point)", s.block_center),
+                Field::KeyValueTable("blockAttribs", "Default attribute values", s.block_attribs.clone()),
             ],
         })
         .collect();
@@ -865,6 +871,49 @@ fn style_manager(
                                     }
                                 });
                                 picked.map(|c| (*key, c.map_or(Value::Null, |c| json!(c))))
+                            }
+                            Field::KeyValueTable(key, label, values) => {
+                                ui.label(*label);
+                                let mut changed = None;
+                                ui.vertical(|ui| {
+                                    let draft_id = format!("{cmd}_{}_{key}_kv", style.name);
+                                    let mut rows: Vec<(String, String)> = temp::<Vec<(String, String)>>(ui.ctx(), &draft_id)
+                                        .unwrap_or_else(|| values.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+                                    let mut remove_at = None;
+                                    let mut edited = false;
+                                    for (i, (rk, rv)) in rows.iter_mut().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            if ui.add(egui::TextEdit::singleline(rk).desired_width(90.0).hint_text(crate::tl!("Tag"))).changed() {
+                                                edited = true;
+                                            }
+                                            if ui.add(egui::TextEdit::singleline(rv).desired_width(140.0).hint_text(crate::tl!("Value"))).changed() {
+                                                edited = true;
+                                            }
+                                            if ui.small_button("✕").on_hover_text(crate::tl!("Remove")).clicked() {
+                                                remove_at = Some(i);
+                                            }
+                                        });
+                                    }
+                                    if let Some(i) = remove_at {
+                                        rows.remove(i);
+                                        edited = true;
+                                    }
+                                    let at_limit = rows.len() >= cadcraft_doc::MLeaderStyle::MAX_BLOCK_ATTRIBS;
+                                    if ui.add_enabled(!at_limit, egui::Button::new(crate::tl!("+ Add attribute"))).clicked() {
+                                        rows.push((String::new(), String::new()));
+                                        edited = true;
+                                    }
+                                    if edited {
+                                        let map: std::collections::BTreeMap<String, String> = rows
+                                            .iter()
+                                            .filter(|(k, _)| !k.trim().is_empty())
+                                            .map(|(k, v)| (k.trim().to_string(), v.clone()))
+                                            .collect();
+                                        changed = Some(json!(map));
+                                    }
+                                    set_temp(ui.ctx(), &draft_id, rows);
+                                });
+                                changed.map(|m| (*key, m))
                             }
                         };
                         if let Some((key, v)) = change {
@@ -2043,6 +2092,46 @@ mod mleaderstyle_dialog_tests {
         assert_eq!(st.block_scale, 2.0);
         ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "mleaderstyle", &mut open)).drop_without_applying_deltas();
         assert!(open);
+    }
+
+    /// `blockAttribs` (default values for the default content block's nonconstant attributes)
+    /// had no dialog widget at all (see `docs/gaps.md` F10): the dialog rendered 8 of
+    /// `MLeaderStyle`'s 9 settable fields. This exercises the new dynamic key/value table: the
+    /// dialog renders without panicking for an empty map and a populated one, and a map set
+    /// through the real `mleaderstyle` command (as the table's own add/edit/remove would send)
+    /// round-trips into the doc model, including rejecting an invalid entry (empty tag) the
+    /// same way the engine already does for every other `mleaderstyle` field.
+    #[test]
+    fn dialog_renders_block_attribs_table_and_round_trips_through_the_real_command() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.run("point", json!({"at": [0.0, 0.0]})).unwrap();
+
+        // Empty map (the default): must render without panicking.
+        route(&mut app, "mleaderstyle", &Value::Null).unwrap().unwrap();
+        let ctx = egui::Context::default();
+        let mut open = true;
+        ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "mleaderstyle", &mut open)).drop_without_applying_deltas();
+        assert!(open);
+
+        // Set a populated map through the real command, same as the table's "Add attribute"
+        // row followed by typing would.
+        app.run("mleaderstyle", json!({"name": "Standard", "blockAttribs": {"NUM": "1", "DESC": "Pipe"}, "current": false})).unwrap();
+        let st = app.session.doc().unwrap().mleader_styles.iter().find(|s| s.name == "Standard").cloned().unwrap();
+        assert_eq!(st.block_attribs.len(), 2);
+        assert_eq!(st.block_attribs.get("NUM").map(String::as_str), Some("1"));
+        assert_eq!(st.block_attribs.get("DESC").map(String::as_str), Some("Pipe"));
+
+        // Render again with the populated map: still must not panic.
+        ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "mleaderstyle", &mut open)).drop_without_applying_deltas();
+        assert!(open);
+
+        // An empty tag (as a cleared-out "Tag" field would send) is rejected by the engine's
+        // own `valid_block_attribs`, leaving the style untouched — matching every other
+        // `mleaderstyle` field's hostile-input handling, not a new UI-side data path.
+        let err = app.run("mleaderstyle", json!({"name": "Standard", "blockAttribs": {"": "x"}, "current": false})).unwrap_err().to_string();
+        assert!(!err.is_empty());
+        let st2 = app.session.doc().unwrap().mleader_styles.iter().find(|s| s.name == "Standard").cloned().unwrap();
+        assert_eq!(st2.block_attribs, st.block_attribs, "rejected edit leaves the style untouched");
     }
 }
 
