@@ -306,6 +306,36 @@ fn line_and_arc_lengthen_and_radius() {
 }
 
 #[test]
+fn dimension_extension_grip_flip_arrow() {
+    let mut s = Session::new();
+    let r = s.execute("dimlinear", &json!({ "p1": [0, 0], "p2": [10, 0], "at": [0, -5] })).unwrap();
+    let dm = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+    s.set_selection(vec![dm]);
+    let flip1 = |s: &Session| match &s.doc().unwrap().entity(dm).unwrap().kind {
+        EntityKind::Dimension(d) => (d.marks.flip1, d.marks.flip2),
+        k => panic!("not a dimension: {k:?}"),
+    };
+    assert_eq!(flip1(&s), (false, false));
+    // Grip 0 is the first extension origin (p13): only Flip Arrow besides Stretch.
+    s.start_grip_edit(&[(dm, 0)]).unwrap();
+    assert!(s.prompt_text().contains("Undo/Flip arrow/eXit"), "{}", s.prompt_text());
+    typed(&mut s, &["F"]);
+    assert!(s.running.is_none(), "Flip Arrow acts at once");
+    assert_eq!(flip1(&s), (true, false));
+    // Toggling again flips it back; grip 1 (p14) flips the other end independently.
+    s.start_grip_edit(&[(dm, 0)]).unwrap();
+    typed(&mut s, &["F"]);
+    assert_eq!(flip1(&s), (false, false));
+    s.start_grip_edit(&[(dm, 1)]).unwrap();
+    typed(&mut s, &["F"]);
+    assert_eq!(flip1(&s), (false, true));
+    // Neither grip 2 (the dimension line point) nor grip 3 (text) offers Flip Arrow.
+    s.start_grip_edit(&[(dm, 2)]).unwrap();
+    assert!(!s.prompt_text().contains("Flip"), "{}", s.prompt_text());
+    s.cancel();
+}
+
+#[test]
 fn grip_option_json_form() {
     let mut s = Session::new();
     let h = pline(&mut s, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], false);

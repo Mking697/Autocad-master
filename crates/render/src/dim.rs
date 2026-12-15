@@ -760,18 +760,20 @@ pub fn dimension_geometry_with(d: &Dimension, st: &DimStyle, dimscale: f64, font
                 }
             };
             if arrows_inside {
-                let i1 = if st.suppress_dim1 { 0.0 } else { end(&mut g, blk1, f1, -u) };
-                let i2 = if st.suppress_dim2 { 0.0 } else { end(&mut g, blk2, f2, u) };
+                let dir1 = if d.marks.flip1 { u } else { -u };
+                let dir2 = if d.marks.flip2 { -u } else { u };
+                let i1 = if st.suppress_dim1 { 0.0 } else { end(&mut g, blk1, f1, dir1) };
+                let i2 = if st.suppress_dim2 { 0.0 } else { end(&mut g, blk2, f2, dir2) };
                 inner(&mut g, f1 - u * dle + u * i1, f2 + u * dle - u * i2);
                 to_text(&mut g, f2);
             } else {
                 let stub = asz * 2.0;
                 if outside_arrows {
                     if !st.suppress_dim1 {
-                        end(&mut g, blk1, f1, u);
+                        end(&mut g, blk1, f1, if d.marks.flip1 { -u } else { u });
                     }
                     if !st.suppress_dim2 {
-                        end(&mut g, blk2, f2, -u);
+                        end(&mut g, blk2, f2, if d.marks.flip2 { u } else { -u });
                     }
                     seg(&mut g, f1 - u * stub, f1);
                     seg(&mut g, f2, f2 + u * stub);

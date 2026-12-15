@@ -324,6 +324,9 @@ pub enum GripAction {
     Lengthen,
     /// Arc midpoint: change the radius, keeping the center and angles.
     Radius,
+    /// Linear/aligned dimension extension-origin grip: flip that end's arrowhead to point the
+    /// other way (cosmetic; the measurement and extension lines are unchanged).
+    FlipArrow,
 }
 
 impl GripAction {
@@ -336,6 +339,7 @@ impl GripAction {
             GripAction::ToLine => "conVert to line",
             GripAction::Lengthen => "Lengthen",
             GripAction::Radius => "Radius",
+            GripAction::FlipArrow => "Flip arrow",
         }
     }
     /// The grip menu label.
@@ -347,6 +351,7 @@ impl GripAction {
             GripAction::ToLine => "Convert to Line",
             GripAction::Lengthen => "Lengthen",
             GripAction::Radius => "Radius",
+            GripAction::FlipArrow => "Flip Arrow",
         }
     }
     /// The mode name on the command line ("** ADD VERTEX **").
@@ -358,17 +363,19 @@ impl GripAction {
             GripAction::ToLine => "** CONVERT TO LINE **",
             GripAction::Lengthen => "** LENGTHEN **",
             GripAction::Radius => "** RADIUS **",
+            GripAction::FlipArrow => "** FLIP ARROW **",
         }
     }
     /// Whether the option needs a point (or value); the others act at once.
     pub fn needs_point(self) -> bool {
-        !matches!(self, GripAction::RemoveVertex | GripAction::ToLine)
+        !matches!(self, GripAction::RemoveVertex | GripAction::ToLine | GripAction::FlipArrow)
     }
 }
 
 /// The multifunctional options of grip `index` of `kind` (empty when it has only Stretch):
 /// polyline vertices Add/Remove Vertex, polyline segment midpoints Add Vertex and Convert to
-/// Arc/Line, line and arc ends Lengthen, the arc midpoint Radius.
+/// Arc/Line, line and arc ends Lengthen, the arc midpoint Radius, a linear/aligned dimension's
+/// extension-origin grips Flip Arrow.
 pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
     match kind {
         EntityKind::LwPolyline(p) => match poly_grip(p, index) {
@@ -383,6 +390,9 @@ pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
         EntityKind::Line(_) if index == 0 || index == 2 => vec![GripAction::Lengthen],
         EntityKind::Arc(_) if index == 0 || index == 2 => vec![GripAction::Lengthen],
         EntityKind::Arc(_) if index == 1 => vec![GripAction::Radius],
+        EntityKind::Dimension(d) if matches!(d.kind, DimKind::Linear { .. } | DimKind::Aligned) && (index == 0 || index == 1) => {
+            vec![GripAction::FlipArrow]
+        }
         _ => Vec::new(),
     }
 }
@@ -486,6 +496,14 @@ pub fn grip_action(kind: &EntityKind, index: usize, action: GripAction, to: Opti
                 return None;
             }
             a.radius = r;
+        }
+        (EntityKind::Dimension(dm), GripAction::FlipArrow) => {
+            match index {
+                0 => dm.marks.flip1 = !dm.marks.flip1,
+                1 => dm.marks.flip2 = !dm.marks.flip2,
+                _ => return None,
+            }
+            dm.block = None;
         }
         _ => return None,
     }

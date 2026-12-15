@@ -2878,11 +2878,16 @@ fn grip_options(app: &CadApp, (h, i): (Handle, usize)) -> Vec<cadcraft_engine::g
 }
 
 /// The menu of a multifunctional grip: Stretch and its options. A choice makes the grip hot and
-/// runs the option at the grip prompt, as typing its keyword would.
+/// runs the option at the grip prompt, as typing its keyword would. For a dimension grip (near
+/// an extension origin), Continue Dimension and Baseline Dimension run those commands from this
+/// dimension instead, as AutoCAD's dimension grip menu does; "Stretch Dimension Group" is left
+/// out because CADCraft has no DIMASSOC dimension-group concept to stretch together.
 fn grip_menu(app: &mut CadApp, resp: &egui::Response) {
-    let Some(g) = app.canvas.grip_menu else { return };
+    let Some(g @ (h, _)) = app.canvas.grip_menu else { return };
     let options = grip_options(app, g);
+    let chain = dimension_chain_commands(app, h);
     let mut chosen: Option<Option<cadcraft_engine::grips::GripAction>> = None;
+    let mut chain_choice: Option<&'static str> = None;
     let open = resp
         .context_menu(|ui| {
             let vertex = options.contains(&cadcraft_engine::grips::GripAction::RemoveVertex);
@@ -2896,10 +2901,24 @@ fn grip_menu(app: &mut CadApp, resp: &egui::Response) {
                     ui.close();
                 }
             }
+            if !chain.is_empty() {
+                ui.separator();
+            }
+            for (id, label) in chain {
+                if ui.button(crate::i18n::t(label)).clicked() {
+                    chain_choice = Some(id);
+                    ui.close();
+                }
+            }
         })
         .is_some();
-    if !open || chosen.is_some() {
+    if !open || chosen.is_some() || chain_choice.is_some() {
         app.canvas.grip_menu = None;
+    }
+    if let Some(id) = chain_choice {
+        app.session.last_dim = Some(h);
+        app.start(id);
+        return;
     }
     let Some(choice) = chosen else { return };
     app.canvas.hot_grips = vec![g];
@@ -2911,6 +2930,20 @@ fn grip_menu(app: &mut CadApp, resp: &egui::Response) {
         app.canvas.hot_grips.clear();
         app.session.echo(e.to_string());
     }
+}
+
+/// Continue Dimension / Baseline Dimension, when `h` is a linear or aligned dimension and the
+/// commands are registered: (command id, menu label).
+fn dimension_chain_commands(app: &CadApp, h: Handle) -> Vec<(&'static str, &'static str)> {
+    let Ok(d) = app.session.doc() else { return Vec::new() };
+    let Some(cadcraft_doc::EntityKind::Dimension(dm)) = d.entity(h).map(|e| &e.kind) else { return Vec::new() };
+    if !matches!(dm.kind, cadcraft_doc::DimKind::Linear { .. } | cadcraft_doc::DimKind::Aligned) {
+        return Vec::new();
+    }
+    [("dimcontinue", "Continue Dimension"), ("dimbaseline", "Baseline Dimension")]
+        .into_iter()
+        .filter(|(id, _)| cadcraft_engine::find_command(id).is_some())
+        .collect()
 }
 
 /// Polyline segment midpoint grips are rectangular; vertex grips remain square.
@@ -3180,6 +3213,23 @@ pub(crate) mod tests {
         app.session.pending_window = Some(cadcraft_engine::PendingWindow { corner: Vec2::ZERO, during_command: true });
         let text = painted_text(&mut app, &ctx, at);
         assert!(text.contains(&format!("   {}  <", arch(c.len()))), "no {} in:\n{text}", arch(c.len()));
+    }
+
+    /// Continue Dimension / Baseline Dimension are offered for a linear dimension's grip menu
+    /// (both commands are registered), but not for a radius dimension (DIMCONTINUE/DIMBASELINE
+    /// only chain linear/aligned dimensions).
+    #[test]
+    fn dimension_chain_commands_only_for_linear_or_aligned() {
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        let lin = app.session.execute("dimlinear", &serde_json::json!({ "p1": [0, 0], "p2": [10, 0], "at": [0, -5] })).unwrap();
+        let lin_h = Handle::parse_hex(lin["handle"].as_str().unwrap()).unwrap();
+        let chain = dimension_chain_commands(&app, lin_h);
+        assert_eq!(chain.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec!["dimcontinue", "dimbaseline"]);
+
+        app.session.execute("circle", &serde_json::json!({ "center": [0, 0], "radius": 5 })).unwrap();
+        let rad = app.session.execute("dimradius", &serde_json::json!({ "center": [0, 0], "point": [5, 0] })).unwrap();
+        let rad_h = Handle::parse_hex(rad["handle"].as_str().unwrap()).unwrap();
+        assert!(dimension_chain_commands(&app, rad_h).is_empty());
     }
 }
 

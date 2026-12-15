@@ -51,3 +51,37 @@ fn bad_values_change_nothing() {
     }
     assert!(dims(&s)[0].1.overrides.is_empty());
 }
+
+/// The Properties palette's Lines & Arrows / Text / Primary Units / Tolerances groups also set
+/// per-dimension overrides, coerced and range-checked the same way DIMOVERRIDE validates
+/// DimStyle fields (#1259).
+#[test]
+fn properties_override_the_grouped_dimstyle_fields() {
+    let mut s = Session::new();
+    s.script("dimlinear 0,0 10,0 5,-3\n").unwrap();
+    let h = dims(&s)[0].0.clone();
+    s.execute(
+        "properties.set",
+        &json!({
+            "handles": [h],
+            "extOffset": 0.5,
+            "dimLineColor": "red",
+            "textStyle": "Standard",
+            "linearUnit": 4,
+            "tolerance": true,
+            "tolPlus": 0.1,
+            "tolMinus": 0.05,
+        }),
+    )
+    .unwrap();
+    let dm = dims(&s)[0].1.clone();
+    assert_eq!(dm.overrides.get("extOffset"), Some(&json!(0.5)));
+    assert_eq!(dm.overrides.get("dimLineColor"), Some(&json!({ "kind": "index", "value": 1 })));
+    assert_eq!(dm.overrides.get("linearUnit"), Some(&json!(4)));
+    assert_eq!(dm.overrides.get("tolerance"), Some(&json!(true)));
+    assert_eq!(dm.overrides.get("tolPlus"), Some(&json!(0.1)));
+    assert_eq!(dm.overrides.get("tolMinus"), Some(&json!(0.05)));
+
+    // Out-of-range values for these fields are refused, like the existing explicit ones.
+    assert!(s.execute("properties.set", &json!({ "handles": [h], "tickSize": -1.0 })).is_err());
+}

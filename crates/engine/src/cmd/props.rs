@@ -17,7 +17,8 @@ use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("properties", "Properties", run_get).menu(&["Modify", "Properties"]).alias(&["pr", "props", "ch"]).params("{handles?} → properties of the selection").noundo(),
-        CommandSpec::new("properties.set", "Set Properties", run_set).params("{handles?, layer?, color?, linetype?, lineweight?, ltscale?, thickness?, transparency?: \"ByLayer\" | \"ByBlock\" | 0..90, visible?, <geometry fields: radius, center, start, end, text, height, rotation…>; dimensions: textOverride, dimStyle, textHeight, arrowSize, dimScale, precision (per-dimension overrides)}"),
+        CommandSpec::new("properties.set", "Set Properties", run_set)
+            .params("{handles?, layer?, color?, linetype?, lineweight?, ltscale?, thickness?, transparency?: \"ByLayer\" | \"ByBlock\" | 0..90, visible?, <geometry fields: radius, center, start, end, text, height, rotation…>; dimensions: textOverride, dimStyle, textHeight, arrowSize, dimScale, precision, and other DimStyle fields (e.g. extOffset, extExtend, dimLineExtend, arrowBlock/arrowBlock1/arrowBlock2, tickSize, centerMark, dimLineColor, extLineColor, textColor, textStyle, textGap, textAbove, textJust, textFill, textFillColor, linearUnit, zeroSuppression, linearFactor, round, decimalSeparator, fractionFormat, post, tolerance, tolPlus, tolMinus, limits) (per-dimension overrides)}"),
         CommandSpec::new("matchprop", "Match Properties", matchprop::run_matchprop)
             .menu(&["Modify", "Match Properties"])
             .alias(&["ma", "painter"])
@@ -972,8 +973,44 @@ fn run_dimstyle_delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(dimstyles_json(d))
 }
 
-/// A dimension's text height, arrow size, overall scale (DIMSCALE) and precision as Properties
-/// sets them: per-dimension overrides, as in AutoCAD's Properties palette.
+/// Dimension style fields the Properties palette exposes beyond `DIM_OVERRIDE_KEYS`'s explicit
+/// handling, grouped there as AutoCAD groups them: Lines & Arrows, Text, Primary Units,
+/// Tolerances. Validated and coerced the same way `dimstyle`/`dimstyle.override` validate
+/// DimStyle fields, via [`cadcraft_doc::DimStyle::apply_fields`].
+const DIM_OVERRIDE_EXTRA_KEYS: &[&str] = &[
+    "extOffset",
+    "extExtend",
+    "dimLineExtend",
+    "arrowBlock",
+    "arrowBlock1",
+    "arrowBlock2",
+    "tickSize",
+    "centerMark",
+    "dimLineColor",
+    "extLineColor",
+    "textColor",
+    "textStyle",
+    "textGap",
+    "textAbove",
+    "textJust",
+    "textFill",
+    "textFillColor",
+    "linearUnit",
+    "zeroSuppression",
+    "linearFactor",
+    "round",
+    "decimalSeparator",
+    "fractionFormat",
+    "post",
+    "tolerance",
+    "tolPlus",
+    "tolMinus",
+    "limits",
+];
+
+/// A dimension's text height, arrow size, overall scale (DIMSCALE), precision and the other
+/// DimStyle fields the Properties palette offers, as Properties sets them: per-dimension
+/// overrides, as in AutoCAD's Properties palette.
 fn dim_overrides(p: &Value) -> Result<serde_json::Map<String, Value>> {
     let mut o = serde_json::Map::new();
     for (key, field, zero_ok) in [("textHeight", "textHeight", false), ("arrowSize", "arrowSize", true), ("dimScale", "scale", false)] {
@@ -988,6 +1025,23 @@ fn dim_overrides(p: &Value) -> Result<serde_json::Map<String, Value>> {
     if let Some(v) = p.get("precision").filter(|v| !v.is_null()) {
         let n = v.as_u64().filter(|n| *n <= 8).ok_or_else(|| bad("properties.set", "`precision` must be 0 to 8 decimal places"))?;
         o.insert("decimals".into(), json!(n));
+    }
+    let extra: serde_json::Map<String, Value> =
+        DIM_OVERRIDE_EXTRA_KEYS.iter().filter_map(|k| p.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
+    if !extra.is_empty() {
+        let mut scratch = cadcraft_doc::DimStyle::default();
+        let rejected = scratch.apply_fields(&extra);
+        if let Some(k) = rejected.first() {
+            return Err(bad("properties.set", format!("`{k}` is not a usable value")));
+        }
+        let scratch_val = serde_json::to_value(&scratch).unwrap_or(Value::Null);
+        for k in extra.keys() {
+            if let Some(field) = cadcraft_doc::DimStyle::field_name(k)
+                && let Some(v) = scratch_val.get(field)
+            {
+                o.insert(field.to_string(), v.clone());
+            }
+        }
     }
     Ok(o)
 }

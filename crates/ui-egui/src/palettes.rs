@@ -1102,13 +1102,121 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                 // The style's values with this dimension's own overrides; editing one overrides
                 // it for the selected dimensions, as AutoCAD's Properties palette does.
                 let st = d.dim_style(&dm.style).cloned().unwrap_or_default().with_overrides(&dm.overrides);
-                num(ui, "Text height", "textHeight", len(st.text_height), &mut set, &mut bad, &ids);
+                let color_row =
+                    |ui: &mut egui::Ui, label: &str, id_seed: &str, current: Color, key: &str, set: &mut Option<Value>, ids: &Vec<String>| {
+                        prop_row(ui, label, |ui| {
+                            let width = (ui.available_width() - 10.0).max(0.0);
+                            if let Some(c) = crate::layers::color_button(ui, ui.scope_id().with((id_seed, ids)), current, true, width) {
+                                *set = Some(json!({ "handles": ids, key: c.name() }));
+                            }
+                        });
+                    };
+
+                group(ui, "Lines & Arrows");
+                color_row(ui, "Dim line color", "dimlinecolor", st.dim_line_color, "dimLineColor", &mut set, &ids);
+                color_row(ui, "Ext line color", "extlinecolor", st.ext_line_color, "extLineColor", &mut set, &ids);
                 num(ui, "Arrow size", "arrowSize", len(st.arrow_size), &mut set, &mut bad, &ids);
+                prop_row(ui, "Arrowhead", |ui| {
+                    if let Some(s) = edit_field(ui, ui.scope_id().with(("arrowblock", &ids)), st.arrow_block.clone()) {
+                        set = Some(json!({ "handles": ids, "arrowBlock": s }));
+                    }
+                });
+                prop_row(ui, "Arrowhead 1", |ui| {
+                    if let Some(s) = edit_field(ui, ui.scope_id().with(("arrowblock1", &ids)), st.arrow_block1.clone()) {
+                        set = Some(json!({ "handles": ids, "arrowBlock1": s }));
+                    }
+                });
+                prop_row(ui, "Arrowhead 2", |ui| {
+                    if let Some(s) = edit_field(ui, ui.scope_id().with(("arrowblock2", &ids)), st.arrow_block2.clone()) {
+                        set = Some(json!({ "handles": ids, "arrowBlock2": s }));
+                    }
+                });
+                num(ui, "Arrow tick size", "tickSize", len(st.tick_size), &mut set, &mut bad, &ids);
+                num(ui, "Extend beyond ticks", "extExtend", len(st.ext_extend), &mut set, &mut bad, &ids);
+                num(ui, "Ext line offset from origin", "extOffset", len(st.ext_offset), &mut set, &mut bad, &ids);
+                num(ui, "Dim line extension", "dimLineExtend", len(st.dim_line_extend), &mut set, &mut bad, &ids);
+                num(ui, "Center mark size", "centerMark", len(st.center_mark), &mut set, &mut bad, &ids);
+
+                group(ui, "Text");
+                color_row(ui, "Text color", "textcolor", st.text_color, "textColor", &mut set, &ids);
+                prop_row(ui, "Text style", |ui| {
+                    if let Some(n) = pick_menu(ui, &st.text_style, d.text_styles.iter().map(|ts| ts.name.clone())) {
+                        set = Some(json!({ "handles": ids, "textStyle": n }));
+                    }
+                });
+                num(ui, "Text height", "textHeight", len(st.text_height), &mut set, &mut bad, &ids);
+                num(ui, "Offset from dim line", "textGap", len(st.text_gap), &mut set, &mut bad, &ids);
+                prop_row(ui, "Text placement", |ui| {
+                    let cur = st.text_above.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=4).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "textAbove": n }));
+                    }
+                });
+                prop_row(ui, "Text justification", |ui| {
+                    let cur = st.text_just.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=4).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "textJust": n }));
+                    }
+                });
+                prop_row(ui, "Fill color background", |ui| {
+                    let cur = st.text_fill.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=2).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "textFill": n }));
+                    }
+                });
+                color_row(ui, "Fill color", "textfillcolor", st.text_fill_color, "textFillColor", &mut set, &ids);
+
+                group(ui, "Fit");
                 num(ui, "Dim scale overall", "dimScale", real(st.scale), &mut set, &mut bad, &ids);
+
+                group(ui, "Primary Units");
                 prop_row(ui, "Precision", |ui| {
                     let cur = st.decimals.to_string();
                     if let Some(n) = pick_menu(ui, &cur, (0..=8).map(|n: u8| n.to_string())).and_then(|n| n.parse::<u8>().ok()) {
                         set = Some(json!({ "handles": ids, "precision": n }));
+                    }
+                });
+                prop_row(ui, "Unit format", |ui| {
+                    let cur = st.linear_unit.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (1..=6).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "linearUnit": n }));
+                    }
+                });
+                num(ui, "Zero suppression", "zeroSuppression", st.zero_suppression.to_string(), &mut set, &mut bad, &ids);
+                num(ui, "Measurement scale factor", "linearFactor", real(st.linear_factor), &mut set, &mut bad, &ids);
+                num(ui, "Round off", "round", len(st.round), &mut set, &mut bad, &ids);
+                prop_row(ui, "Decimal separator", |ui| {
+                    if let Some(s) = edit_field(ui, ui.scope_id().with(("decimalsep", &ids)), st.decimal_separator.clone()) {
+                        set = Some(json!({ "handles": ids, "decimalSeparator": s }));
+                    }
+                });
+                prop_row(ui, "Fraction format", |ui| {
+                    let cur = st.fraction_format.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=2).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "fractionFormat": n }));
+                    }
+                });
+                prop_row(ui, "Prefix/suffix", |ui| {
+                    if let Some(s) = edit_field(ui, ui.scope_id().with(("dimpost", &ids)), st.post.clone()) {
+                        set = Some(json!({ "handles": ids, "post": s }));
+                    }
+                });
+
+                group(ui, "Tolerances");
+                prop_row(ui, "Tolerances", |ui| {
+                    let mut on = st.tolerance;
+                    let label = if on { "On" } else { "Off" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "tolerance": on }));
+                    }
+                });
+                num(ui, "Tolerance upper value", "tolPlus", len(st.tol_plus), &mut set, &mut bad, &ids);
+                num(ui, "Tolerance lower value", "tolMinus", len(st.tol_minus), &mut set, &mut bad, &ids);
+                prop_row(ui, "Limits", |ui| {
+                    let mut on = st.limits;
+                    let label = if on { "On" } else { "Off" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "limits": on }));
                     }
                 });
             }

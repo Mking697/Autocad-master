@@ -621,6 +621,13 @@ pub struct DimMarks {
     /// Inspection frame, label and rate (DIMINSPECT).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inspect: Option<Inspection>,
+    /// Flip that end's arrowhead to point the other way (grip right-click "Flip Arrow"; cosmetic
+    /// only, like AutoCAD's — the measurement and extension lines are unchanged). `flip1` is the
+    /// `p13`/first-extension-line end, `flip2` the `p14`/second.
+    #[serde(default)]
+    pub flip1: bool,
+    #[serde(default)]
+    pub flip2: bool,
 }
 
 impl DimMarks {
