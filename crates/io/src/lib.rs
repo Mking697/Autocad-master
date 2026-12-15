@@ -10,6 +10,7 @@ mod dxf_raw;
 mod dwg_native;
 
 mod dxf_ext;
+mod dxf_field;
 mod dxf_image;
 mod dxf_mleader;
 mod dxf_mleader_style;

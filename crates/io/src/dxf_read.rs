@@ -596,6 +596,11 @@ fn acad_table(tags: &[Tag], table_cells_left: &mut usize) -> Table {
         let c = T(cell);
         let mut text: String = cell.iter().filter(|x| x.code == 2 || x.code == 3).map(Tag::str).collect();
         text.push_str(&c.s(1).unwrap_or_default());
+        // A real AutoCAD table-formula field code (`dxf_field`) embedded directly in the cell's
+        // text, instead of the plain evaluated value: recover the formula from it. Anything we
+        // don't recognize (a different field type, a foreign-table reference, plain text) stays
+        // as plain text — `parse_field_formula` never errors, only returns `None`.
+        let formula = crate::dxf_field::parse_field_formula(&text).map(|body| format!("={body}"));
         let span = |code: i32| c.i(code).and_then(|v| u32::try_from(v).ok());
         // A merge starts at the cell whose span (rows 176, columns 175) is more than one cell.
         // Its own merged flag (173) varies by writer: CADCraft sets it, while AutoCAD-style
@@ -615,7 +620,7 @@ fn acad_table(tags: &[Tag], table_cells_left: &mut usize) -> Table {
                 _ => {}
             }
         }
-        flat.push(TableCell { text, merged, text_height, ..TableCell::default() });
+        flat.push(TableCell { text, merged, text_height, formula, ..TableCell::default() });
     }
     flat.resize(rows * cols, TableCell::default());
     let cells: Vec<Vec<TableCell>> = if cols == 0 { vec![Vec::new(); rows] } else { flat.chunks(cols).map(<[TableCell]>::to_vec).collect() };

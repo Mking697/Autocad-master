@@ -62,6 +62,7 @@ mod style_typeface;
 mod svg_arc_budget;
 mod svg_tiny_extents;
 mod table_cellstyle_roundtrip;
+mod table_formula_field;
 mod tables_objects_roundtrip;
 mod text_left_justify;
 mod tolerance_roundtrip;
