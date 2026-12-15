@@ -1929,15 +1929,27 @@ fn ellipse_samples(ge: &Ellipse) -> Vec<f64> {
     (0..=n).map(|i| ge.start + sw * i as f64 / n as f64).collect()
 }
 
-/// Trim objects that modify.rs does not handle itself (ellipses and splines).
-pub(crate) fn trim_other(k: &EntityKind, cut: &[Segment], pick: Vec2) -> Result<Vec<EntityKind>> {
+/// Trim objects that modify.rs does not handle itself (ellipses and splines). `exact_ellipses`/
+/// `exact_splines`: the cutting edges' own ellipses/splines, geometrically exact (docs/gaps.md
+/// Top-10 #3) -- `cut`'s chords have already excluded them (see `edge_segments_ex`'s
+/// `skip_ellipses`/`skip_splines`), so these are the only candidates for that pairing, not an
+/// addition to a chord-approximated one.
+pub(crate) fn trim_other(
+    k: &EntityKind,
+    cut: &[Segment],
+    exact_ellipses: &[Ellipse],
+    exact_splines: &[Spline],
+    pick: Vec2,
+) -> Result<Vec<EntityKind>> {
     let none = || other("Object does not intersect a cutting edge.");
     match k {
         EntityKind::Ellipse(e) => {
             let ge = ellipse_of(e);
             let full = Ellipse { start: 0.0, end: TAU, ..ge };
             let eval = |t: f64| full.at_param(t);
-            let params: Vec<f64> = hits_on(&eval, &ellipse_samples(&ge), cut).into_iter().map(norm_angle).collect();
+            let mut params: Vec<f64> = hits_on(&eval, &ellipse_samples(&ge), cut).into_iter().map(norm_angle).collect();
+            params.extend(exact_ellipses.iter().flat_map(|other| cadcraft_geom::ellipse_ellipse(&ge, other)).map(|(_, ta, _)| norm_angle(ta)));
+            params.extend(exact_splines.iter().flat_map(|sp| cadcraft_geom::ellipse_spline(&ge, sp)).map(|(_, ta, _)| norm_angle(ta)));
             if ge.is_full() {
                 let mut ps = params;
                 ps.sort_by(f64::total_cmp);
@@ -1984,6 +1996,20 @@ pub(crate) fn trim_other(k: &EntityKind, cut: &[Segment], pick: Vec2) -> Result<
             let eval = |t: f64| sp.eval(t);
             let mut ts: Vec<f64> =
                 hits_on(&eval, &params, cut).into_iter().filter(|t| *t > lo_d + 1e-9 * (hi_d - lo_d) && *t < hi_d - 1e-9 * (hi_d - lo_d)).collect();
+            ts.extend(
+                exact_ellipses
+                    .iter()
+                    .flat_map(|el| cadcraft_geom::ellipse_spline(el, sp))
+                    .map(|(_, _, tb)| tb)
+                    .filter(|t| *t > lo_d + 1e-9 * (hi_d - lo_d) && *t < hi_d - 1e-9 * (hi_d - lo_d)),
+            );
+            ts.extend(
+                exact_splines
+                    .iter()
+                    .flat_map(|other| cadcraft_geom::spline_spline(sp, other))
+                    .map(|(_, ta, _)| ta)
+                    .filter(|t| *t > lo_d + 1e-9 * (hi_d - lo_d) && *t < hi_d - 1e-9 * (hi_d - lo_d)),
+            );
             ts.sort_by(f64::total_cmp);
             ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
             let tp = curves::spline_param_of(sp, pick);
@@ -2013,7 +2039,10 @@ pub(crate) fn trim_other(k: &EntityKind, cut: &[Segment], pick: Vec2) -> Result<
 }
 
 /// Extend objects that modify.rs does not handle itself (elliptical arcs and open splines).
-pub(crate) fn extend_other(k: &EntityKind, cut: &[Segment], pick: Vec2) -> Result<EntityKind> {
+/// `exact_ellipses`/`exact_splines`: the boundary edges' own ellipses/splines, geometrically
+/// exact (docs/gaps.md Top-10 #3), consumed by the Ellipse case only -- `extend_spline` still
+/// takes its boundary chords as a plain `Segment` list (see modify.rs's `extend`).
+pub(crate) fn extend_other(k: &EntityKind, cut: &[Segment], exact_ellipses: &[Ellipse], exact_splines: &[Spline], pick: Vec2) -> Result<EntityKind> {
     match k {
         EntityKind::Ellipse(e) => {
             let ge = ellipse_of(e);
@@ -2023,11 +2052,30 @@ pub(crate) fn extend_other(k: &EntityKind, cut: &[Segment], pick: Vec2) -> Resul
             let full = Ellipse { start: 0.0, end: TAU, ..ge };
             let from_end = pick.dist(ge.at_param(ge.end)) < pick.dist(ge.at_param(ge.start));
             let eval = |t: f64| full.at_param(t);
-            let hits: Vec<f64> = hits_on(&eval, &ellipse_samples(&full), cut)
+            let mut hits: Vec<f64> = hits_on(&eval, &ellipse_samples(&full), cut)
                 .into_iter()
                 .map(norm_angle)
                 .filter(|t| !cadcraft_geom::angle_in_sweep(*t, ge.start, ge.end))
                 .collect();
+            // The exact candidates must come from the *full* underlying ellipse, not `ge`'s own
+            // (narrower) current sweep: `ellipse_ellipse`/`ellipse_spline` convert their first
+            // argument to a spline over its own start..end domain, so passing `ge` would only
+            // ever find crossings already inside the arc being extended -- exactly the opposite
+            // of what EXTEND needs.
+            hits.extend(
+                exact_ellipses
+                    .iter()
+                    .flat_map(|other| cadcraft_geom::ellipse_ellipse(&full, other))
+                    .map(|(_, ta, _)| norm_angle(ta))
+                    .filter(|t| !cadcraft_geom::angle_in_sweep(*t, ge.start, ge.end)),
+            );
+            hits.extend(
+                exact_splines
+                    .iter()
+                    .flat_map(|sp| cadcraft_geom::ellipse_spline(&full, sp))
+                    .map(|(_, ta, _)| norm_angle(ta))
+                    .filter(|t| !cadcraft_geom::angle_in_sweep(*t, ge.start, ge.end)),
+            );
             let t = if from_end {
                 hits.iter().copied().min_by(|x, y| ccw_sweep(ge.end, *x).total_cmp(&ccw_sweep(ge.end, *y)))
             } else {

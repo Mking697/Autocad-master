@@ -31,6 +31,13 @@ fn poly(k: &EntityKind) -> cadcraft_doc::LwPolyline {
     }
 }
 
+fn spline(k: &EntityKind) -> cadcraft_geom::Spline {
+    match k {
+        EntityKind::Spline(s) => s.clone(),
+        k => panic!("not a spline: {k:?}"),
+    }
+}
+
 fn arc_of(k: &EntityKind) -> Arc {
     match k {
         EntityKind::Arc(a) => Arc::new(a.center.xy(), a.radius, a.start, a.end),
@@ -616,6 +623,126 @@ fn trim_and_extend_a_line_against_an_ellipse_cutting_edge_is_exact() {
     }
 }
 
+/// docs/gaps.md Top-10 #3: trimming an ELLIPSE object against another ELLIPSE cutting edge now
+/// uses `ellipse_ellipse`, exact -- the resulting arc's endpoints land on the true crossing to
+/// machine precision (1e-7), far tighter than the old chord-tessellated set's ~1e-4 tolerance.
+#[test]
+fn trim_ellipse_against_ellipse_cutting_edge_is_exact() {
+    let mut s = Session::new();
+    // r=5 circles (as ellipses) centred 8 apart cross at (4, +/-3) by the 3-4-5 triangle.
+    let obj = h(&s.execute("ellipse", &json!({"center": [0, 0], "major": [5, 0], "ratio": 1})).unwrap());
+    h(&s.execute("ellipse", &json!({"center": [8, 0], "major": [5, 0], "ratio": 1})).unwrap());
+    let r = s.execute("trim", &json!({"handle": obj, "pick": [5, 0]})).unwrap();
+    let nh = r["handles"][0].as_str().unwrap().to_string();
+    match kind(&s, &nh) {
+        EntityKind::Ellipse(x) => {
+            let ge = cadcraft_geom::Ellipse { center: x.center.xy(), major: x.major.xy(), ratio: x.ratio, start: x.start, end: x.end };
+            let is_exact_crossing = |p: Vec2| p.near(Vec2::new(4.0, 3.0), 1e-7) || p.near(Vec2::new(4.0, -3.0), 1e-7);
+            let (p0, p1) = (ge.at_param(ge.start), ge.at_param(ge.end));
+            assert!(is_exact_crossing(p0) && is_exact_crossing(p1), "{p0:?} {p1:?}");
+        }
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Same as above for an ELLIPSE object trimmed against a SPLINE cutting edge (`ellipse_spline`).
+#[test]
+fn trim_ellipse_against_spline_cutting_edge_is_exact() {
+    let mut s = Session::new();
+    // Circle r=5 crosses the line y=3 at x = +/-4 exactly (x^2+y^2=25).
+    let obj = h(&s.execute("ellipse", &json!({"center": [0, 0], "major": [5, 0], "ratio": 1})).unwrap());
+    h(&s.execute("spline", &json!({"control": [[-10, 3], [10, 3]], "degree": 1})).unwrap());
+    let r = s.execute("trim", &json!({"handle": obj, "pick": [5, 0]})).unwrap();
+    let nh = r["handles"][0].as_str().unwrap().to_string();
+    match kind(&s, &nh) {
+        EntityKind::Ellipse(x) => {
+            let ge = cadcraft_geom::Ellipse { center: x.center.xy(), major: x.major.xy(), ratio: x.ratio, start: x.start, end: x.end };
+            let is_exact_crossing = |p: Vec2| p.near(Vec2::new(4.0, 3.0), 1e-7) || p.near(Vec2::new(-4.0, 3.0), 1e-7);
+            let (p0, p1) = (ge.at_param(ge.start), ge.at_param(ge.end));
+            assert!(is_exact_crossing(p0) && is_exact_crossing(p1), "{p0:?} {p1:?}");
+        }
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Same again for a SPLINE object trimmed against another SPLINE cutting edge (`spline_spline`):
+/// two straight-line splines crossing at the origin, resolved to machine precision.
+#[test]
+fn trim_spline_against_spline_cutting_edge_is_exact() {
+    let mut s = Session::new();
+    let obj = h(&s.execute("spline", &json!({"control": [[-5, -5], [5, 5]], "degree": 1})).unwrap());
+    h(&s.execute("spline", &json!({"control": [[-5, 5], [5, -5]], "degree": 1})).unwrap());
+    let r = s.execute("trim", &json!({"handle": obj, "pick": [-3, -3]})).unwrap();
+    let nh = r["handles"][0].as_str().unwrap().to_string();
+    match kind(&s, &nh) {
+        EntityKind::Spline(x) => {
+            let (lo, _hi) = x.domain();
+            assert!(x.eval(lo).near(Vec2::ZERO, 1e-9), "{:?}", x.eval(lo));
+        }
+        k => panic!("{k:?}"),
+    }
+}
+
+/// docs/gaps.md Top-10 #3: extending an ELLIPSE object against an ELLIPSE or SPLINE boundary
+/// edge is exact too (`ellipse_ellipse`/`ellipse_spline`), not the chord-tessellated set.
+#[test]
+fn extend_ellipse_against_ellipse_or_spline_boundary_is_exact() {
+    for boundary in [json!({"center": [8, 0], "major": [5, 0], "ratio": 1}), Value::Null] {
+        let mut s = Session::new();
+        let ea = h(&s.execute("ellipse", &json!({"center": [0, 0], "major": [5, 0], "ratio": 1, "start": 0, "end": 30})).unwrap());
+        if boundary.is_null() {
+            // Circle r=5 crosses the line y=3 at x = +/-4 exactly, the same target point (4,3).
+            h(&s.execute("spline", &json!({"control": [[-10, 3], [10, 3]], "degree": 1})).unwrap());
+        } else {
+            h(&s.execute("ellipse", &boundary).unwrap());
+        }
+        // Closer to the arc's end (~(4.33, 2.5) at 30 deg) than its start (5,0): extends forward.
+        s.execute("extend", &json!({"handle": ea, "pick": [4.0, 2.0]})).unwrap();
+        match kind(&s, &ea) {
+            EntityKind::Ellipse(x) => {
+                let ge = cadcraft_geom::Ellipse { center: x.center.xy(), major: x.major.xy(), ratio: x.ratio, start: x.start, end: x.end };
+                let p = ge.at_param(ge.end);
+                assert!(p.near(Vec2::new(4.0, 3.0), 1e-7), "{p:?}");
+            }
+            k => panic!("{k:?}"),
+        }
+    }
+}
+
+/// Never-crash (AGENTS.md): a degenerate (zero-axis) ellipse or a degenerate (coincident
+/// control points) spline as a cutting/boundary edge, and as an OSNAP intersection candidate,
+/// must error or return no result, never panic, through the new exact curve-curve wiring.
+#[test]
+fn trim_extend_and_osnap_never_panic_on_degenerate_curve_edges() {
+    let mut s = Session::new();
+    let obj = h(&s.execute("ellipse", &json!({"center": [0, 0], "major": [5, 0], "ratio": 1})).unwrap());
+    // Bypasses `ellipse`'s own validation (which rejects a zero major axis) to exercise the
+    // cutting-edge path with a geometry no command could normally create.
+    s.add_entity(EntityKind::Ellipse(cadcraft_doc::Ellipse {
+        center: cadcraft_geom::Vec3::ZERO,
+        major: cadcraft_geom::Vec3::ZERO,
+        ratio: 1.0,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    }))
+    .unwrap();
+    let _ = s.execute("trim", &json!({"handle": obj, "pick": [5, 0]}));
+    let _ = s.execute("extend", &json!({"handle": obj, "pick": [5, 0]}));
+
+    let mut s2 = Session::new();
+    let obj2 = h(&s2.execute("spline", &json!({"control": [[-5, -5], [5, 5]], "degree": 1})).unwrap());
+    // A spline whose control points all coincide: zero length, degenerate tangents.
+    s2.add_entity(EntityKind::Spline(cadcraft_geom::Spline::from_control(vec![Vec2::ZERO, Vec2::ZERO, Vec2::ZERO], 2))).unwrap();
+    let _ = s2.execute("trim", &json!({"handle": obj2, "pick": [-3, -3]}));
+    let _ = s2.execute("extend", &json!({"handle": obj2, "pick": [-3, -3]}));
+
+    // OSNAP Intersection near the degenerate objects must not panic either.
+    let d2 = s2.doc().unwrap().clone();
+    let _ = crate::snap::osnap(&d2, &Space::Model, Vec2::ZERO, 1.0, crate::snap::mode::INT, None, false);
+    let d1 = s.doc().unwrap().clone();
+    let _ = crate::snap::osnap(&d1, &Space::Model, Vec2::ZERO, 1.0, crate::snap::mode::INT, None, false);
+}
+
 #[test]
 fn new_modify_commands_survive_garbage_input() {
     let ids = ["pedit", "splinedit", "lengthen", "align", "blend", "reverse", "ncopy", "chspace", "flatten", "fillet", "trim", "extend"];
@@ -892,11 +1019,57 @@ fn offset_elliptical_arc_follows_picked_side() {
         let mut s = Session::new();
         let e = h(&s.execute("ellipse", &json!({"center": [0, 0], "major": [10, 0], "ratio": 0.5, "start": 0, "end": 90})).unwrap());
         s.execute("offset", &json!({"handle": e, "distance": 1, "side": side})).unwrap();
-        let p = poly(&last(&s));
-        p.vertices.iter().map(|v| v.p.x).fold(f64::MIN, f64::max)
+        let sp = spline(&last(&s));
+        sp.tessellate(1e-4).into_iter().map(|p| p.x).fold(f64::MIN, f64::max)
     };
     let centre = max_x(json!([0, 0]));
     assert!((centre - 9.0).abs() < 0.05, "centre side went outward: max x = {centre}");
     let outer = max_x(json!([20, 20]));
     assert!((outer - 11.0).abs() < 0.05, "outer side went inward: max x = {outer}");
+}
+
+/// docs/gaps.md Top-10 #3: OFFSET on an ellipse now returns the real analytic offset curve (a
+/// spline fit to `Ellipse::offset_curve`'s exact formula), not a polyline chord of the
+/// tessellated ellipse -- every sampled point sits within the documented tolerance of the true
+/// offset distance from the *original* ellipse, checked independently of `offset_curve`'s own
+/// implementation by a brute-force angular scan.
+#[test]
+fn offset_ellipse_is_the_exact_analytic_offset_curve_not_a_chord() {
+    let mut s = Session::new();
+    let e = h(&s.execute("ellipse", &json!({"center": [1, -2], "major": [6, 1], "ratio": 0.4, "start": 0, "end": 360})).unwrap());
+    s.execute("offset", &json!({"handle": e, "distance": 0.3, "side": [20, 20]})).unwrap();
+    let sp = spline(&last(&s));
+    let ge = cadcraft_geom::Ellipse { center: Vec2::new(1.0, -2.0), major: Vec2::new(6.0, 1.0), ratio: 0.4, start: 0.0, end: cadcraft_geom::TAU };
+    let brute_force_min_dist = |q: Vec2| {
+        let mut best = f64::INFINITY;
+        const N: usize = 20_000;
+        for i in 0..N {
+            let t = cadcraft_geom::TAU * f64::from(i as u32) / N as f64;
+            best = best.min(ge.at_param(t).dist(q));
+        }
+        best
+    };
+    let (lo, hi) = sp.domain();
+    for i in 0..=10 {
+        let t = lo + (hi - lo) * f64::from(i) / 10.0;
+        let q = sp.eval(t);
+        let dist = brute_force_min_dist(q);
+        assert!((dist - 0.3).abs() < 1e-2, "t={t}: dist {dist} vs 0.3 (q={q:?})");
+    }
+}
+
+/// docs/gaps.md Top-10 #3: OFFSET on a spline now returns the real analytic offset curve, not
+/// a chord-offset refit -- a straight line's spline offset must sample exactly perpendicular.
+#[test]
+fn offset_spline_is_the_exact_analytic_offset_curve() {
+    let mut s = Session::new();
+    let sp0 = h(&s.execute("spline", &json!({"fit": [[0, 0], [5, 0], [10, 0]]})).unwrap());
+    s.execute("offset", &json!({"handle": sp0, "distance": 2, "side": [5, 5]})).unwrap();
+    let sp = spline(&last(&s));
+    let (lo, hi) = sp.domain();
+    for i in 0..=10 {
+        let t = lo + (hi - lo) * f64::from(i) / 10.0;
+        let p = sp.eval(t);
+        assert!((p.y - 2.0).abs() < 1e-6, "{p:?}");
+    }
 }

@@ -665,7 +665,6 @@ pub(crate) fn offset_kind(k: &EntityKind, dist: f64, side: Vec2) -> Option<Entit
             (r > 1e-12).then(|| arc(&Arc::new(a.center.xy(), r, a.start, a.end)))
         }
         EntityKind::Ellipse(e) => {
-            // Approximate with a polyline offset of the tessellation.
             let ge = cadcraft_geom::Ellipse { center: e.center.xy(), major: e.major.xy(), ratio: e.ratio, start: e.start, end: e.end };
             // Inside = on the centre side of the full ellipse, even for an open arc.
             let inside = {
@@ -676,11 +675,23 @@ pub(crate) fn offset_kind(k: &EntityKind, dist: f64, side: Vec2) -> Option<Entit
                 let (x, y) = (d.dot(u) * b, d.dot(u.perp()) * a);
                 x * x + y * y < (a * b) * (a * b)
             };
-            // offset_points shifts along the left normal, which points into a counter-clockwise ellipse.
-            let mut pts = Vec::new();
-            ge.tessellate(e.major.xy().len() * 1e-3, &mut pts);
-            let off = offset_points(&pts, if inside { dist } else { -dist }, ge.is_full());
-            Some(lwpoly(off.into_iter().map(PolyVertex::new).collect(), ge.is_full()))
+            // `d` shifts along the left normal, which points into a counter-clockwise ellipse,
+            // matching `offset_points`' and `Ellipse::offset_curve`'s shared convention.
+            let d = if inside { dist } else { -dist };
+            // The exact offset curve (docs/gaps.md Top-10 #3): a real B-spline fit to the
+            // analytic offset formula sampled adaptively, not a polyline chord of the
+            // *tessellated* ellipse. Falls back to the old tessellate-then-chord-offset
+            // approximation only on a genuinely degenerate ellipse (zero/non-finite axis) that
+            // `offset_curve` legitimately can't sample -- never a panic either way.
+            match ge.offset_curve(d, -1.0) {
+                Some(off) => Some(EntityKind::Spline(off)),
+                None => {
+                    let mut pts = Vec::new();
+                    ge.tessellate(e.major.xy().len() * 1e-3, &mut pts);
+                    let off = offset_points(&pts, d, ge.is_full());
+                    Some(lwpoly(off.into_iter().map(PolyVertex::new).collect(), ge.is_full()))
+                }
+            }
         }
         EntityKind::LwPolyline(p) => {
             let pl = Polyline { vertices: p.vertices.clone(), closed: p.closed };
@@ -705,9 +716,17 @@ pub(crate) fn offset_kind(k: &EntityKind, dist: f64, side: Vec2) -> Option<Entit
             let mid = pts.get(n / 2).copied()?;
             let next = pts.get((n / 2 + 1).min(n.saturating_sub(1))).copied()?;
             let left = (next - mid).cross(side - mid) > 0.0;
-            let off = offset_points(&pts, if left { dist } else { -dist }, sp.closed);
-            // A closed spline stays closed (periodic), smooth across its start point.
-            Some(EntityKind::Spline(cadcraft_geom::Spline::from_fit(&decimate(&off, 40), sp.closed)))
+            let d = if left { dist } else { -dist };
+            // The exact offset curve (docs/gaps.md Top-10 #3): see the Ellipse case above --
+            // same rationale, same fallback only on a genuinely degenerate/invalid spline.
+            match sp.offset_curve(d, -1.0) {
+                Some(off) => Some(EntityKind::Spline(off)),
+                None => {
+                    let off = offset_points(&pts, d, sp.closed);
+                    // A closed spline stays closed (periodic), smooth across its start point.
+                    Some(EntityKind::Spline(cadcraft_geom::Spline::from_fit(&decimate(&off, 40), sp.closed)))
+                }
+            }
         }
         EntityKind::XLine(r) | EntityKind::Ray(r) => {
             let ln = Line::new(r.base.xy(), r.base.xy() + r.dir.xy());
@@ -868,12 +887,14 @@ pub(crate) struct Edges<'a> {
     pub implied: bool,
 }
 
-/// All primitives of the cutting edges (excluding `exclude`). `skip_ellipses`: for a caller that
-/// handles ellipse cutting edges exactly itself (via [`edge_ellipses`]/`line_ellipse`, docs/gaps.md
-/// Top-10 #3) -- omits their tessellated chords so the two candidate sets can't duplicate each
-/// other near the same crossing (trim/extend pick whichever candidate is numerically nearest the
-/// pick/ray, so an approximate near-duplicate can otherwise beat the exact one).
-fn edge_segments_ex(s: &Session, edges: Edges, exclude: Handle, skip_ellipses: bool) -> Result<Vec<Segment>> {
+/// All primitives of the cutting edges (excluding `exclude`). `skip_ellipses`/`skip_splines`:
+/// for a caller that handles ellipse and/or spline cutting edges exactly itself (via
+/// [`edge_ellipses`]/`line_ellipse` for a line object, or [`edge_curves`]/`ellipse_ellipse`/
+/// `ellipse_spline`/`spline_spline` for an ellipse or spline object, docs/gaps.md Top-10 #3) --
+/// omits their tessellated chords so the two candidate sets can't duplicate each other near the
+/// same crossing (trim/extend pick whichever candidate is numerically nearest the pick/ray, so
+/// an approximate near-duplicate can otherwise beat the exact one).
+fn edge_segments_ex(s: &Session, edges: Edges, exclude: Handle, skip_ellipses: bool, skip_splines: bool) -> Result<Vec<Segment>> {
     let d = s.doc()?;
     let space = s.space();
     let store = d.space(&space).ok_or(EngineError::NoDocument)?;
@@ -897,6 +918,9 @@ fn edge_segments_ex(s: &Session, edges: Edges, exclude: Handle, skip_ellipses: b
             if skip_ellipses && matches!(p, Prim::Ellipse(_)) {
                 continue;
             }
+            if skip_splines && matches!(p, Prim::Spline(_)) {
+                continue;
+            }
             out.extend(prim_to_segments(&p));
         }
     }
@@ -905,7 +929,7 @@ fn edge_segments_ex(s: &Session, edges: Edges, exclude: Handle, skip_ellipses: b
 
 /// All primitives of the cutting edges (excluding `exclude`).
 fn edge_segments(s: &Session, edges: Edges, exclude: Handle) -> Result<Vec<Segment>> {
-    edge_segments_ex(s, edges, exclude, false)
+    edge_segments_ex(s, edges, exclude, false, false)
 }
 
 /// The cutting edges' full ellipses/elliptical arcs, exact (not the tessellated chords
@@ -939,6 +963,36 @@ fn edge_ellipses(s: &Session, edges: Edges, exclude: Handle) -> Result<Vec<cadcr
 /// (only those actually on `ln`'s own extent, matching `line_ellipse`'s own convention).
 fn line_ellipse_params(ln: &Line, ellipses: &[cadcraft_geom::Ellipse]) -> Vec<f64> {
     ellipses.iter().flat_map(|el| cadcraft_geom::line_ellipse(ln, el)).map(|(_, t)| t).collect()
+}
+
+/// The cutting (TRIM) or boundary (EXTEND) edges' full ellipses and splines, exact -- for an
+/// ellipse or spline object being trimmed/extended against them, so each such pair runs the
+/// exact `ellipse_ellipse`/`ellipse_spline`/`spline_spline` solver (docs/gaps.md Top-10 #3)
+/// instead of both curves' tessellated chords. Mirrors `edge_ellipses`' narrowing: EDGEMODE's
+/// implied run-on doesn't apply to ellipses or splines, so this is skipped the same way there.
+fn edge_curves(s: &Session, edges: Edges, exclude: Handle) -> Result<(Vec<cadcraft_geom::Ellipse>, Vec<cadcraft_geom::Spline>)> {
+    let d = s.doc()?;
+    let space = s.space();
+    let store = d.space(&space).ok_or(EngineError::NoDocument)?;
+    let (mut ellipses, mut splines) = (Vec::new(), Vec::new());
+    for e in store.iter() {
+        if e.handle == exclude || !d.is_visible(e) || edges.implied {
+            continue;
+        }
+        if let Some(es) = edges.only
+            && !es.contains(&e.handle)
+        {
+            continue;
+        }
+        for p in e.kind.prims() {
+            match p {
+                Prim::Ellipse(el) => ellipses.push(el),
+                Prim::Spline(sp) => splines.push(sp),
+                _ => {}
+            }
+        }
+    }
+    Ok((ellipses, splines))
 }
 
 /// `k` as an implied edge (EDGEMODE 1), for lines, arcs and open polylines.
@@ -1002,7 +1056,7 @@ pub(crate) fn trim(s: &mut Session, h: Handle, pick: Vec2, edges: Edges) -> Resu
             // Ellipse cutting edges are handled exactly below (docs/gaps.md Top-10 #3), so the
             // chord-tessellated set here excludes them -- otherwise trim's "numerically nearest
             // the pick" selection could pick an approximate near-duplicate over the exact value.
-            let cut_lines = edge_segments_ex(s, edges, h, true)?;
+            let cut_lines = edge_segments_ex(s, edges, h, true, false)?;
             let mut ts: Vec<f64> = cut_lines
                 .iter()
                 .flat_map(|c| intersect_ext(&Segment::Line(ln), c, false))
@@ -1071,7 +1125,16 @@ pub(crate) fn trim(s: &mut Session, h: Handle, pick: Vec2, edges: Edges) -> Resu
             keep.into_iter().collect()
         }
         EntityKind::LwPolyline(p) => trim_polyline(p, &cut, pick)?,
-        k => super::modify2::trim_other(k, &cut, pick)?,
+        k => {
+            // Cutting-edge ellipses/splines are handled exactly below (docs/gaps.md Top-10
+            // #3): an ellipse or spline object is trimmed against the cutting ellipses/splines
+            // themselves (`ellipse_ellipse`/`ellipse_spline`/`spline_spline`), so the chord set
+            // here excludes them -- same reason as the Line case above. Any other kind reaching
+            // this arm errors in `trim_other` regardless, so the narrower cut costs it nothing.
+            let cut2 = edge_segments_ex(s, edges, h, true, true)?;
+            let (ellipses, splines) = edge_curves(s, edges, h)?;
+            super::modify2::trim_other(k, &cut2, &ellipses, &splines, pick)?
+        }
     };
     let common = e.common.clone();
     let space = s.space();
@@ -1203,7 +1266,7 @@ pub(crate) fn extend(s: &mut Session, h: Handle, pick: Vec2, edges: Edges) -> Re
             let ray = Segment::Line(ray_line);
             // Ellipse cutting edges are handled exactly below (docs/gaps.md Top-10 #3), so the
             // chord-tessellated set here excludes them -- same reason as trim's Line case above.
-            let mut hits: Vec<Vec2> = edge_segments_ex(s, edges, h, true)?.iter().flat_map(|c| intersect_ext(&ray, c, false)).collect();
+            let mut hits: Vec<Vec2> = edge_segments_ex(s, edges, h, true, false)?.iter().flat_map(|c| intersect_ext(&ray, c, false)).collect();
             hits.extend(edge_ellipses(s, edges, h)?.iter().flat_map(|el| cadcraft_geom::line_ellipse(&ray_line, el)).map(|(p, _)| p));
             let best = hits.into_iter().filter(|x| (*x - end).dot(dir) > 1e-9).min_by(|x, y| x.dist(end).total_cmp(&y.dist(end)));
             let np = best.ok_or_else(|| EngineError::Other("Object does not intersect an edge.".into()))?;
@@ -1243,7 +1306,22 @@ pub(crate) fn extend(s: &mut Session, h: Handle, pick: Vec2, edges: Edges) -> Re
             }
             lwpoly(vs, false)
         }
-        k => super::modify2::extend_other(k, &cut, pick)?,
+        k => {
+            // The Ellipse case gets the same exact treatment as trim's (docs/gaps.md Top-10
+            // #3): cutting-edge ellipses/splines are excluded from the chord set and offered
+            // instead as exact `ellipse_ellipse`/`ellipse_spline` candidates. The Spline case
+            // (open splines extending along a straight ray) keeps the original chord set
+            // unchanged -- `extend_spline` doesn't consume the exact lists, and narrowing its
+            // cut here with nothing to replace the removed chords would be a regression.
+            let (cut, ellipses, splines) = if matches!(k, EntityKind::Ellipse(_)) {
+                let cut2 = edge_segments_ex(s, edges, h, true, true)?;
+                let (ellipses, splines) = edge_curves(s, edges, h)?;
+                (cut2, ellipses, splines)
+            } else {
+                (cut.clone(), Vec::new(), Vec::new())
+            };
+            super::modify2::extend_other(k, &cut, &ellipses, &splines, pick)?
+        }
     };
     s.doc_mut()?.modify_entity(h, |e| e.kind = new_kind)?;
     Ok(())

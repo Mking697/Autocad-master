@@ -11,12 +11,18 @@ fn last_handle(s: &Session) -> String {
     e.handle.hex()
 }
 
-/// The largest (x, y) over the vertices of the last polyline.
+/// The largest (x, y) over the sampled points of the last entity -- OFFSET of an ellipse now
+/// returns the exact analytic offset curve as a spline (docs/gaps.md Top-10 #3), not a polyline
+/// chord of the tessellated ellipse, so this samples whichever kind the command actually produced.
 fn last_poly_max(s: &Session) -> (f64, f64) {
     let d = s.doc().unwrap();
     let Some(e) = d.model.iter().last() else { panic!("empty drawing") };
-    let EntityKind::LwPolyline(p) = &e.kind else { panic!("not a polyline: {:?}", e.kind) };
-    p.vertices.iter().fold((f64::MIN, f64::MIN), |(x, y), v| (x.max(v.p.x), y.max(v.p.y)))
+    let pts: Vec<_> = match &e.kind {
+        EntityKind::LwPolyline(p) => p.vertices.iter().map(|v| v.p).collect(),
+        EntityKind::Spline(sp) => sp.tessellate(1e-4),
+        k => panic!("not a polyline or spline: {k:?}"),
+    };
+    pts.into_iter().fold((f64::MIN, f64::MIN), |(x, y), p| (x.max(p.x), y.max(p.y)))
 }
 
 #[test]
