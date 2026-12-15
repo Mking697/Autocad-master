@@ -101,12 +101,16 @@ fn table_block_draws_fills_and_styles() {
 fn hostile_table_xdata_is_ignored() {
     let (d, _) = sample();
     let text = String::from_utf8(cadcraft_io::write(&d, "t.dxf").unwrap()).unwrap();
-    // Broken JSON in both payloads: the file still opens, styles fall back to the groups.
+    // Broken JSON in both payloads: the file still opens, styles fall back to the groups. The
+    // formula cell's text is its real AutoCAD field code (independent of our xdata), so its
+    // formula still comes back — the text is the raw field code, not its cached value, since
+    // that cache lives only in the now-broken xdata.
     let broken = text.replace("{\"v\":1", "{\"v\":[[[");
     let back = cadcraft_io::read(broken.as_bytes(), "t.dxf").unwrap();
     let t = first_table(&back);
     assert!(t.row_styles.is_empty());
-    assert_eq!(t.cells[3][1].text, "1.000");
+    assert_eq!(t.cells[3][1].formula.as_deref(), Some("=Sum(B3:B3)"));
+    assert!(t.cells[3][1].text.contains("AcExpr") && t.cells[3][1].text.contains("Sum(B3:B3)"), "{}", t.cells[3][1].text);
 }
 
 #[test]

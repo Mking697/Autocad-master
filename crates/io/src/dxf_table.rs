@@ -4,8 +4,11 @@
 //! Reference documents (text style 7, height 140, alignment 170, text colour 62, fill colour 63
 //! with flag 283, border lineweights 274–279, visibility 284–289 and colours 64–69). Everything
 //! else — custom cell styles, per-style margins, data format and precision, true colours — goes
-//! into CADCraft xdata (`CELLSTYLES`, JSON). ACAD_TABLE: the cell texts are the evaluated values;
-//! row and cell styles and the formulas go into CADCraft xdata (`TABLEX`, JSON).
+//! into CADCraft xdata (`CELLSTYLES`, JSON). ACAD_TABLE: a plain cell's text is its value; a
+//! formula cell's text is the real AutoCAD field-code syntax instead (`dxf_field`), so another
+//! field-aware program can read and refresh it. Row and cell styles, the formula (again, so a
+//! CADCraft round trip doesn't depend on re-parsing its own field code) and each formula cell's
+//! last-evaluated display text go into CADCraft xdata (`TABLEX`, JSON).
 
 use cadcraft_color::Color;
 use cadcraft_doc::{CellBorder, CellStyle, DataLink, Lineweight, MAX_CELL_STYLES, MAX_TABLE_PARTS, Table, TableBreak, TableStyle};
@@ -178,6 +181,15 @@ struct TableExtra {
     /// (row, col, cell style, formula).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cells: Vec<(usize, usize, String, Option<String>)>,
+    /// (row, col, last-evaluated display text) of every formula cell: CADCraft's own cache, so a
+    /// CADCraft round trip shows the same value without recalculating. A formula cell's DXF text
+    /// (groups 1/2) is the real `%<\AcExpr …>%` field code (`dxf_field`), not this value, so
+    /// another field-aware program can refresh it; this cache is CADCraft-only extra data, not
+    /// part of the real format. A file from another writer has no entries here: its formula
+    /// cells, once `dxf_field::parse_field_formula` reads their field code, show the raw field
+    /// code as text until something recalculates them (`TABLEEDIT`/`RECALC` or any edit).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cached: Vec<(usize, usize, String)>,
     /// Table breaking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     breaks: Option<TableBreak>,
@@ -188,11 +200,15 @@ struct TableExtra {
 
 /// The xdata strings of a table's extra data (marker first), or nothing for a plain table.
 pub(crate) fn table_xdata(t: &Table) -> Vec<String> {
-    let mut x = TableExtra { v: 1, rows: t.row_styles.clone(), cells: Vec::new(), breaks: t.breaks.clone(), link: t.data_link.clone() };
+    let mut x =
+        TableExtra { v: 1, rows: t.row_styles.clone(), cells: Vec::new(), cached: Vec::new(), breaks: t.breaks.clone(), link: t.data_link.clone() };
     for (r, row) in t.cells.iter().enumerate() {
         for (c, cell) in row.iter().enumerate() {
             if !cell.style.is_empty() || cell.formula.is_some() {
                 x.cells.push((r, c, cell.style.clone(), cell.formula.clone()));
+            }
+            if cell.formula.is_some() {
+                x.cached.push((r, c, cell.text.clone()));
             }
         }
     }
@@ -212,6 +228,11 @@ pub(crate) fn read_table_xdata(tags: &[Tag], t: &mut Table) {
         if let Some(cell) = t.cells.get_mut(r).and_then(|row| row.get_mut(c)) {
             cell.style = style.chars().take(255).collect();
             cell.formula = formula.filter(|f| f.chars().count() <= 1024);
+        }
+    }
+    for (r, c, cached) in x.cached {
+        if let Some(cell) = t.cells.get_mut(r).and_then(|row| row.get_mut(c)).filter(|cell| cell.formula.is_some()) {
+            cell.text = cached.chars().take(1 << 16).collect();
         }
     }
     t.breaks = x.breaks.map(|mut b| {

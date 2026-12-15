@@ -1015,8 +1015,18 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
                     if let Some(h) = cell.and_then(|x| x.text_height).filter(|h| h.is_finite() && *h > 0.0) {
                         w.f(140, h);
                     }
+                    // A formula cell's text is the real AutoCAD field-code syntax (`dxf_field`),
+                    // not the plain evaluated value, so another field-aware program can refresh
+                    // it; CADCraft's own cached display text travels in xdata (`table_xdata`).
+                    let text = match cell.and_then(|x| x.formula.as_deref()) {
+                        Some(f) => {
+                            let precision = cadcraft_render::table_style_of(d, t).cell_style(t.cell_style_name(r, c)).precision;
+                            crate::dxf_field::field_code_text(f, precision)
+                        }
+                        None => cell.map(|x| x.text.clone()).unwrap_or_default(),
+                    };
                     // Long text: 250-character code-2 chunks, the rest in code 1.
-                    let chars: Vec<char> = cell.map(|x| x.text.chars().collect()).unwrap_or_default();
+                    let chars: Vec<char> = text.chars().collect();
                     let chunks: Vec<String> = chars.chunks(250).map(|c| c.iter().collect()).collect();
                     let n = chunks.len();
                     for (i, ch) in chunks.into_iter().enumerate() {
