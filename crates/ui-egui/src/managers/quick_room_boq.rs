@@ -273,8 +273,9 @@ fn room_form(ui: &mut egui::Ui, st: &mut FormState) {
     ui.horizontal(|ui| {
         ui.label("Room name");
         ui.text_edit_singleline(&mut st.name);
-        ui.label("BOQ group (optional — rooms sharing one combine into one block)");
-        ui.add(egui::TextEdit::singleline(&mut st.boq_group).desired_width(100.0).hint_text("none"));
+        ui.label("BOQ group");
+        ui.add(egui::TextEdit::singleline(&mut st.boq_group).desired_width(80.0).hint_text("none"))
+            .on_hover_text("Rooms sharing one non-empty group combine into one printed BOQ block instead of each getting its own");
     });
     egui::Grid::new("quick_room_boq_dims").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
         let l = ui.label("Width W (mm)");
