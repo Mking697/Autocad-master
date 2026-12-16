@@ -164,7 +164,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
     let mut xlsx = super::temp::<bool>(ctx, XLSX_ID).unwrap_or(false);
     let mut msg = super::temp::<String>(ctx, MSG_ID);
 
-    egui::Window::new("Quick Room BOQ").open(open).collapsible(false).resizable(true).default_width(700.0).default_height(680.0).show(ctx, |ui| {
+    egui::Window::new("Quick Room BOQ").open(open).collapsible(true).resizable(true).default_width(700.0).default_height(680.0).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label("Room name");
             ui.text_edit_singleline(&mut st.name);
