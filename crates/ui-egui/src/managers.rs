@@ -23,6 +23,10 @@ mod boq;
 /// live preview + CSV/XLSX export pattern as `boq`.
 mod boqpuf;
 mod matchprop;
+/// Quick Room BOQ — a pure numeric-form calculator that builds a synthetic rectangular room
+/// `RoomSpec` from typed dimensions (no drawing entities needed) and runs it through `boqpuf`,
+/// same live preview + CSV/XLSX export pattern as `boq`/`boqpuf`.
+mod quick_room_boq;
 
 /// Open the dialog for a typed or menu-invoked command. `None` if `id` has no dialog here or the
 /// call carries parameters.
@@ -46,6 +50,9 @@ pub fn route(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value,
         // `boqpuf::classify`) — it can't run with zero input the way `boq` does.
         "boq" => "boq",
         "boqpuf" => "boqpuf",
+        // Quick Room BOQ is a pure calculator dialog (Tools ▸ Quick Room BOQ...): it never
+        // reads the drawing, so unlike `boqpuf` it opens with zero selection or even no drawing.
+        "ui.quickroomboq" => "quickroomboq",
         "plot" | "print" => {
             PLOT_GEN.fetch_add(1, Ordering::Relaxed);
             "plot"
@@ -78,6 +85,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
         "matchprop" => matchprop::dialog(app, ctx, open),
         "boq" => boq::dialog(app, ctx, open),
         "boqpuf" => boqpuf::dialog(app, ctx, open),
+        "quickroomboq" => quick_room_boq::dialog(app, ctx, open),
         "plot" => plot(app, ctx, open),
         "publish" => publish_dialog(app, ctx, open),
         _ => {
@@ -118,6 +126,92 @@ fn no_drawing(ctx: &egui::Context, title: &str, open: &mut bool) {
     egui::Window::new(title).open(open).collapsible(false).resizable(false).show(ctx, |ui| {
         ui.label("Open a drawing first.");
     });
+}
+
+/// The shared BOQPUF results table: one `egui_extras::TableBuilder` per block (Desc/Panel W/
+/// Panel L/Blank W/Blank L/Qty/PPGI/PLY/Thk/Area/Chem Wt/Skin), used by both the BOQPUF Check &
+/// Export dialog (selection-driven) and the Quick Room BOQ dialog (form-driven) so the results
+/// render identically regardless of how the `room`/`job` JSON was built. `salt` must be unique
+/// per caller so egui doesn't collide the two dialogs' table ids if both are ever shown in the
+/// same frame.
+pub(super) fn render_boq_blocks(ui: &mut egui::Ui, salt: &'static str, blocks: &[Value]) {
+    use egui_extras::{Column, TableBuilder};
+    for block in blocks {
+        let title = block.get("title").and_then(Value::as_str).unwrap_or("");
+        let spec = block.get("spec").and_then(Value::as_str).unwrap_or("");
+        ui.strong(title);
+        ui.label(spec);
+        TableBuilder::new(ui)
+            .id_salt((salt, title))
+            .striped(true)
+            .resizable(true)
+            .column(Column::auto().at_least(140.0).at_most(260.0).clip(true).resizable(true)) // Desc
+            .column(Column::auto().at_least(55.0)) // Panel W
+            .column(Column::auto().at_least(55.0)) // Panel L
+            .column(Column::auto().at_least(55.0)) // Blank W
+            .column(Column::auto().at_least(55.0)) // Blank L
+            .column(Column::auto().at_least(35.0)) // Qty
+            .column(Column::auto().at_least(40.0)) // PPGI
+            .column(Column::auto().at_least(35.0)) // PLY
+            .column(Column::auto().at_least(40.0)) // Thk
+            .column(Column::auto().at_least(55.0)) // Area
+            .column(Column::auto().at_least(60.0)) // Chem Wt
+            .column(Column::remainder().at_least(70.0)) // Skin
+            .header(20.0, |mut header| {
+                for h in ["Desc", "Panel W", "Panel L", "Blank W", "Blank L", "Qty", "PPGI", "PLY", "Thk", "Area", "Chem Wt", "Skin"] {
+                    header.col(|ui| {
+                        ui.strong(h);
+                    });
+                }
+            })
+            .body(|mut body| {
+                let num = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).map(|n| format!("{n:.1}")).unwrap_or_default();
+                let int = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_default();
+                if let Some(rows) = block.get("rows").and_then(Value::as_array) {
+                    for row in rows {
+                        body.row(18.0, |mut r| {
+                            r.col(|ui| {
+                                ui.add(egui::Label::new(row.get("desc").and_then(Value::as_str).unwrap_or("")).truncate());
+                            });
+                            r.col(|ui| {
+                                ui.label(num(row, "panelW"));
+                            });
+                            r.col(|ui| {
+                                ui.label(num(row, "panelL"));
+                            });
+                            r.col(|ui| {
+                                ui.label(num(row, "blankW"));
+                            });
+                            r.col(|ui| {
+                                ui.label(num(row, "blankL"));
+                            });
+                            r.col(|ui| {
+                                ui.label(int(row, "panelQty"));
+                            });
+                            r.col(|ui| {
+                                ui.label(int(row, "ppgiQty"));
+                            });
+                            r.col(|ui| {
+                                ui.label(int(row, "plyQty"));
+                            });
+                            r.col(|ui| {
+                                ui.label(num(row, "thk"));
+                            });
+                            r.col(|ui| {
+                                ui.label(num(row, "areaSqmt"));
+                            });
+                            r.col(|ui| {
+                                ui.label(num(row, "chemWeight"));
+                            });
+                            r.col(|ui| {
+                                ui.label(row.get("skin").and_then(Value::as_str).unwrap_or(""));
+                            });
+                        });
+                    }
+                }
+            });
+        ui.add_space(6.0);
+    }
 }
 
 // ---------- Linetype Manager ----------

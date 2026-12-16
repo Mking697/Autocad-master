@@ -1,0 +1,478 @@
+//! Quick Room BOQ: a pure numeric calculator, matching how the owner's old standalone BOQ
+//! calculator worked — type a room's outer dimensions and wall/floor/module settings (plus any
+//! doors), and get the same PUF panel fabrication BOQ `boqpuf` produces for a real drawing, with
+//! no boundary polyline or meta attribute block needed. It builds a fully synthetic `RoomSpec`
+//! JSON (a rectangle, `[(0,0),(W,0),(W,L),(0,L)]`, the same known-good winding `boqpuf`'s own
+//! test fixture uses) and runs it through `boqpuf` via `app.run`, exactly like the `boq`/
+//! `boqpuf` dialogs' live preview + CSV/XLSX export pattern — this dialog never touches the
+//! drawing at all, so it works with nothing open.
+
+use egui::RichText;
+use serde_json::{Value, json};
+
+use crate::CadApp;
+
+const STATE_ID: &str = "quick_room_boq_state";
+const PATH_ID: &str = "quick_room_boq_export_path";
+const XLSX_ID: &str = "quick_room_boq_export_xlsx";
+const MSG_ID: &str = "quick_room_boq_export_msg";
+
+/// The outline's edge index for each wall, in the winding `boqpuf`'s fixture uses: edge 0 is
+/// point0→point1 ("South"), 1 is point1→point2 ("East"), 2 is point2→point3 ("North"), 3 is
+/// point3→point0 ("West").
+const WALLS: [&str; 4] = ["South (edge 0)", "East (edge 1)", "North (edge 2)", "West (edge 3)"];
+
+#[derive(Clone, Debug)]
+struct DoorRow {
+    /// Index into [`WALLS`] / the outline's edge index.
+    wall: usize,
+    label: String,
+    clear_w: f64,
+    clear_h: f64,
+    module_w: f64,
+}
+
+impl Default for DoorRow {
+    fn default() -> Self {
+        DoorRow { wall: 0, label: "Flush Door PP".into(), clear_w: 900.0, clear_h: 2000.0, module_w: 1180.0 }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FormState {
+    name: String,
+    w: f64,
+    l: f64,
+    h: f64,
+    wall_th: f64,
+    ceil_th: f64,
+    floor_panelised: bool,
+    floor_th: f64,
+    floor_module: f64,
+    module: f64,
+    corner_leg: f64,
+    min_panel_width: f64,
+    /// Kept as `f64` so the same `num_field` widget as every other dimension can edit it; rounded
+    /// and range-checked in [`build_room`].
+    max_split_pieces: f64,
+    density: f64,
+    doors: Vec<DoorRow>,
+}
+
+impl Default for FormState {
+    fn default() -> Self {
+        FormState {
+            name: "Freezer Room".into(),
+            w: 3050.0,
+            l: 4575.0,
+            h: 2590.0,
+            wall_th: 120.0,
+            ceil_th: 120.0,
+            floor_panelised: false,
+            floor_th: 120.0,
+            floor_module: 1180.0,
+            module: 1180.0,
+            corner_leg: 300.0,
+            min_panel_width: 150.0,
+            max_split_pieces: 2.0,
+            density: 40.0,
+            doors: Vec::new(),
+        }
+    }
+}
+
+/// `v` as a positive finite number, or a plain-language error naming the field — the guard
+/// between hostile numeric input (NaN, negative, zero) and the engine, which this calculator's
+/// every field needs since nothing here comes from the drawing.
+fn positive(v: f64, label: &str) -> Result<f64, String> {
+    if v.is_finite() && v > 0.0 { Ok(v) } else { Err(format!("{label} must be a positive number")) }
+}
+
+/// Builds the `room` RoomSpec JSON from the form, or a plain-language error if any field is
+/// missing, non-finite or out of range. Never calls into the engine itself: the caller only
+/// passes this on to `app.run` once it is `Ok`.
+fn build_room(st: &FormState) -> Result<Value, String> {
+    let w = positive(st.w, "Width (W)")?;
+    let l = positive(st.l, "Length (L)")?;
+    let h = positive(st.h, "Height (H)")?;
+    let wall_th = positive(st.wall_th, "Wall thickness")?;
+    let ceil_th = positive(st.ceil_th, "Ceiling thickness")?;
+    let module = positive(st.module, "Module")?;
+    let corner_leg = positive(st.corner_leg, "Corner leg")?;
+    let min_panel_width = positive(st.min_panel_width, "Minimum panel width")?;
+    let floor_th = positive(st.floor_th, "Floor thickness")?;
+    if !st.max_split_pieces.is_finite() || st.max_split_pieces < 1.0 || st.max_split_pieces.fract() != 0.0 {
+        return Err("Max split pieces must be a whole number of at least 1".into());
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let max_split_pieces = st.max_split_pieces as u64;
+
+    let floor = if st.floor_panelised {
+        let floor_module = positive(st.floor_module, "Floor module")?;
+        json!({"fitted": true, "kind": "panelised", "th": floor_th, "module": floor_module})
+    } else {
+        json!({"fitted": true, "kind": "pufSlab", "th": floor_th})
+    };
+
+    let mut edges = serde_json::Map::new();
+    let mut used_walls = std::collections::HashSet::new();
+    for (i, d) in st.doors.iter().enumerate() {
+        if d.wall >= WALLS.len() {
+            return Err(format!("Door {}: wall selection is invalid", i + 1));
+        }
+        if !used_walls.insert(d.wall) {
+            return Err(format!("Door {}: {} already has a door on it — only one door per wall", i + 1, WALLS[d.wall]));
+        }
+        let label = if d.label.trim().is_empty() { "Flush Door PP".to_string() } else { d.label.trim().to_string() };
+        let clear_w = positive(d.clear_w, &format!("Door {}'s clear width", i + 1))?;
+        let clear_h = positive(d.clear_h, &format!("Door {}'s clear height", i + 1))?;
+        let module_w = positive(d.module_w, &format!("Door {}'s module width", i + 1))?;
+        edges.insert(d.wall.to_string(), json!({"door": {"label": label, "clearW": clear_w, "clearH": clear_h, "moduleW": module_w}}));
+    }
+
+    let name = if st.name.trim().is_empty() { "Room".to_string() } else { st.name.trim().to_string() };
+    Ok(json!({
+        "name": name,
+        "ext": {"w": w, "l": l, "h": h},
+        "wallTh": wall_th,
+        "ceilTh": ceil_th,
+        "module": module,
+        "cornerLeg": corner_leg,
+        "minPanelWidth": min_panel_width,
+        "maxSplitPieces": max_split_pieces,
+        "floor": floor,
+        "outline": {
+            "points": [[0.0, 0.0], [w, 0.0], [w, l], [0.0, l]],
+            "edges": edges,
+        },
+    }))
+}
+
+/// The full `boqpuf` parameters (`room` + `density`), or the same error [`build_room`] would
+/// give, plus a density check of its own.
+fn build_params(st: &FormState) -> Result<Value, String> {
+    let room = build_room(st)?;
+    let density = positive(st.density, "Density")?;
+    Ok(json!({"room": room, "density": density}))
+}
+
+/// Show the Quick Room BOQ dialog. Returns `None` always, same reasoning as `boq`/`boqpuf`:
+/// every interaction runs `boqpuf` itself through `app.run`.
+pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::Action {
+    let mut st = super::temp::<FormState>(ctx, STATE_ID).unwrap_or_default();
+    let mut path = super::temp::<String>(ctx, PATH_ID).unwrap_or_else(|| "quick_room_boq.csv".to_string());
+    let mut xlsx = super::temp::<bool>(ctx, XLSX_ID).unwrap_or(false);
+    let mut msg = super::temp::<String>(ctx, MSG_ID);
+
+    egui::Window::new("Quick Room BOQ").open(open).collapsible(false).resizable(true).default_width(700.0).default_height(680.0).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Room name");
+            ui.text_edit_singleline(&mut st.name);
+        });
+        egui::Grid::new("quick_room_boq_dims").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
+            let l = ui.label("Width W (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_w", st.w, Some(l.id)) {
+                st.w = v;
+            }
+            ui.end_row();
+            let l = ui.label("Length L (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_l", st.l, Some(l.id)) {
+                st.l = v;
+            }
+            ui.end_row();
+            let l = ui.label("Height H (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_h", st.h, Some(l.id)) {
+                st.h = v;
+            }
+            ui.end_row();
+            let l = ui.label("Wall thickness (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_wallth", st.wall_th, Some(l.id)) {
+                st.wall_th = v;
+            }
+            ui.end_row();
+            let l = ui.label("Ceiling thickness (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_ceilth", st.ceil_th, Some(l.id)) {
+                st.ceil_th = v;
+            }
+            ui.end_row();
+            let l = ui.label("Module / panel width (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_module", st.module, Some(l.id)) {
+                st.module = v;
+            }
+            ui.end_row();
+            let l = ui.label("Corner leg (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_cornerleg", st.corner_leg, Some(l.id)) {
+                st.corner_leg = v;
+            }
+            ui.end_row();
+            let l = ui.label("Min panel width (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_minpanel", st.min_panel_width, Some(l.id)) {
+                st.min_panel_width = v;
+            }
+            ui.end_row();
+            let l = ui.label("Max split pieces");
+            if let Some(v) = super::num_field(ui, "qrb_maxsplit", st.max_split_pieces, Some(l.id)) {
+                st.max_split_pieces = v;
+            }
+            ui.end_row();
+            let l = ui.label("Density (kg/m³)");
+            if let Some(v) = super::num_field(ui, "qrb_density", st.density, Some(l.id)) {
+                st.density = v;
+            }
+            ui.end_row();
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Floor:");
+            ui.selectable_value(&mut st.floor_panelised, false, "PUF Slab");
+            ui.selectable_value(&mut st.floor_panelised, true, "Panelised");
+        });
+        egui::Grid::new("quick_room_boq_floor").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
+            let l = ui.label("Floor thickness (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_floorth", st.floor_th, Some(l.id)) {
+                st.floor_th = v;
+            }
+            ui.end_row();
+            if st.floor_panelised {
+                let l = ui.label("Floor module (mm)");
+                if let Some(v) = super::num_field(ui, "qrb_floormodule", st.floor_module, Some(l.id)) {
+                    st.floor_module = v;
+                }
+                ui.end_row();
+            }
+        });
+        ui.separator();
+        ui.label(RichText::new("Doors").strong());
+        let mut remove_at = None;
+        for (i, d) in st.doors.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt(("qrb_door_wall", i)).selected_text(WALLS[d.wall.min(WALLS.len() - 1)]).show_ui(ui, |ui| {
+                        for (wi, name) in WALLS.iter().enumerate() {
+                            if ui.selectable_label(d.wall == wi, *name).clicked() {
+                                d.wall = wi;
+                            }
+                        }
+                    });
+                    ui.add(egui::TextEdit::singleline(&mut d.label).desired_width(140.0).hint_text("Label"));
+                    let l = ui.label("Clear W");
+                    if let Some(v) = super::num_field(ui, ("qrb_door_cw", i), d.clear_w, Some(l.id)) {
+                        d.clear_w = v;
+                    }
+                    let l = ui.label("Clear H");
+                    if let Some(v) = super::num_field(ui, ("qrb_door_ch", i), d.clear_h, Some(l.id)) {
+                        d.clear_h = v;
+                    }
+                    let l = ui.label("Module W");
+                    if let Some(v) = super::num_field(ui, ("qrb_door_mw", i), d.module_w, Some(l.id)) {
+                        d.module_w = v;
+                    }
+                    if ui.small_button("✕").on_hover_text("Remove this door").clicked() {
+                        remove_at = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove_at {
+            st.doors.remove(i);
+        }
+        if ui.button("+ Add door").clicked() {
+            st.doors.push(DoorRow::default());
+        }
+        ui.separator();
+
+        match build_params(&st) {
+            Err(e) => {
+                ui.label(RichText::new(e).color(egui::Color32::from_rgb(200, 60, 60)));
+            }
+            Ok(params) => match app.run("boqpuf", params.clone()) {
+                Err(e) => {
+                    ui.label(RichText::new(e.as_str()).color(egui::Color32::from_rgb(200, 60, 60)));
+                }
+                Ok(r) => {
+                    if let Some(m) = r.get("message").and_then(Value::as_str) {
+                        ui.label(m);
+                    }
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        if let Some(blocks) = r.get("blocks").and_then(Value::as_array) {
+                            super::render_boq_blocks(ui, "quick_room_boq_table", blocks);
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Export to:");
+                        ui.text_edit_singleline(&mut path);
+                        ui.radio_value(&mut xlsx, false, "CSV");
+                        ui.radio_value(&mut xlsx, true, "Excel (.xlsx)");
+                        if ui.button("Export").clicked() {
+                            let field = if xlsx { "exportXlsx" } else { "exportCsv" };
+                            let mut export_params = params.clone();
+                            export_params[field] = json!(path.clone());
+                            msg = Some(match app.run("boqpuf", export_params) {
+                                Ok(_) => format!("Exported to {path}"),
+                                Err(e) => format!("Export failed: {e}"),
+                            });
+                        }
+                    });
+                    if let Some(m) = &msg {
+                        let failed = m.starts_with("Export failed");
+                        let text = if failed { RichText::new(m).color(egui::Color32::from_rgb(200, 60, 60)) } else { RichText::new(m) };
+                        ui.label(text);
+                    }
+                }
+            },
+        }
+    });
+
+    super::set_temp(ctx, STATE_ID, st);
+    super::set_temp(ctx, PATH_ID, path);
+    super::set_temp(ctx, XLSX_ID, xlsx);
+    if let Some(m) = msg {
+        super::set_temp(ctx, MSG_ID, m);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Harness {
+        app: CadApp,
+    }
+
+    fn harness() -> Harness {
+        Harness { app: CadApp::new(cadcraft_engine::Session::new(), crate::Services::default()) }
+    }
+
+    fn valid_form() -> FormState {
+        FormState {
+            doors: vec![
+                DoorRow { wall: 0, label: "Flush Door PP".into(), clear_w: 900.0, clear_h: 2000.0, module_w: 1180.0 },
+                DoorRow { wall: 2, label: "Service Door".into(), clear_w: 800.0, clear_h: 1900.0, module_w: 1030.0 },
+            ],
+            ..FormState::default()
+        }
+    }
+
+    #[test]
+    fn build_room_from_plausible_fields_runs_through_boqpuf_with_rows() {
+        let mut h = harness();
+        let st = valid_form();
+        let room = build_room(&st).expect("valid form builds a room");
+        let res = h.app.run("boqpuf", json!({"room": room}));
+        assert!(res.is_ok(), "{res:?}");
+        let r = res.unwrap();
+        let blocks = r["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        let rows = blocks[0]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "expected floor/ceiling/wall rows, got none: {r}");
+        let descs: Vec<&str> = rows.iter().filter_map(|row| row.get("desc").and_then(Value::as_str)).collect();
+        assert!(descs.iter().any(|d| d.to_lowercase().contains("floor")), "{descs:?}");
+        assert!(descs.iter().any(|d| d.to_lowercase().contains("roof") || d.to_lowercase().contains("ceil")), "{descs:?}");
+    }
+
+    #[test]
+    fn each_door_lands_on_the_wall_the_user_picked() {
+        let st = valid_form();
+        let room = build_room(&st).unwrap();
+        let edges = room["outline"]["edges"].as_object().expect("edges object");
+        for d in &st.doors {
+            let edge = edges.get(&d.wall.to_string()).unwrap_or_else(|| panic!("no edge entry for wall index {}", d.wall));
+            assert!(edge.get("door").is_some(), "wall {} should carry a door: {edge}", d.wall);
+            assert_eq!(edge["door"]["label"], json!(d.label));
+        }
+        // No door landed on a wall that wasn't picked.
+        for i in 0..WALLS.len() {
+            if !st.doors.iter().any(|d| d.wall == i) {
+                assert!(edges.get(&i.to_string()).is_none(), "wall {i} should have no door");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_width_is_rejected_without_ever_reaching_the_engine() {
+        let mut st = valid_form();
+        st.w = 0.0;
+        assert!(build_room(&st).is_err());
+    }
+
+    #[test]
+    fn nan_height_is_rejected_without_ever_reaching_the_engine() {
+        let mut st = valid_form();
+        st.h = f64::NAN;
+        assert!(build_room(&st).is_err());
+    }
+
+    #[test]
+    fn negative_module_is_rejected() {
+        let mut st = valid_form();
+        st.module = -5.0;
+        assert!(build_room(&st).is_err());
+    }
+
+    #[test]
+    fn non_integer_or_zero_max_split_pieces_is_rejected() {
+        let mut st = valid_form();
+        st.max_split_pieces = 0.0;
+        assert!(build_room(&st).is_err());
+        st.max_split_pieces = 1.5;
+        assert!(build_room(&st).is_err());
+        st.max_split_pieces = 3.0;
+        assert!(build_room(&st).is_ok());
+    }
+
+    #[test]
+    fn two_doors_claiming_the_same_wall_is_rejected_not_silently_overwritten() {
+        let mut st = valid_form();
+        st.doors.push(DoorRow { wall: 0, ..DoorRow::default() });
+        assert!(build_room(&st).is_err());
+    }
+
+    #[test]
+    fn panelised_floor_without_a_module_is_rejected() {
+        let mut st = valid_form();
+        st.floor_panelised = true;
+        st.floor_module = 0.0;
+        assert!(build_room(&st).is_err());
+        st.floor_module = 1180.0;
+        assert!(build_room(&st).is_ok());
+    }
+
+    #[test]
+    fn default_form_has_no_doors_and_builds_a_valid_room() {
+        let st = FormState::default();
+        let room = build_room(&st).expect("default form is valid");
+        assert_eq!(room["outline"]["edges"].as_object().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn opening_the_dialog_shows_a_live_preview_without_erroring() {
+        // Session::new() already starts with a fresh drawing, but this dialog never reads it —
+        // unlike `boqpuf`'s selection-driven dialog it needs no boundary/meta entities at all.
+        let mut h = harness();
+        let ctx = egui::Context::default();
+        let mut open = true;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            dialog(&mut h.app, ui.ctx(), &mut open);
+        })
+        .drop_without_applying_deltas();
+        assert!(open, "the dialog stays open on a normal preview pass");
+    }
+
+    #[test]
+    fn export_button_equivalent_writes_a_real_file_and_reports_success() {
+        let mut h = harness();
+        let st = valid_form();
+        let params = build_params(&st).unwrap();
+        let dir = std::env::temp_dir().join(format!("cadcraft-quick-room-boq-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("quick_room_boq.csv");
+        let mut export_params = params;
+        export_params["exportCsv"] = json!(path.to_str().unwrap());
+        let res = h.app.run("boqpuf", export_params);
+        assert!(res.is_ok(), "{res:?}");
+        assert!(path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

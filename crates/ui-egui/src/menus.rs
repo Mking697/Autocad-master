@@ -79,6 +79,7 @@ pub const UI_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     ("ui.cmdline.clear", "Clear Command History", &[], None),
     ("ui.dialog.language", "Interface Language", &["Edit", "Interface Language"], None),
     ("ui.groupmgr", "Object Grouping...", &["Tools", "Object Grouping..."], None),
+    ("ui.quickroomboq", "Quick Room BOQ...", &["Tools", "Quick Room BOQ..."], None),
     ("ui.language", "Language", &[], None),
     ("ui.noop", "", &[], None),
     ("ui.quit", "Quit CADCraft", &[], Some("Cmd+Q")),
