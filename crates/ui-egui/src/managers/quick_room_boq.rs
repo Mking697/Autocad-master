@@ -64,11 +64,23 @@ struct DoorRow {
     clear_h: f64,
     module_w: f64,
     skin: SkinField,
+    /// This door sits on a wall shared with another room, so it gets pulled out of this room's
+    /// own BOQ block into a job-wide "Shared Doors" block instead — see `DoorSpec::standalone`'s
+    /// doc comment in the engine. Only matters when this room is part of a multi-room job.
+    standalone: bool,
 }
 
 impl Default for DoorRow {
     fn default() -> Self {
-        DoorRow { wall: 0, label: "Flush Door PP".into(), clear_w: 900.0, clear_h: 2000.0, module_w: 1180.0, skin: SkinField::default() }
+        DoorRow {
+            wall: 0,
+            label: "Flush Door PP".into(),
+            clear_w: 900.0,
+            clear_h: 2000.0,
+            module_w: 1180.0,
+            skin: SkinField::default(),
+            standalone: false,
+        }
     }
 }
 
@@ -223,7 +235,7 @@ fn build_room(st: &FormState) -> Result<Value, String> {
         let door_skin = d.skin.to_json(&format!("Door {}'s skin thickness", i + 1))?;
         edges.insert(
             d.wall.to_string(),
-            json!({"door": {"label": label, "clearW": clear_w, "clearH": clear_h, "moduleW": module_w, "skin": door_skin}}),
+            json!({"door": {"label": label, "clearW": clear_w, "clearH": clear_h, "moduleW": module_w, "skin": door_skin, "standalone": d.standalone}}),
         );
     }
 
@@ -377,7 +389,12 @@ fn room_form(ui: &mut egui::Ui, st: &mut FormState) {
                     remove_at = Some(i);
                 }
             });
-            skin_row(ui, ("qrb_door_skin", i), "Door skin", &mut d.skin);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut d.standalone, "Standalone (shared wall)").on_hover_text(
+                    "This door is on a wall shared with another room — give it its own 'Shared Doors' block instead of counting it in this room's",
+                );
+                skin_row(ui, ("qrb_door_skin", i), "Door skin", &mut d.skin);
+            });
         });
     }
     if let Some(i) = remove_at {
@@ -717,6 +734,31 @@ mod tests {
         assert_eq!(blocks.len(), 1, "both rooms share a group, so they combine: {blocks:?}");
         let title = blocks[0]["title"].as_str().unwrap_or_default();
         assert!(title.contains("Freezer Room") && title.contains("Ante Room"), "{title}");
+    }
+
+    #[test]
+    fn a_standalone_door_lands_in_its_own_shared_doors_block_not_its_room_s() {
+        let mut h = harness();
+        let mut ds = valid_dialog();
+        ds.rooms[0].doors.truncate(1); // the engine's door assembly only models one door per room
+        ds.rooms[0].doors[0].standalone = true;
+        let mut second = valid_form();
+        second.name = "Ante Room".into();
+        second.wall_th = 60.0;
+        second.doors.clear();
+        ds.rooms.push(second);
+        let params = build_job(&ds).unwrap();
+        let r = h.app.run("boqpuf", params).unwrap();
+        let blocks = r["blocks"].as_array().unwrap();
+        let titles: Vec<&str> = blocks.iter().filter_map(|b| b["title"].as_str()).collect();
+        assert!(titles.contains(&"Shared Doors"), "{titles:?}");
+        assert_eq!(blocks.len(), 3, "Freezer Room + Ante Room + Shared Doors: {blocks:?}");
+        let doors_block = blocks.iter().find(|b| b["title"] == "Shared Doors").unwrap();
+        let rows = doors_block["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["desc"] == "Inner Sheet"), "{rows:?}");
+        // The door moved out of the Freezer room's own block entirely.
+        let freezer_block = blocks.iter().find(|b| b["title"].as_str().unwrap_or_default().contains("Freezer Room")).unwrap();
+        assert!(!freezer_block["rows"].as_array().unwrap().iter().any(|r| r["desc"] == "Inner Sheet"), "{freezer_block}");
     }
 
     #[test]

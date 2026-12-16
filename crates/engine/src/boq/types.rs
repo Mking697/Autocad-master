@@ -130,6 +130,12 @@ pub struct DoorSpec {
     pub chq_height: Option<Mm>,
     pub lift_above_floor: Option<Mm>,
     pub lift_above_ground: Option<Mm>,
+    /// This door sits on a wall shared between two rooms, so it belongs to neither room's own
+    /// block — `build_job` pulls it (and its door-top panel, if the wall is tall enough for one)
+    /// out into a separate "Shared Doors" block covering the whole job instead. A single room's
+    /// own `build_room_block` call still includes it there (nothing to pull it out *into*
+    /// without the job context), so this only changes anything when run through `build_job`.
+    pub standalone: bool,
 }
 
 impl Default for DoorSpec {
@@ -150,6 +156,7 @@ impl Default for DoorSpec {
             chq_height: None,
             lift_above_floor: None,
             lift_above_ground: None,
+            standalone: false,
         }
     }
 }

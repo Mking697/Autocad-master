@@ -88,6 +88,15 @@ fn tally_walls(room: &RoomSpec, layout: &RoomLayout, room_skin: &SkinPair, butt_
 /// Build one room's BOQ block. Errors on any geometry/split problem [`layout_room`] finds, or a
 /// missing door blank preset for the room's wall thickness.
 pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String> {
+    build_room_block_and_standalone_door(room, density).map(|(block, _)| block)
+}
+
+/// `build_room_block`'s real implementation: also returns the door-top + door-assembly rows
+/// separately when the room's one door is marked [`DoorSpec::standalone`], instead of folding
+/// them into the room's own `rows`/`totals` — `build_job` moves those into a job-wide "Shared
+/// Doors" block instead of the room that happens to own the wall. A non-standalone door (or no
+/// door at all) returns an empty second element and behaves exactly as before this existed.
+fn build_room_block_and_standalone_door(room: &RoomSpec, density: Mm) -> Result<(BoqBlock, Vec<BoqRow>), String> {
     let layout = layout_room(room)?;
     let mut rows: Vec<BoqRow> = Vec::new();
     let h = room.ext.h;
@@ -268,10 +277,41 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
         });
     }
 
+    // ---- door top + door assembly --------------------------------------------
+    let is_standalone = room.walls.iter().find_map(|w| w.door.as_ref()).is_some_and(|d| d.standalone);
+    let door_rows = door_and_door_top_rows(room, &layout, &rs, l_cut, h, density)?;
+    let mut standalone_rows = Vec::new();
+    if is_standalone {
+        standalone_rows = door_rows;
+    } else {
+        rows.extend(door_rows);
+    }
+
+    let totals = totals_of(&rows);
+
+    let block = BoqBlock {
+        title: format!("{}mm ({})", room.wall_th, room.name),
+        spec: format!("SPECIFICATION: {} X {} X {} MM (EXT.)", room.ext.w, room.ext.l, room.ext.h),
+        rows,
+        totals,
+    };
+    Ok((block, standalone_rows))
+}
+
+/// The door-top panel (if the wall is tall enough for one, [`has_door_top`]) and door-assembly
+/// rows for `room`'s one door (the first found across its walls, matching the engine's existing
+/// one-door-per-room rule) — `Ok(vec![])` if it has none. Shared by a room's own block (when the
+/// door is not [`DoorSpec::standalone`]) and `build_job`'s job-wide "Shared Doors" block (when it
+/// is), so the two paths can never compute a door's blanks differently.
+fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l_cut: bool, h: Mm, density: Mm) -> Result<Vec<BoqRow>, String> {
+    let lbl = room.labels.clone().unwrap_or_else(default_labels);
+    let blank = |w: Mm| w + DEFAULT_BLANK_ALLOWANCE;
+    let mut rows = Vec::new();
+
     // ---- door top ----------------------------------------------------------
     if let Some(door_top) = &layout.door_top {
         let (w, l) = (door_top.w, door_top.l);
-        let top_skin = room.walls.iter().find(|w| w.door.is_some()).map(|w| skin_of(w.skin.as_ref(), &rs)).unwrap_or_else(|| rs.clone());
+        let top_skin = room.walls.iter().find(|w| w.door.is_some()).map(|w| skin_of(w.skin.as_ref(), rs)).unwrap_or_else(|| rs.clone());
         let a = area(w, l, 1);
         rows.push(BoqRow {
             desc: lbl.door_top_outer.clone(),
@@ -308,7 +348,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
         let wall_th_key = room.wall_th.round() as i64;
         let off =
             door_blank_offsets(wall_th_key).ok_or_else(|| format!("No door blank preset for {wall_th_key}mm — add it to DOOR_BLANK_OFFSETS."))?;
-        let door_skin = skin_of(door.skin.as_ref(), &rs);
+        let door_skin = skin_of(door.skin.as_ref(), rs);
         let door_h = if layout.door_top.is_some() { door.clear_h } else { h };
         let a = area(door.module_w, door_h, 1);
         rows.push(BoqRow {
@@ -369,14 +409,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
         });
     }
 
-    let totals = totals_of(&rows);
-
-    Ok(BoqBlock {
-        title: format!("{}mm ({})", room.wall_th, room.name),
-        spec: format!("SPECIFICATION: {} X {} X {} MM (EXT.)", room.ext.w, room.ext.l, room.ext.h),
-        rows,
-        totals,
-    })
+    Ok(rows)
 }
 
 /// The simple per-column sum every block's totals already are — shared by a single room's own
@@ -398,31 +431,37 @@ fn totals_of(rows: &[BoqRow]) -> BoqTotals {
 /// the panels, the other room's matching edge prints none), so combining is purely a
 /// presentation step, not a geometry recomputation. A group used by only one room (or no group
 /// at all) still gets its own ordinary single-room block, same as before this existed.
+///
+/// A door marked [`DoorSpec::standalone`] never lands in any room's own block (grouped or not):
+/// its door-top + door-assembly rows are collected across every room in the job into one trailing
+/// "Shared Doors" block, appended last, present only when at least one door opted in.
 pub fn build_job(job: &JobSpec) -> Result<Vec<BoqBlock>, String> {
-    let per_room: Vec<(Option<String>, BoqBlock)> = job
+    let per_room: Vec<(Option<String>, BoqBlock, Vec<BoqRow>)> = job
         .rooms
         .iter()
         .map(|r| {
-            let block = build_room_block(r, job.density)?;
+            let (block, standalone_doors) = build_room_block_and_standalone_door(r, job.density)?;
             let group = r.boq_group.as_ref().map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
-            Ok((group, block))
+            Ok((group, block, standalone_doors))
         })
         .collect::<Result<_, String>>()?;
 
     let mut group_size: BTreeMap<&str, usize> = BTreeMap::new();
-    for (group, _) in &per_room {
+    for (group, _, _) in &per_room {
         if let Some(g) = group {
             *group_size.entry(g.as_str()).or_insert(0) += 1;
         }
     }
 
-    let mut out = Vec::with_capacity(per_room.len());
+    let mut out = Vec::with_capacity(per_room.len() + 1);
     let mut emitted_group: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for (group, block) in &per_room {
+    let mut standalone_doors: Vec<BoqRow> = Vec::new();
+    for (group, block, doors) in &per_room {
+        standalone_doors.extend(doors.iter().cloned());
         match group {
             Some(g) if group_size.get(g.as_str()).copied().unwrap_or(0) >= 2 => {
                 if emitted_group.insert(g.clone()) {
-                    let members: Vec<&BoqBlock> = per_room.iter().filter(|(gg, _)| gg.as_deref() == Some(g.as_str())).map(|(_, b)| b).collect();
+                    let members: Vec<&BoqBlock> = per_room.iter().filter(|(gg, _, _)| gg.as_deref() == Some(g.as_str())).map(|(_, b, _)| b).collect();
                     let mut rows = Vec::new();
                     let mut names = Vec::new();
                     for b in &members {
@@ -441,6 +480,17 @@ pub fn build_job(job: &JobSpec) -> Result<Vec<BoqBlock>, String> {
             }
             _ => out.push(block.clone()),
         }
+    }
+    if !standalone_doors.is_empty() {
+        // Each door contributes exactly one "Inner Sheet" row (door-top rows don't), so that's
+        // the real door count for the spec line.
+        let door_count = standalone_doors.iter().filter(|r| r.desc == "Inner Sheet").count().max(1);
+        out.push(BoqBlock {
+            title: "Shared Doors".into(),
+            spec: format!("{door_count} door(s) on walls shared between rooms"),
+            totals: totals_of(&standalone_doors),
+            rows: standalone_doors,
+        });
     }
     Ok(out)
 }

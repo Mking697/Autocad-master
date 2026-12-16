@@ -189,4 +189,40 @@ mod verify {
         let blocks = build_job(&job).expect("builds");
         assert_eq!(blocks.len(), 2, "a group with only one member is just that room's own block");
     }
+
+    #[test]
+    fn a_non_standalone_door_builds_exactly_as_before_no_shared_doors_block() {
+        let job = JobSpec { job_no: "HI-15191".into(), density: 40.0, rooms: vec![freezer_room(), ante_room()] };
+        let blocks = build_job(&job).expect("builds");
+        assert!(!blocks.iter().any(|b| b.title == "Shared Doors"), "{blocks:?}");
+        assert_eq!(blocks[0].totals.panel_qty, 23); // unchanged from hi_15191_freezer_room_matches...
+    }
+
+    #[test]
+    fn a_standalone_door_moves_out_of_its_room_into_its_own_shared_doors_block() {
+        let mut freezer = freezer_room();
+        // The freezer's door (edge "N") sits on a wall shared with another, unmodelled room —
+        // mark it standalone so it gets its own block instead of inflating the freezer's own.
+        for w in &mut freezer.walls {
+            if let Some(d) = &mut w.door {
+                d.standalone = true;
+            }
+        }
+        let job = JobSpec { job_no: "HI-15191".into(), density: 40.0, rooms: vec![freezer, ante_room()] };
+        let blocks = build_job(&job).expect("builds");
+        assert_eq!(blocks.len(), 3, "freezer + ante + Shared Doors: {blocks:?}");
+        let freezer_block = &blocks[0];
+        let ante_block = &blocks[1];
+        let doors_block = blocks.iter().find(|b| b.title == "Shared Doors").expect("a Shared Doors block exists");
+
+        // Nothing lost or double-counted: the door's own room drops exactly what the new block
+        // gained (ante room, which never had this door, is untouched either way).
+        assert_eq!(freezer_block.totals.panel_qty + doors_block.totals.panel_qty, 23);
+        assert_eq!(freezer_block.totals.ppgi_qty + doors_block.totals.ppgi_qty, 46);
+        assert_eq!(ante_block.totals.panel_qty, 12);
+
+        assert!(doors_block.rows.iter().any(|r| r.desc == "Inner Sheet"), "{:?}", doors_block.rows);
+        assert!(!freezer_block.rows.iter().any(|r| r.desc == "Inner Sheet"), "{:?}", freezer_block.rows);
+        assert_eq!(doors_block.spec, "1 door(s) on walls shared between rooms");
+    }
 }

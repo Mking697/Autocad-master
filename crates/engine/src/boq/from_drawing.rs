@@ -233,6 +233,7 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
             chq_height: opt_num_attrib(de, "CHQHEIGHT"),
             lift_above_floor: opt_num_attrib(de, "LIFTABOVEFLOOR"),
             lift_above_ground: opt_num_attrib(de, "LIFTABOVEGROUND"),
+            standalone: false,
         };
         edges.entry(best_i).or_default().door = Some(door);
     }
