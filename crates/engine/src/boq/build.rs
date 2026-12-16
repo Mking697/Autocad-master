@@ -369,13 +369,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
         });
     }
 
-    let totals = rows.iter().fold(BoqTotals::default(), |t, r| BoqTotals {
-        panel_qty: t.panel_qty + r.panel_qty.unwrap_or(0),
-        ppgi_qty: t.ppgi_qty + r.ppgi_qty.unwrap_or(0),
-        ply_qty: t.ply_qty + r.ply_qty.unwrap_or(0),
-        chem_weight: t.chem_weight + r.chem_weight,
-        area_sqmt: t.area_sqmt + r.area_sqmt,
-    });
+    let totals = totals_of(&rows);
 
     Ok(BoqBlock {
         title: format!("{}mm ({})", room.wall_th, room.name),
@@ -385,6 +379,68 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
     })
 }
 
+/// The simple per-column sum every block's totals already are — shared by a single room's own
+/// block and a combined group's merged rows.
+fn totals_of(rows: &[BoqRow]) -> BoqTotals {
+    rows.iter().fold(BoqTotals::default(), |t, r| BoqTotals {
+        panel_qty: t.panel_qty + r.panel_qty.unwrap_or(0),
+        ppgi_qty: t.ppgi_qty + r.ppgi_qty.unwrap_or(0),
+        ply_qty: t.ply_qty + r.ply_qty.unwrap_or(0),
+        chem_weight: t.chem_weight + r.chem_weight,
+        area_sqmt: t.area_sqmt + r.area_sqmt,
+    })
+}
+
+/// Every room's own BOQ block, except rooms sharing a non-empty [`RoomSpec::boq_group`] (two or
+/// more of them) combine into one printed block instead — one title, one totals row, every
+/// member's rows concatenated in room order. Shared-wall panels are never double-counted here:
+/// that is already handled per room by [`EdgeOverride::shared`] (the owning room's wall prints
+/// the panels, the other room's matching edge prints none), so combining is purely a
+/// presentation step, not a geometry recomputation. A group used by only one room (or no group
+/// at all) still gets its own ordinary single-room block, same as before this existed.
 pub fn build_job(job: &JobSpec) -> Result<Vec<BoqBlock>, String> {
-    job.rooms.iter().map(|r| build_room_block(r, job.density)).collect()
+    let per_room: Vec<(Option<String>, BoqBlock)> = job
+        .rooms
+        .iter()
+        .map(|r| {
+            let block = build_room_block(r, job.density)?;
+            let group = r.boq_group.as_ref().map(|g| g.trim().to_string()).filter(|g| !g.is_empty());
+            Ok((group, block))
+        })
+        .collect::<Result<_, String>>()?;
+
+    let mut group_size: BTreeMap<&str, usize> = BTreeMap::new();
+    for (group, _) in &per_room {
+        if let Some(g) = group {
+            *group_size.entry(g.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(per_room.len());
+    let mut emitted_group: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (group, block) in &per_room {
+        match group {
+            Some(g) if group_size.get(g.as_str()).copied().unwrap_or(0) >= 2 => {
+                if emitted_group.insert(g.clone()) {
+                    let members: Vec<&BoqBlock> = per_room.iter().filter(|(gg, _)| gg.as_deref() == Some(g.as_str())).map(|(_, b)| b).collect();
+                    let mut rows = Vec::new();
+                    let mut names = Vec::new();
+                    for b in &members {
+                        rows.extend(b.rows.clone());
+                        names.push(b.title.clone());
+                    }
+                    let totals = totals_of(&rows);
+                    out.push(BoqBlock {
+                        title: format!("Combined ({g}): {}", names.join(" + ")),
+                        spec: format!("{} rooms combined under BOQ group \"{g}\"", members.len()),
+                        rows,
+                        totals,
+                    });
+                }
+                // else: a later member of an already-emitted group — nothing more to push.
+            }
+            _ => out.push(block.clone()),
+        }
+    }
+    Ok(out)
 }

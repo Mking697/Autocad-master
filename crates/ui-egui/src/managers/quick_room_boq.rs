@@ -101,6 +101,10 @@ struct FormState {
     /// unset and blank before `FloorSpec` even had the field (see RoomLabels.floor's own history).
     floor_skin: SkinField,
     doors: Vec<DoorRow>,
+    /// Rooms sharing a non-empty group combine into one printed BOQ block (one title, one
+    /// totals row) instead of each getting its own — see `build_job`'s doc comment. Blank means
+    /// "its own block", the default for every room until the user opts in.
+    boq_group: String,
 }
 
 impl Default for FormState {
@@ -123,6 +127,7 @@ impl Default for FormState {
             ceil_skin: SkinField::default(),
             floor_skin: SkinField::default(),
             doors: Vec::new(),
+            boq_group: String::new(),
         }
     }
 }
@@ -235,6 +240,7 @@ fn build_room(st: &FormState) -> Result<Value, String> {
         "skin": wall_skin,
         "ceiling": {"skin": ceil_skin},
         "floor": floor,
+        "boqGroup": if st.boq_group.trim().is_empty() { Value::Null } else { json!(st.boq_group.trim()) },
         "outline": {
             "points": [[0.0, 0.0], [w, 0.0], [w, l], [0.0, l]],
             "edges": edges,
@@ -267,6 +273,8 @@ fn room_form(ui: &mut egui::Ui, st: &mut FormState) {
     ui.horizontal(|ui| {
         ui.label("Room name");
         ui.text_edit_singleline(&mut st.name);
+        ui.label("BOQ group (optional — rooms sharing one combine into one block)");
+        ui.add(egui::TextEdit::singleline(&mut st.boq_group).desired_width(100.0).hint_text("none"));
     });
     egui::Grid::new("quick_room_boq_dims").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
         let l = ui.label("Width W (mm)");
@@ -689,6 +697,25 @@ mod tests {
         let titles: Vec<&str> = blocks.iter().filter_map(|b| b["title"].as_str()).collect();
         assert!(titles.iter().any(|t| t.contains("Freezer Room")), "{titles:?}");
         assert!(titles.iter().any(|t| t.contains("Ante Room")), "{titles:?}");
+    }
+
+    #[test]
+    fn two_rooms_sharing_a_boq_group_combine_into_one_block() {
+        let mut h = harness();
+        let mut ds = valid_dialog();
+        ds.rooms[0].boq_group = "HI-15191".into();
+        let mut second = valid_form();
+        second.name = "Ante Room".into();
+        second.wall_th = 60.0;
+        second.doors.clear();
+        second.boq_group = "HI-15191".into();
+        ds.rooms.push(second);
+        let params = build_job(&ds).unwrap();
+        let r = h.app.run("boqpuf", params).unwrap();
+        let blocks = r["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "both rooms share a group, so they combine: {blocks:?}");
+        let title = blocks[0]["title"].as_str().unwrap_or_default();
+        assert!(title.contains("Freezer Room") && title.contains("Ante Room"), "{title}");
     }
 
     #[test]

@@ -153,4 +153,40 @@ mod verify {
         room.wall_th = 77.0; // no DOOR_BLANK_OFFSETS entry at 77mm
         assert!(build_room_block(&room, 40.0).is_err());
     }
+
+    #[test]
+    fn a_job_of_two_rooms_sharing_a_boq_group_combines_into_one_block_not_two() {
+        let mut freezer = freezer_room();
+        let mut ante = ante_room();
+        freezer.boq_group = Some("HI-15191".into());
+        ante.boq_group = Some("HI-15191".into());
+        let job = JobSpec { job_no: "HI-15191".into(), density: 40.0, rooms: vec![freezer, ante] };
+        let blocks = build_job(&job).expect("builds");
+        assert_eq!(blocks.len(), 1, "two grouped rooms combine into one block: {blocks:?}");
+        let combined = &blocks[0];
+        // The combined totals are exactly the sum of the two rooms' own known-good totals
+        // (`hi_15191_freezer_room_matches_the_engine_s_own_rule_totals` /
+        // `hi_15191_ante_room_matches_the_engine_s_own_rule_totals`) — grouping never recomputes
+        // geometry, it only concatenates rows that were already correct (shared-wall panels
+        // already excluded per room by `EdgeOverride::shared`, not by anything grouping adds).
+        assert_eq!(combined.totals.panel_qty, 23 + 12);
+        assert_eq!(combined.totals.ppgi_qty, 46 + 24);
+        assert!((combined.totals.chem_weight - (300.97 + 58.96)).abs() < 0.2, "{}", combined.totals.chem_weight);
+    }
+
+    #[test]
+    fn rooms_without_a_shared_boq_group_each_keep_their_own_separate_block() {
+        let job = JobSpec { job_no: "HI-15191".into(), density: 40.0, rooms: vec![freezer_room(), ante_room()] };
+        let blocks = build_job(&job).expect("builds");
+        assert_eq!(blocks.len(), 2, "no boq_group set on either room: unchanged, two separate blocks");
+    }
+
+    #[test]
+    fn a_boq_group_used_by_only_one_room_does_not_combine_anything() {
+        let mut freezer = freezer_room();
+        freezer.boq_group = Some("SOLO".into());
+        let job = JobSpec { job_no: "HI-15191".into(), density: 40.0, rooms: vec![freezer, ante_room()] };
+        let blocks = build_job(&job).expect("builds");
+        assert_eq!(blocks.len(), 2, "a group with only one member is just that room's own block");
+    }
 }
