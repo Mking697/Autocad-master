@@ -52,13 +52,13 @@ fn centroid(poly: &[Vec2]) -> Vec2 {
 /// with no meta anywhere in the selection, and meta blocks claimed by no boundary, are reported
 /// separately so the dialog can say exactly what's still missing instead of silently dropping
 /// rooms.
-struct Rooms {
-    pairs: Vec<(Handle, Handle)>,
+pub(super) struct Rooms {
+    pub(super) pairs: Vec<(Handle, Handle)>,
     boundaries_without_meta: usize,
     metas_without_boundary: usize,
 }
 
-fn classify_rooms(app: &CadApp) -> Rooms {
+pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
     let Ok(d) = app.session.doc() else {
         return Rooms { pairs: Vec::new(), boundaries_without_meta: 0, metas_without_boundary: 0 };
     };

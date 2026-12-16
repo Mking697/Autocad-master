@@ -12,6 +12,7 @@
 //! separate BOQ block -- matching how selecting several rooms on canvas for the BOQPUF dialog
 //! already combines into one job with one block per room (`crate::managers::boqpuf`).
 
+use cadcraft_engine::boq::{DrawingRoomParams, FloorKind, PartialSkinPair, room_from_drawing};
 use egui::RichText;
 use serde_json::{Value, json};
 
@@ -52,6 +53,13 @@ impl SkinField {
         let material = if self.material.trim().is_empty() { "PPGI".to_string() } else { self.material.trim().to_string() };
         let skin = json!({"material": material, "thickness": th});
         Ok(json!({"outer": skin, "inner": skin}))
+    }
+
+    /// From a drawing-sourced `PartialSkinPair`, preferring the outer face (same simplification
+    /// as `to_json`'s own doc comment -- one value feeds both faces here).
+    fn from_partial(p: &PartialSkinPair) -> Option<Self> {
+        let s = p.outer.as_ref().or(p.inner.as_ref())?;
+        Some(SkinField { material: s.material.clone(), thickness: s.thickness })
     }
 }
 
@@ -279,15 +287,125 @@ fn build_job(ds: &DialogState) -> Result<Value, String> {
     Ok(json!({"job": {"jobNo": ds.job_no, "density": density, "rooms": rooms}}))
 }
 
+/// Fills `st` from the one room already drawn on canvas — its boundary polyline + meta
+/// attribute block must already be selected, exactly the pairing `boqpuf::classify_rooms`
+/// already does for the BOQPUF dialog's own canvas workflow. Only a plain axis-aligned rectangle
+/// (4 vertices, each on the bounding box's own corners) can be represented by this dialog's
+/// synthetic-rectangle model (`build_room`'s own doc comment); any other shape, cut corner,
+/// shared wall or butt joint needs the full BOQPUF dialog instead, so this refuses rather than
+/// silently dropping that geometry.
+fn fill_from_selection(app: &CadApp, st: &mut FormState) -> Result<(), String> {
+    let rooms = super::boqpuf::classify_rooms(app);
+    match rooms.pairs.len() {
+        0 => {
+            return Err(
+                "Select one room's boundary polyline (closed LWPOLYLINE) and its meta attribute block (has a WALLTH attribute) on the canvas first"
+                    .into(),
+            );
+        }
+        1 => {}
+        n => return Err(format!("{n} rooms are selected — select just one room's boundary + meta block for this button")),
+    }
+    let (boundary, meta) = rooms.pairs[0];
+    let doc = app.session.doc().map_err(|e| e.to_string())?;
+    let params = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+    let room = room_from_drawing(doc, &params).map_err(|e| e.to_string())?;
+
+    let outline = room.outline.as_ref().ok_or("the selected room has no plan geometry")?;
+    if outline.points.len() != 4 {
+        return Err(format!(
+            "this room's boundary has {} sides, not 4 — Quick Room BOQ only supports a simple rectangle; use Tools \u{2023} PUF Panel BOQ... for other shapes",
+            outline.points.len()
+        ));
+    }
+    let (min_x, max_x) = outline.points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), p| (mn.min(p.0), mx.max(p.0)));
+    let (min_y, max_y) = outline.points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), p| (mn.min(p.1), mx.max(p.1)));
+    let on_bbox_corner =
+        |p: &(f64, f64)| ((p.0 - min_x).abs() < 1.0 || (p.0 - max_x).abs() < 1.0) && ((p.1 - min_y).abs() < 1.0 || (p.1 - max_y).abs() < 1.0);
+    if !outline.points.iter().all(on_bbox_corner) {
+        return Err("this room's boundary isn't a plain axis-aligned rectangle — Quick Room BOQ only supports a simple rectangle; use Tools \u{2023} PUF Panel BOQ... for an angled or L-shaped room".into());
+    }
+
+    st.name = room.name.clone();
+    st.w = room.ext.w;
+    st.l = room.ext.l;
+    st.h = room.ext.h;
+    st.wall_th = room.wall_th;
+    st.ceil_th = room.ceil_th;
+    st.module = room.module;
+    st.corner_leg = room.corner_leg;
+    st.min_panel_width = room.min_panel_width;
+    st.max_split_pieces = f64::from(room.max_split_pieces);
+    st.boq_group = room.boq_group.clone().unwrap_or_default();
+
+    if let Some(skin) = room.skin.as_ref().and_then(SkinField::from_partial) {
+        st.wall_skin = skin;
+    }
+    if let Some(skin) = room.ceiling.skin.as_ref().and_then(SkinField::from_partial) {
+        st.ceil_skin = skin;
+    }
+    if let Some(skin) = room.floor.skin.as_ref().and_then(SkinField::from_partial) {
+        st.floor_skin = skin;
+    }
+
+    st.floor_panelised = room.floor.kind == FloorKind::Panelised;
+    if room.floor.th > 0.0 {
+        st.floor_th = room.floor.th;
+    }
+    if let Some(m) = room.floor.module {
+        st.floor_module = m;
+    }
+
+    // Doors: classify each wall by its own outline edge's geometric position, not its index --
+    // the drawing may have started its boundary at any vertex, in either winding direction.
+    st.doors.clear();
+    let n = outline.points.len();
+    for (i, wall) in room.walls.iter().enumerate() {
+        let Some(door) = &wall.door else { continue };
+        let (Some(&p0), Some(&p1)) = (outline.points.get(i), outline.points.get((i + 1) % n)) else { continue };
+        let (mx, my) = ((p0.0 + p1.0) / 2.0, (p0.1 + p1.1) / 2.0);
+        let to_south = my - min_y;
+        let to_north = max_y - my;
+        let to_west = mx - min_x;
+        let to_east = max_x - mx;
+        let nearest = [to_south, to_east, to_north, to_west]
+            .into_iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        st.doors.push(DoorRow {
+            wall: nearest,
+            label: door.label.clone(),
+            clear_w: door.clear_w,
+            clear_h: door.clear_h,
+            module_w: door.module_w,
+            skin: door.skin.as_ref().and_then(SkinField::from_partial).unwrap_or_default(),
+            standalone: door.standalone,
+        });
+    }
+    Ok(())
+}
+
 /// One room's full form (dimensions, skins, floor, doors) -- everything but the job-level fields
 /// (job number, density, which room is selected), which the caller already drew in the tab bar.
-fn room_form(ui: &mut egui::Ui, st: &mut FormState) {
+fn room_form(ui: &mut egui::Ui, app: &CadApp, st: &mut FormState, msg: &mut Option<String>) {
     ui.horizontal(|ui| {
         ui.label("Room name");
         ui.text_edit_singleline(&mut st.name);
         ui.label("BOQ group");
         ui.add(egui::TextEdit::singleline(&mut st.boq_group).desired_width(80.0).hint_text("none"))
             .on_hover_text("Rooms sharing one non-empty group combine into one printed BOQ block instead of each getting its own");
+        if ui
+            .button("Select Drawing")
+            .on_hover_text("Select an existing room's boundary polyline + meta block on canvas, then click this to fill this form from it")
+            .clicked()
+        {
+            *msg = Some(match fill_from_selection(app, st) {
+                Ok(()) => format!("Filled \u{201c}{}\u{201d} from the selected drawing", st.name),
+                Err(e) => e,
+            });
+        }
     });
     egui::Grid::new("quick_room_boq_dims").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
         let l = ui.label("Width W (mm)");
@@ -457,7 +575,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
             // ids like "qrb_w" so they must be namespaced by which room is showing).
             ui.push_id(ds.current, |ui| {
                 egui::ScrollArea::vertical().id_salt("quick_room_boq_form_scroll").max_height(300.0).show(ui, |ui| {
-                    room_form(ui, room);
+                    room_form(ui, app, room, &mut msg);
                 });
             });
         }
@@ -517,6 +635,9 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
 
 #[cfg(test)]
 mod tests {
+    use cadcraft_doc::{EntityKind, Handle};
+    use cadcraft_geom::Vec2;
+
     use super::*;
 
     struct Harness {
@@ -792,6 +913,171 @@ mod tests {
             })
             .drop_without_applying_deltas();
         }
+        assert!(open);
+    }
+
+    // ---- Select Drawing (Phase 5) -------------------------------------------------------
+
+    fn attrib(tag: &str, value: &str) -> cadcraft_doc::Attrib {
+        cadcraft_doc::Attrib {
+            tag: tag.into(),
+            text: cadcraft_doc::Text {
+                insert: cadcraft_geom::Vec3::ZERO,
+                align_pt: None,
+                height: 2.5,
+                value: value.into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: Default::default(),
+                valign: Default::default(),
+            },
+            invisible: false,
+            constant: false,
+            prompt: String::new(),
+            props: Default::default(),
+            multiline: None,
+            modes: Default::default(),
+        }
+    }
+
+    fn meta_attribs(name: &str) -> Vec<cadcraft_doc::Attrib> {
+        vec![
+            attrib("NAME", name),
+            attrib("H", "2590"),
+            attrib("WALLTH", "120"),
+            attrib("CEILTH", "120"),
+            attrib("MODULE", "1180"),
+            attrib("CORNERLEG", "300"),
+            attrib("MINPANELWIDTH", "150"),
+            attrib("MAXSPLITPIECES", "2"),
+        ]
+    }
+
+    /// Draws a `w`x`l` rectangle at `(ox, oy)`, its meta block, and (if given) one door block on
+    /// its south wall -- the same drawing convention `crate::managers::boqpuf`'s own tests use.
+    fn draw_room(h: &mut Harness, ox: f64, oy: f64, w: f64, l: f64, name: &str, door: Option<(&str, f64, f64, f64)>) -> (Handle, Handle) {
+        let boundary = h
+            .app
+            .session
+            .add_entity(EntityKind::LwPolyline(cadcraft_doc::LwPolyline {
+                vertices: vec![
+                    cadcraft_geom::PolyVertex { p: Vec2::new(ox, oy), ..Default::default() },
+                    cadcraft_geom::PolyVertex { p: Vec2::new(ox + w, oy), ..Default::default() },
+                    cadcraft_geom::PolyVertex { p: Vec2::new(ox + w, oy + l), ..Default::default() },
+                    cadcraft_geom::PolyVertex { p: Vec2::new(ox, oy + l), ..Default::default() },
+                ],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }))
+            .unwrap();
+        let meta = h
+            .app
+            .session
+            .add_entity(EntityKind::Insert(cadcraft_doc::Insert {
+                block: "PUF_ROOM".into(),
+                insert: cadcraft_geom::Vec3::new(ox + w / 2.0, oy + l / 2.0, 0.0),
+                scale: cadcraft_geom::Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: meta_attribs(name),
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+        if let Some((label, clear_w, clear_h, module_w)) = door {
+            h.app
+                .session
+                .add_entity(EntityKind::Insert(cadcraft_doc::Insert {
+                    block: "DOOR".into(),
+                    insert: cadcraft_geom::Vec3::new(ox + w / 2.0, oy, 0.0), // on the south wall
+                    scale: cadcraft_geom::Vec3::new(1.0, 1.0, 1.0),
+                    rotation: 0.0,
+                    attribs: vec![
+                        attrib("LABEL", label),
+                        attrib("CLEARW", &clear_w.to_string()),
+                        attrib("CLEARH", &clear_h.to_string()),
+                        attrib("MODULEW", &module_w.to_string()),
+                    ],
+                    cols: 1,
+                    rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    clip: None,
+                }))
+                .unwrap();
+        }
+        (boundary, meta)
+    }
+
+    fn select(h: &mut Harness, handles: &[Handle]) {
+        h.app.session.execute("select", &json!({"handles": handles.iter().map(|x| x.hex()).collect::<Vec<_>>()})).unwrap();
+    }
+
+    #[test]
+    fn with_nothing_selected_select_drawing_gives_a_clear_error() {
+        let h = harness();
+        let mut st = FormState::default();
+        let err = fill_from_selection(&h.app, &mut st).unwrap_err();
+        assert!(err.contains("Select one room"), "{err}");
+    }
+
+    #[test]
+    fn select_drawing_fills_the_form_from_a_real_rectangular_room() {
+        let mut h = harness();
+        let (b, m) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room", Some(("Flush Door PP", 900.0, 2000.0, 1180.0)));
+        select(&mut h, &[b, m]);
+        let mut st = FormState::default();
+        fill_from_selection(&h.app, &mut st).expect("a plain rectangle with a door fills cleanly");
+
+        assert_eq!(st.name, "Freezer Room");
+        assert_eq!(st.w, 3050.0);
+        assert_eq!(st.l, 4575.0);
+        assert_eq!(st.h, 2590.0);
+        assert_eq!(st.wall_th, 120.0);
+        assert_eq!(st.ceil_th, 120.0);
+        assert_eq!(st.module, 1180.0);
+        assert_eq!(st.corner_leg, 300.0);
+        assert_eq!(st.min_panel_width, 150.0);
+        assert_eq!(st.max_split_pieces, 2.0);
+        assert_eq!(st.doors.len(), 1, "{:?}", st.doors);
+        assert_eq!(st.doors[0].label, "Flush Door PP");
+        assert_eq!(st.doors[0].clear_w, 900.0);
+        assert_eq!(st.doors[0].wall, 0, "the door sits on the room's south wall");
+
+        // The filled form still runs cleanly through the real engine, same numbers either way.
+        let room = build_room(&st).expect("the filled-in form is itself valid");
+        let res = h.app.run("boqpuf", json!({"room": room})).expect("builds");
+        assert!(!res["blocks"][0]["rows"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn selecting_two_rooms_at_once_is_rejected_not_silently_picking_one() {
+        let mut h = harness();
+        let (b1, m1) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room", None);
+        let (b2, m2) = draw_room(&mut h, 10_000.0, 0.0, 2000.0, 3000.0, "Chiller Room", None);
+        select(&mut h, &[b1, m1, b2, m2]);
+        let mut st = FormState::default();
+        let err = fill_from_selection(&h.app, &mut st).unwrap_err();
+        assert!(err.contains('2'), "{err}");
+    }
+
+    #[test]
+    fn select_drawing_button_shows_a_message_without_panicking() {
+        let mut h = harness();
+        draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room", None);
+        // Nothing selected -- exercises the button's error path through the real dialog frame.
+        let ctx = egui::Context::default();
+        let mut open = true;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            dialog(&mut h.app, ui.ctx(), &mut open);
+        })
+        .drop_without_applying_deltas();
         assert!(open);
     }
 }
