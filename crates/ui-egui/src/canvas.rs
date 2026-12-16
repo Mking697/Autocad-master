@@ -2880,8 +2880,9 @@ fn grip_options(app: &CadApp, (h, i): (Handle, usize)) -> Vec<cadcraft_engine::g
 /// The menu of a multifunctional grip: Stretch and its options. A choice makes the grip hot and
 /// runs the option at the grip prompt, as typing its keyword would. For a dimension grip (near
 /// an extension origin), Continue Dimension and Baseline Dimension run those commands from this
-/// dimension instead, as AutoCAD's dimension grip menu does; "Stretch Dimension Group" is left
-/// out because CADCraft has no DIMASSOC dimension-group concept to stretch together.
+/// dimension instead, as AutoCAD's dimension grip menu does; "Stretch Dimension Group" appears
+/// when that definition point is associated with an object (`Dimension::assoc`), and also moves
+/// the associated object's point so the two stay consistent.
 fn grip_menu(app: &mut CadApp, resp: &egui::Response) {
     let Some(g @ (h, _)) = app.canvas.grip_menu else { return };
     let options = grip_options(app, g);

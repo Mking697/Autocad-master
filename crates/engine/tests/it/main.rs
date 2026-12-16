@@ -129,6 +129,7 @@ mod space_is_enter;
 mod spline_degree;
 mod spline_options;
 mod stretch;
+mod stretch_dimension_group;
 mod stretch_select;
 mod table_formulas;
 mod table_styles;

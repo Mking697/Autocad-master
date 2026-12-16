@@ -38,6 +38,56 @@ fn arc_geom(a: &cadcraft_doc::Arc) -> cadcraft_geom::Arc {
     cadcraft_geom::Arc::new(a.center.xy(), a.radius, a.start, a.end)
 }
 
+/// The definition-point name a dimension's grip `index` moves (matches
+/// `crate::grips::stretch_grip`'s `EntityKind::Dimension` match arms): 0 "p13", 1 "p14",
+/// 2 "defpt"; the text grip (index 3+) is never an association point.
+pub fn point_name(index: usize) -> Option<&'static str> {
+    match index {
+        0 => Some("p13"),
+        1 => Some("p14"),
+        2 => Some("defpt"),
+        _ => None,
+    }
+}
+
+/// Move the point `a` is attached to, so "Stretch Dimension Group" keeps the associated geometry
+/// and the dimension in sync instead of the geometry snapping the dimension back on its own next
+/// recompute. Only the association kinds with a well-defined single-point edit are handled (a
+/// line/arc end, a circle's center, an explicit polyline vertex); a point derived from several
+/// others (a Mid, OnCircle or Intersection snap) moves only when the whole associated entity
+/// moves, which this does not attempt. `false` when the target is missing, locked or the move
+/// would be degenerate.
+pub fn stretch_assoc_target(d: &mut Drawing, a: &DimAssoc, to: Vec2) -> bool {
+    let Some(e) = d.entity(a.handle) else { return false };
+    if d.layer(&e.common.layer).is_some_and(|l| l.locked) {
+        return false;
+    }
+    let grip_index = match (&e.kind, &a.snap) {
+        (EntityKind::Line(_) | EntityKind::Arc(_), AssocSnap::Start) => Some(0),
+        (EntityKind::Line(_) | EntityKind::Arc(_), AssocSnap::End) => Some(2),
+        (EntityKind::Circle(_), AssocSnap::Center) => Some(0),
+        _ => None,
+    };
+    if let Some(i) = grip_index
+        && let Some(nk) = crate::grips::stretch_grip(&e.kind, i, to)
+    {
+        return d.modify_entity(a.handle, |e| e.kind = nk).is_ok();
+    }
+    if let (EntityKind::LwPolyline(_), AssocSnap::Vertex { index }) = (&e.kind, &a.snap) {
+        let index = *index;
+        return d
+            .modify_entity(a.handle, |e| {
+                if let EntityKind::LwPolyline(p) = &mut e.kind
+                    && let Some(v) = p.vertices.get_mut(index)
+                {
+                    v.p = to;
+                }
+            })
+            .is_ok();
+    }
+    false
+}
+
 /// Where a snap sits on an object now.
 pub fn snap_point(d: &Drawing, a: &DimAssoc) -> Option<Vec2> {
     let e = d.entity(a.handle)?;

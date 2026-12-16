@@ -183,7 +183,19 @@ impl GripEdit {
             return Err(other("The object is on a locked layer."));
         }
         let (h, k) = self.acted(s, action, to, value).ok_or_else(|| other("That would make a degenerate object."))?;
+        // Stretch Dimension Group: move the associated geometry's point with the dimension's own
+        // definition point, so the association still matches afterwards.
+        let &(_, i) = self.hot.first().ok_or_else(|| other("No hot grip."))?;
+        let target = match (action, &k, to) {
+            (GripAction::StretchGroup, cadcraft_doc::EntityKind::Dimension(dm), Some(to)) => {
+                crate::assoc::point_name(i).and_then(|n| dm.assoc.iter().find(|a| a.point == n).cloned()).map(|a| (a, to))
+            }
+            _ => None,
+        };
         s.doc_mut()?.modify_entity(h, |e| e.kind = k)?;
+        if let Some((a, to)) = target {
+            crate::assoc::stretch_assoc_target(s.doc_mut()?, &a, to);
+        }
         Ok(Step::Done)
     }
 
@@ -358,6 +370,7 @@ impl Interactive for GripEdit {
                     GripAction::Lengthen => ("Specify end point or length change", Accept::POINT_OR_NUMBER),
                     GripAction::Radius => ("Specify radius", Accept::POINT_OR_NUMBER),
                     GripAction::RemoveVertex | GripAction::ToLine | GripAction::FlipArrow => ("", Accept::POINT),
+                    GripAction::StretchGroup => ("Specify stretch point", Accept::POINT),
                 };
                 Prompt::new(format!("{} {msg}", a.title()), accept).kw(&["eXit"]).base(base)
             }

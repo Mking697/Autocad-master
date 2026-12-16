@@ -327,6 +327,9 @@ pub enum GripAction {
     /// Linear/aligned dimension extension-origin grip: flip that end's arrowhead to point the
     /// other way (cosmetic; the measurement and extension lines are unchanged).
     FlipArrow,
+    /// An associative dimension definition point: stretch it together with the object it is
+    /// attached to, instead of leaving the object behind (AutoCAD's "Stretch Dimension Group").
+    StretchGroup,
 }
 
 impl GripAction {
@@ -340,6 +343,7 @@ impl GripAction {
             GripAction::Lengthen => "Lengthen",
             GripAction::Radius => "Radius",
             GripAction::FlipArrow => "Flip arrow",
+            GripAction::StretchGroup => "Stretch group",
         }
     }
     /// The grip menu label.
@@ -352,6 +356,7 @@ impl GripAction {
             GripAction::Lengthen => "Lengthen",
             GripAction::Radius => "Radius",
             GripAction::FlipArrow => "Flip Arrow",
+            GripAction::StretchGroup => "Stretch Dimension Group",
         }
     }
     /// The mode name on the command line ("** ADD VERTEX **").
@@ -364,6 +369,7 @@ impl GripAction {
             GripAction::Lengthen => "** LENGTHEN **",
             GripAction::Radius => "** RADIUS **",
             GripAction::FlipArrow => "** FLIP ARROW **",
+            GripAction::StretchGroup => "** STRETCH **",
         }
     }
     /// Whether the option needs a point (or value); the others act at once.
@@ -390,8 +396,15 @@ pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
         EntityKind::Line(_) if index == 0 || index == 2 => vec![GripAction::Lengthen],
         EntityKind::Arc(_) if index == 0 || index == 2 => vec![GripAction::Lengthen],
         EntityKind::Arc(_) if index == 1 => vec![GripAction::Radius],
-        EntityKind::Dimension(d) if matches!(d.kind, DimKind::Linear { .. } | DimKind::Aligned) && (index == 0 || index == 1) => {
-            vec![GripAction::FlipArrow]
+        EntityKind::Dimension(d) => {
+            let mut v = Vec::new();
+            if matches!(d.kind, DimKind::Linear { .. } | DimKind::Aligned) && (index == 0 || index == 1) {
+                v.push(GripAction::FlipArrow);
+            }
+            if crate::assoc::point_name(index).is_some_and(|n| d.assoc.iter().any(|a| a.point == n)) {
+                v.push(GripAction::StretchGroup);
+            }
+            v
         }
         _ => Vec::new(),
     }
@@ -405,6 +418,11 @@ pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
 pub fn grip_action(kind: &EntityKind, index: usize, action: GripAction, to: Option<Vec2>, value: Option<f64>) -> Option<EntityKind> {
     if !grip_actions(kind, index).contains(&action) || to.is_some_and(|p| !p.is_finite()) || value.is_some_and(|v| !v.is_finite()) {
         return None;
+    }
+    if action == GripAction::StretchGroup {
+        // Same point move as plain Stretch; the caller also moves the associated object
+        // (`crate::assoc::stretch_assoc_target`) so the two stay consistent.
+        return stretch_grip(kind, index, to?);
     }
     let mut k = kind.clone();
     match (&mut k, action) {

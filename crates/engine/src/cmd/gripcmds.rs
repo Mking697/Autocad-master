@@ -130,7 +130,8 @@ fn run_grip_stretch(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A multifunctional grip option (polyline Add/Remove Vertex, Convert to Arc/Line; line and arc
-/// Lengthen; arc Radius), as the grip menu runs it.
+/// Lengthen; arc Radius; an associative dimension point's Stretch Dimension Group), as the grip
+/// menu runs it.
 fn run_grip_option(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "grip.option";
     let h = curves::handle_param(p, "handle").ok_or_else(|| bad(cmd, "`handle` is required"))?;
@@ -138,15 +139,28 @@ fn run_grip_option(s: &mut Session, p: &Value) -> Result<Value> {
     let action: GripAction = p
         .get("option")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .ok_or_else(|| bad(cmd, "`option` must be addVertex, removeVertex, toArc, toLine, lengthen or radius"))?;
+        .ok_or_else(|| bad(cmd, "`option` must be addVertex, removeVertex, toArc, toLine, lengthen, radius or stretchGroup"))?;
     if curves::is_locked(s, h) {
         return Err(EngineError::Other("The object is on a locked layer.".into()));
     }
     let e = curves::entity(s, h)?;
     let value = p.get("value").and_then(Value::as_f64);
-    let k = grip_action(&e.kind, i, action, point_param(p, "to"), value)
+    let to = point_param(p, "to");
+    let k = grip_action(&e.kind, i, action, to, value)
         .ok_or_else(|| bad(cmd, "that option doesn't apply to this grip, or the result would be degenerate"))?;
+    // Stretch Dimension Group: the associated geometry's point moves with the dimension's own
+    // definition point, so the association still matches instead of snapping the dimension back
+    // to the geometry's old position on the next associative recompute.
+    let target = match (action, &e.kind, to) {
+        (GripAction::StretchGroup, EntityKind::Dimension(dm), Some(to)) => {
+            crate::assoc::point_name(i).and_then(|n| dm.assoc.iter().find(|a| a.point == n).cloned()).map(|a| (a, to))
+        }
+        _ => None,
+    };
     s.doc_mut()?.modify_entity(h, |e| e.kind = k)?;
+    if let Some((a, to)) = target {
+        crate::assoc::stretch_assoc_target(s.doc_mut()?, &a, to);
+    }
     Ok(json!({ "handle": h.hex() }))
 }
 
