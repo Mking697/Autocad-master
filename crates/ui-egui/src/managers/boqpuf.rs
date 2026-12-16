@@ -15,6 +15,7 @@
 use cadcraft_doc::{Entity, EntityKind, Handle};
 use cadcraft_geom::{Vec2, point_in_polygon};
 use egui::RichText;
+use egui_extras::{Column, TableBuilder};
 use serde_json::{Value, json};
 
 use crate::CadApp;
@@ -155,32 +156,78 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                             let spec = block.get("spec").and_then(Value::as_str).unwrap_or("");
                             ui.strong(title);
                             ui.label(spec);
-                            egui::Grid::new(("boqpuf_dialog_table", title)).striped(true).num_columns(12).show(ui, |ui| {
-                                for h in ["Desc", "Panel W", "Panel L", "Blank W", "Blank L", "Qty", "PPGI", "PLY", "Thk", "Area", "Chem Wt", "Skin"]
-                                {
-                                    ui.strong(h);
-                                }
-                                ui.end_row();
-                                let num = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).map(|n| format!("{n:.1}")).unwrap_or_default();
-                                let int = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_default();
-                                if let Some(rows) = block.get("rows").and_then(Value::as_array) {
-                                    for row in rows {
-                                        ui.label(row.get("desc").and_then(Value::as_str).unwrap_or(""));
-                                        ui.label(num(row, "panelW"));
-                                        ui.label(num(row, "panelL"));
-                                        ui.label(num(row, "blankW"));
-                                        ui.label(num(row, "blankL"));
-                                        ui.label(int(row, "panelQty"));
-                                        ui.label(int(row, "ppgiQty"));
-                                        ui.label(int(row, "plyQty"));
-                                        ui.label(num(row, "thk"));
-                                        ui.label(num(row, "areaSqmt"));
-                                        ui.label(num(row, "chemWeight"));
-                                        ui.label(row.get("skin").and_then(Value::as_str).unwrap_or(""));
-                                        ui.end_row();
+                            TableBuilder::new(ui)
+                                .id_salt(("boqpuf_dialog_table", title))
+                                .striped(true)
+                                .resizable(true)
+                                .column(Column::auto().at_least(140.0).at_most(260.0).clip(true).resizable(true)) // Desc
+                                .column(Column::auto().at_least(55.0)) // Panel W
+                                .column(Column::auto().at_least(55.0)) // Panel L
+                                .column(Column::auto().at_least(55.0)) // Blank W
+                                .column(Column::auto().at_least(55.0)) // Blank L
+                                .column(Column::auto().at_least(35.0)) // Qty
+                                .column(Column::auto().at_least(40.0)) // PPGI
+                                .column(Column::auto().at_least(35.0)) // PLY
+                                .column(Column::auto().at_least(40.0)) // Thk
+                                .column(Column::auto().at_least(55.0)) // Area
+                                .column(Column::auto().at_least(60.0)) // Chem Wt
+                                .column(Column::remainder().at_least(70.0)) // Skin
+                                .header(20.0, |mut header| {
+                                    for h in
+                                        ["Desc", "Panel W", "Panel L", "Blank W", "Blank L", "Qty", "PPGI", "PLY", "Thk", "Area", "Chem Wt", "Skin"]
+                                    {
+                                        header.col(|ui| {
+                                            ui.strong(h);
+                                        });
                                     }
-                                }
-                            });
+                                })
+                                .body(|mut body| {
+                                    let num =
+                                        |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).map(|n| format!("{n:.1}")).unwrap_or_default();
+                                    let int = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_default();
+                                    if let Some(rows) = block.get("rows").and_then(Value::as_array) {
+                                        for row in rows {
+                                            body.row(18.0, |mut r| {
+                                                r.col(|ui| {
+                                                    ui.add(egui::Label::new(row.get("desc").and_then(Value::as_str).unwrap_or("")).truncate());
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(num(row, "panelW"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(num(row, "panelL"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(num(row, "blankW"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(num(row, "blankL"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(int(row, "panelQty"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(int(row, "ppgiQty"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(int(row, "plyQty"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(num(row, "thk"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(num(row, "areaSqmt"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(num(row, "chemWeight"));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(row.get("skin").and_then(Value::as_str).unwrap_or(""));
+                                                });
+                                            });
+                                        }
+                                    }
+                                });
                             ui.add_space(6.0);
                         }
                     }
