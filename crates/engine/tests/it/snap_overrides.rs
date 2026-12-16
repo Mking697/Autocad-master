@@ -134,6 +134,69 @@ fn tab_cycling_offers_every_overlapping_endpoint_not_just_the_closest() {
 }
 
 #[test]
+fn tab_cycling_offers_every_nearby_intersection_not_just_the_closest() {
+    // Two separate crossing pairs close together: Tab cycling with Intersection running must
+    // offer every crossing point near the cursor, not collapse to the closest one (U4).
+    let mut s = Session::new();
+    s.script("LINE 0,0 10,10\n\nLINE 0,10 10,0\n\nLINE 5.02,4.9 5.02,10\n\nLINE 5,5.02 10,5.02\n\n").unwrap();
+    let d = s.doc().unwrap();
+    let space = s.space();
+    let cursor = Vec2::new(5.01, 5.01);
+    let cands = snap_candidates(d, &space, cursor, 0.2, mode::INT, None, false);
+    let ints: Vec<Vec2> = cands.iter().filter(|h| h.mode == mode::INT).map(|h| h.point).collect();
+    assert!(ints.iter().any(|p| near(*p, 5.0, 5.0)), "{ints:?}");
+    assert!(ints.iter().any(|p| near(*p, 5.02, 5.02)), "both nearby crossings must be offered, not just the closest: {ints:?}");
+}
+
+#[test]
+fn tab_cycling_offers_a_perpendicular_and_nearest_from_each_nearby_line() {
+    // Two parallel lines close together: Tab cycling with Perpendicular/Nearest running must
+    // offer each line's own candidate point, not just the closest line's (U4).
+    let mut s = Session::new();
+    s.script("LINE 0,0 10,0\n\nLINE 0,1 10,1\n\n").unwrap();
+    let d = s.doc().unwrap();
+    let space = s.space();
+    let cursor = Vec2::new(5.0, 0.5);
+    let base = Vec2::new(5.0, -5.0);
+
+    let per = snap_candidates(d, &space, cursor, 0.6, mode::PER, Some(base), false);
+    let per_pts: Vec<Vec2> = per.iter().filter(|h| h.mode == mode::PER).map(|h| h.point).collect();
+    assert!(per_pts.iter().any(|p| near(*p, 5.0, 0.0)), "{per_pts:?}");
+    assert!(per_pts.iter().any(|p| near(*p, 5.0, 1.0)), "both lines' own perpendicular foot must be offered: {per_pts:?}");
+
+    let nea = snap_candidates(d, &space, cursor, 0.6, mode::NEA, None, false);
+    let nea_pts: Vec<Vec2> = nea.iter().filter(|h| h.mode == mode::NEA).map(|h| h.point).collect();
+    assert!(nea_pts.iter().any(|p| near(*p, 5.0, 0.0)), "{nea_pts:?}");
+    assert!(nea_pts.iter().any(|p| near(*p, 5.0, 1.0)), "both lines' own nearest point must be offered: {nea_pts:?}");
+}
+
+#[test]
+fn tab_cycling_offers_a_tangent_from_each_nearby_circle() {
+    // Two overlapping circles: Tab cycling with Tangent running from a base point must offer
+    // each circle's own tangent point, not just the closest circle's (U4).
+    let mut s = Session::new();
+    s.script("CIRCLE 5,5 2\n\nCIRCLE 5,5.1 1\n\n").unwrap();
+    let d = s.doc().unwrap();
+    let space = s.space();
+    let cursor = Vec2::new(5.0, 5.0);
+    let base = Vec2::new(5.0, -5.0);
+    let cands = snap_candidates(d, &space, cursor, 10.0, mode::TAN, Some(base), false);
+    let tan_pts: Vec<Vec2> = cands.iter().filter(|h| h.mode == mode::TAN).map(|h| h.point).collect();
+
+    // What each circle alone would offer (its own single closest tangent point).
+    let mut s1 = Session::new();
+    s1.script("CIRCLE 5,5 2\n\n").unwrap();
+    let p1 = snap::osnap(s1.doc().unwrap(), &s1.space(), cursor, 10.0, mode::TAN, Some(base), false).unwrap().point;
+    let mut s2 = Session::new();
+    s2.script("CIRCLE 5,5.1 1\n\n").unwrap();
+    let p2 = snap::osnap(s2.doc().unwrap(), &s2.space(), cursor, 10.0, mode::TAN, Some(base), false).unwrap().point;
+
+    assert!(!p1.near(p2, 1e-6), "test circles must give distinct tangent points: {p1:?} {p2:?}");
+    assert!(tan_pts.iter().any(|p| p.near(p1, 1e-6)), "{tan_pts:?}");
+    assert!(tan_pts.iter().any(|p| p.near(p2, 1e-6)), "both circles' own tangent point must be offered: {tan_pts:?}");
+}
+
+#[test]
 fn a_command_keyword_wins_over_a_snap_word() {
     let mut s = drawing();
     // ARC's Center keyword is still `cen`; `_cen` is the override.

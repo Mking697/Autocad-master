@@ -308,6 +308,28 @@ fn osnap_in_with_prims(
     frozen: &[String],
     clip: Option<Bounds2>,
 ) -> Option<(Option<SnapHit>, Vec<Prim>)> {
+    let (cands, near_prims) = candidates_in(d, space, ix, cursor, aperture, osmode, base, frozen)?;
+    let hit = finish(cands, &near_prims, cursor, aperture, osmode, base, deferred, clip);
+    Some((hit, near_prims))
+}
+
+/// Every candidate of the computed/base-dependent object snaps — Intersection, Apparent
+/// Intersection, Perpendicular, Tangent — near `cursor` within `aperture`. [`finish`] collapses
+/// this same pool to the single closest hit for `osnap`; [`crate::pointmod::snap_candidates`]
+/// offers every one of them for Tab to cycle through, exactly as it already does for the
+/// point-like modes via [`gather`]. Nearest has no mode-specific geometry to intersect (just
+/// every nearby object's own closest point), so it keeps its own full list, [`nearest_candidates`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn candidates_in(
+    d: &Drawing,
+    space: &Space,
+    ix: &Option<std::sync::Arc<crate::spatial::SpatialIndex>>,
+    cursor: Vec2,
+    aperture: f64,
+    osmode: u32,
+    base: Option<Vec2>,
+    frozen: &[String],
+) -> Option<(Vec<(u32, Vec2)>, Vec<Prim>)> {
     let (mut cands, near_prims) = gather_in(d, space, ix, cursor, aperture, osmode, frozen)?;
     // Intersections between nearby primitives; Apparent Intersection also where their extensions
     // meet (lines extended, arcs as full circles: in 2D, the "apparent" crossing of objects
@@ -399,8 +421,67 @@ fn osnap_in_with_prims(
             }
         }
     }
-    let hit = finish(cands, &near_prims, cursor, aperture, osmode, base, deferred, clip);
-    Some((hit, near_prims))
+    // Perpendicular / tangent from the base point: every nearby object's own candidate, not
+    // just the one `finish` ends up picking. Moved here (unchanged) from `finish` so both the
+    // single-best `osnap` path and the full-list Tab-cycling path share this one computation.
+    if let Some(bp) = base {
+        for p in &near_prims {
+            if osmode & mode::PER != 0 {
+                match p {
+                    Prim::Seg(Segment::Line(l)) => cands.push((mode::PER, l.project(bp))),
+                    // Both antipodes, filtered to the arc's sweep: a perpendicular in the gap is
+                    // not offered, and the far side is still found.
+                    Prim::Seg(Segment::Arc { arc, .. }) => {
+                        let curve = SnapCurve::Arc { center: arc.center, radius: arc.radius, start: arc.start, end: arc.end };
+                        cands.extend(curve.perpendiculars(bp, bp).into_iter().map(|q| (mode::PER, q)));
+                    }
+                    Prim::Circle(c) => cands.push((mode::PER, c.closest(bp))),
+                    Prim::Infinite { base: b0, dir, .. } => cands.push((mode::PER, *b0 + *dir * (bp - *b0).dot(*dir))),
+                    Prim::Ellipse(e) => cands.extend(curves::ellipse_perpendiculars(e, bp).into_iter().map(|q| (mode::PER, q))),
+                    Prim::Spline(s) => cands.extend(curves::spline_perpendiculars(s, bp).into_iter().map(|q| (mode::PER, q))),
+                    _ => {}
+                }
+            }
+            if osmode & mode::TAN != 0 {
+                let pts = match p {
+                    // Only the tangent points that lie on the arc itself (not its circle).
+                    Prim::Seg(Segment::Arc { arc, .. }) => Circle::new(arc.center, arc.radius)
+                        .tangent_points(bp)
+                        .into_iter()
+                        .filter(|t| arc.contains_angle(arc.center.angle_to(*t)))
+                        .collect(),
+                    Prim::Circle(c) => c.tangent_points(bp),
+                    Prim::Ellipse(e) => curves::ellipse_tangents(e, bp),
+                    Prim::Spline(s) => curves::spline_tangents(s, bp),
+                    _ => Vec::new(),
+                };
+                cands.extend(pts.into_iter().map(|t| (mode::TAN, t)));
+            }
+        }
+    }
+    Some((cands, near_prims))
+}
+
+/// Every nearby primitive's own closest point to `cursor` (unfiltered by aperture or clip —
+/// callers filter): the full pool Nearest offers. [`finish`] picks the single closest of these
+/// for `osnap`; [`crate::pointmod::snap_candidates`] offers every one within aperture for Tab.
+pub(crate) fn nearest_candidates(near_prims: &[Prim], cursor: Vec2) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    for p in near_prims {
+        for s in prim_segments(p) {
+            out.push(fix_circle(&s).closest(cursor));
+        }
+        match p {
+            Prim::Circle(c) => out.push(c.closest(cursor)),
+            // `Ellipse::closest` is exact (Newton's method, not tessellated, see
+            // docs/gaps.md Top-10 #3) — considered alongside the tessellated segments above
+            // so NEA snaps to the true closest point on an ellipse/elliptical arc instead of
+            // the nearest tessellation chord.
+            Prim::Ellipse(e) => out.push(e.closest(cursor)),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn finite_intersection_probe(cursor: Vec2, aperture: f64) -> Option<Bounds2> {
@@ -515,7 +596,7 @@ fn gather_in(
 /// Picks the best of the gathered candidates, adding the base-dependent and deferred snaps.
 #[allow(clippy::too_many_arguments)]
 fn finish(
-    mut cands: Vec<(u32, Vec2)>,
+    cands: Vec<(u32, Vec2)>,
     near_prims: &[Prim],
     cursor: Vec2,
     aperture: f64,
@@ -524,42 +605,9 @@ fn finish(
     deferred: bool,
     clip: Option<Bounds2>,
 ) -> Option<SnapHit> {
-    // Perpendicular / tangent from the base point.
-    if let Some(bp) = base {
-        for p in near_prims {
-            if osmode & mode::PER != 0 {
-                match p {
-                    Prim::Seg(Segment::Line(l)) => cands.push((mode::PER, l.project(bp))),
-                    // Both antipodes, filtered to the arc's sweep: a perpendicular in the gap is
-                    // not offered, and the far side is still found.
-                    Prim::Seg(Segment::Arc { arc, .. }) => {
-                        let curve = SnapCurve::Arc { center: arc.center, radius: arc.radius, start: arc.start, end: arc.end };
-                        cands.extend(curve.perpendiculars(bp, bp).into_iter().map(|q| (mode::PER, q)));
-                    }
-                    Prim::Circle(c) => cands.push((mode::PER, c.closest(bp))),
-                    Prim::Infinite { base: b0, dir, .. } => cands.push((mode::PER, *b0 + *dir * (bp - *b0).dot(*dir))),
-                    Prim::Ellipse(e) => cands.extend(curves::ellipse_perpendiculars(e, bp).into_iter().map(|q| (mode::PER, q))),
-                    Prim::Spline(s) => cands.extend(curves::spline_perpendiculars(s, bp).into_iter().map(|q| (mode::PER, q))),
-                    _ => {}
-                }
-            }
-            if osmode & mode::TAN != 0 {
-                let pts = match p {
-                    // Only the tangent points that lie on the arc itself (not its circle).
-                    Prim::Seg(Segment::Arc { arc, .. }) => Circle::new(arc.center, arc.radius)
-                        .tangent_points(bp)
-                        .into_iter()
-                        .filter(|t| arc.contains_angle(arc.center.angle_to(*t)))
-                        .collect(),
-                    Prim::Circle(c) => c.tangent_points(bp),
-                    Prim::Ellipse(e) => curves::ellipse_tangents(e, bp),
-                    Prim::Spline(s) => curves::spline_tangents(s, bp),
-                    _ => Vec::new(),
-                };
-                cands.extend(pts.into_iter().map(|t| (mode::TAN, t)));
-            }
-        }
-    }
+    // Perpendicular/Tangent candidates from the base point are already folded into `cands` by
+    // `candidates_in` (the caller), which both `osnap_in_with_prims` and the Tab-cycling path in
+    // `pointmod::snap_candidates` share.
     let visible = |p: Vec2| p.is_finite() && clip.is_none_or(|c| c.contains(p));
     let best = cands.iter().filter(|(_, p)| visible(*p) && p.dist(cursor) <= aperture).min_by(|a, b| {
         // Prefer more specific modes when nearly equidistant.
@@ -577,29 +625,13 @@ fn finish(
         return Some(h);
     }
     if osmode & mode::NEA != 0 {
-        // The closest point of all nearby objects, whatever their drawing order.
-        let mut nb: Option<(f64, Vec2)> = None;
-        let mut consider = |c: Vec2| {
-            let dd = c.dist(cursor);
-            if visible(c) && dd <= aperture && nb.is_none_or(|(bd, _)| dd < bd) {
-                nb = Some((dd, c));
-            }
-        };
-        for p in near_prims {
-            for s in prim_segments(p) {
-                consider(fix_circle(&s).closest(cursor));
-            }
-            match p {
-                Prim::Circle(c) => consider(c.closest(cursor)),
-                // `Ellipse::closest` is exact (Newton's method, not tessellated, see
-                // docs/gaps.md Top-10 #3) — considered alongside the tessellated segments above
-                // so NEA snaps to the true closest point on an ellipse/elliptical arc instead of
-                // the nearest tessellation chord.
-                Prim::Ellipse(e) => consider(e.closest(cursor)),
-                _ => {}
-            }
-        }
-        if let Some((_, p)) = nb {
+        // The closest point of all nearby objects, whatever their drawing order; ties keep the
+        // first found, matching `nearest_candidates`' iteration order.
+        let nb = nearest_candidates(near_prims, cursor)
+            .into_iter()
+            .filter(|c| visible(*c) && c.dist(cursor) <= aperture)
+            .min_by(|a, b| a.dist(cursor).total_cmp(&b.dist(cursor)));
+        if let Some(p) = nb {
             return Some(SnapHit { point: p, mode: mode::NEA, name: "Nearest", viewport: None, deferred: None });
         }
     }

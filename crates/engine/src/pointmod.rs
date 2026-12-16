@@ -123,9 +123,11 @@ pub fn snap_name(m: u32) -> &'static str {
 /// first; then, for the point-like modes (Endpoint, Midpoint, Center, Geometric Center, Node,
 /// Quadrant, Insertion), *every* distinct candidate within `aperture` from every nearby object,
 /// not just the closest one of each mode (two overlapping endpoints at a shared corner both
-/// offer, so Tab can reach either); then the closest snap of the remaining modes (Perpendicular,
-/// Tangent, Nearest, Intersection, Apparent Intersection, Extension, Parallel — base-dependent or
-/// computed from the cursor, so only one candidate is practical). Nearest first, without repeats.
+/// offer, so Tab can reach either); the same now holds for Perpendicular, Tangent, Nearest,
+/// Intersection and Apparent Intersection (each nearby object, or each pair, offers its own
+/// candidate). Extension and Parallel are acquired through cursor-tracking state
+/// ([`crate::snap::tracking`]) rather than a static candidate list, so they still only offer
+/// `osnap`'s single acquired point. Nearest first, without repeats.
 pub fn snap_candidates(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmode: u32, base: Option<Vec2>, deferred: bool) -> Vec<SnapHit> {
     if osmode & !mode::HATCH == 0 || osmode & mode::OFF != 0 {
         return Vec::new();
@@ -133,21 +135,52 @@ pub fn snap_candidates(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, 
     let osnap = |m: u32| crate::snap::osnap(d, space, cursor, aperture, m, base, deferred);
     let extra = osmode & mode::HATCH;
     // Point-like modes: every raw candidate point gathered from nearby objects, not just the
-    // closest. The other modes (PER/TAN/NEA/INT/APP/EXT/PAR) keep the single-best-per-mode path.
+    // closest.
     const MULTI: u32 = mode::END | mode::MID | mode::CEN | mode::GCEN | mode::NOD | mode::QUA | mode::INS;
+    // Computed/base-dependent modes with a real multi-candidate pool (every nearby object, or
+    // nearby pair, offers its own point): Perpendicular, Tangent, Nearest, Intersection,
+    // Apparent Intersection. Extension and Parallel are not in this set (see doc comment above).
+    const COMPUTED: u32 = mode::PER | mode::TAN | mode::NEA | mode::INT | mode::APP;
     let multi_modes = osmode & MULTI;
+    let computed_modes = osmode & COMPUTED;
     let mut per_mode: Vec<SnapHit> = Vec::new();
-    if multi_modes != 0 {
-        let ix = crate::spatial::index(d, space);
-        if let Some((raw, _)) = crate::snap::gather(d, space, &ix, cursor, aperture, multi_modes | extra) {
-            for (m, p) in raw {
-                if m & multi_modes != 0 && p.is_finite() && p.dist(cursor) <= aperture {
-                    per_mode.push(SnapHit { point: p, mode: m, name: snap_name(m), viewport: None, deferred: None });
-                }
+    let ix = if multi_modes != 0 || computed_modes != 0 { Some(crate::spatial::index(d, space)) } else { None };
+    if multi_modes != 0
+        && let Some(ix) = &ix
+        && let Some((raw, _)) = crate::snap::gather(d, space, ix, cursor, aperture, multi_modes | extra)
+    {
+        for (m, p) in raw {
+            if m & multi_modes != 0 && p.is_finite() && p.dist(cursor) <= aperture {
+                per_mode.push(SnapHit { point: p, mode: m, name: snap_name(m), viewport: None, deferred: None });
             }
         }
     }
-    per_mode.extend(mode::ALL.iter().filter(|(b, _)| osmode & b != 0 && b & MULTI == 0).filter_map(|(b, _)| osnap(*b | extra)));
+    // Perpendicular / Tangent / Intersection / Apparent Intersection: every candidate from the
+    // same geometry `osnap` collapses to one hit, shared via `candidates_in`.
+    if computed_modes & (mode::PER | mode::TAN | mode::INT | mode::APP) != 0
+        && let Some(ix) = &ix
+        && let Some((raw, _)) = crate::snap::candidates_in(d, space, ix, cursor, aperture, computed_modes | extra, base, &[])
+    {
+        for (m, p) in raw {
+            if m & computed_modes != 0 && p.is_finite() && p.dist(cursor) <= aperture {
+                per_mode.push(SnapHit { point: p, mode: m, name: snap_name(m), viewport: None, deferred: None });
+            }
+        }
+    }
+    // Nearest: every nearby object's own closest point.
+    if computed_modes & mode::NEA != 0
+        && let Some(ix) = &ix
+        && let Some((_, prims)) = crate::snap::gather(d, space, ix, cursor, aperture, mode::NEA)
+    {
+        for p in crate::snap::nearest_candidates(&prims, cursor) {
+            if p.is_finite() && p.dist(cursor) <= aperture {
+                per_mode.push(SnapHit { point: p, mode: mode::NEA, name: "Nearest", viewport: None, deferred: None });
+            }
+        }
+    }
+    // Remaining modes (Extension, Parallel): acquired via cursor-tracking state, one candidate.
+    const SINGLE: u32 = MULTI | COMPUTED;
+    per_mode.extend(mode::ALL.iter().filter(|(b, _)| osmode & b != 0 && b & SINGLE == 0).filter_map(|(b, _)| osnap(*b | extra)));
     per_mode.sort_by(|a, b| a.point.dist(cursor).total_cmp(&b.point.dist(cursor)));
     let mut out: Vec<SnapHit> = osnap(osmode).into_iter().collect();
     for h in per_mode {
