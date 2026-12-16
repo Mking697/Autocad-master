@@ -827,7 +827,7 @@ pub fn dimension_geometry_with(d: &Dimension, st: &DimStyle, dimscale: f64, font
             let tj = (jp - center).dot(u).clamp(0.0, r);
             let (j1, j2) = (center + u * (tj + run / 2.0), center + u * (tj - run / 2.0) + n * h);
             g.dim(vec![tip, j1, j2, o]);
-            end(&mut g, blk2, tip, u);
+            end(&mut g, blk2, tip, if d.marks.flip1 { -u } else { u });
             let tpos = if d.user_text_pos { text_mid } else { tip + u * (asz.max(tsz) * 3.0) };
             if tpos.dist(center) > r {
                 g.dim(vec![tip, tpos]);
@@ -892,7 +892,7 @@ pub fn dimension_geometry_with(d: &Dimension, st: &DimStyle, dimscale: f64, font
                 };
                 g.dim(vec![tip, lead]);
             }
-            end(&mut g, blk2, tip, u);
+            end(&mut g, blk2, tip, if d.marks.flip1 { -u } else { u });
             if horizontal {
                 text_angle = 0.0;
                 let sx = if u.x >= 0.0 { 1.0 } else { -1.0 };

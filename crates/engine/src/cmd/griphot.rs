@@ -203,7 +203,7 @@ impl GripEdit {
         match i {
             Input::Point(p) => self.act(s, action, Some(p), None),
             Input::Deferred(d) => self.act(s, action, Some(d.at), None),
-            Input::Text(t) if matches!(action, GripAction::Lengthen | GripAction::Radius) => {
+            Input::Text(t) if matches!(action, GripAction::Lengthen | GripAction::Radius | GripAction::HatchAngle | GripAction::HatchScale) => {
                 let v = number(&t).filter(|v| v.is_finite()).ok_or_else(|| other("Requires a number or point."))?;
                 self.act(s, action, None, Some(v))
             }
@@ -350,6 +350,35 @@ impl Interactive for GripEdit {
         Ok(Step::Continue)
     }
 
+    /// Ctrl pressed while the (single) hot grip is multifunctional: step the cycle index
+    /// Stretch (0), then each of `self.actions()` in order, wrapping back to Stretch — the same
+    /// options the grip menu lists, chosen the same way (`Ask::Action`) a click would.
+    fn ctrl_cycle(&mut self, s: &mut Session) -> Result<Step> {
+        if self.picking || self.mode != GripMode::Stretch {
+            return Ok(Step::Continue);
+        }
+        let actions = self.actions(s);
+        if actions.is_empty() {
+            return Ok(Step::Continue);
+        }
+        let next = match self.ask {
+            Ask::Action(a) => actions.iter().position(|x| *x == a).map(|i| i + 1),
+            Ask::Mode => Some(0),
+            _ => return Ok(Step::Continue),
+        };
+        match next.and_then(|i| actions.get(i).copied()) {
+            Some(a) => {
+                self.ask = Ask::Action(a);
+                s.echo(a.title());
+            }
+            None => {
+                self.ask = Ask::Mode;
+                s.echo(self.label());
+            }
+        }
+        Ok(Step::Continue)
+    }
+
     fn prompt(&self, s: &Session) -> Prompt {
         if self.picking {
             let msg = if self.hot.is_empty() { "Select grip" } else { "Select grip or <edit the hot grips>" };
@@ -369,8 +398,13 @@ impl Interactive for GripEdit {
                     GripAction::ToArc => ("Specify a point on the arc", Accept::POINT),
                     GripAction::Lengthen => ("Specify end point or length change", Accept::POINT_OR_NUMBER),
                     GripAction::Radius => ("Specify radius", Accept::POINT_OR_NUMBER),
-                    GripAction::RemoveVertex | GripAction::ToLine | GripAction::FlipArrow => ("", Accept::POINT),
+                    GripAction::RemoveVertex | GripAction::ToLine | GripAction::FlipArrow | GripAction::CycleJustify => ("", Accept::POINT),
                     GripAction::StretchGroup => ("Specify stretch point", Accept::POINT),
+                    GripAction::AddLeader => ("Specify leader arrowhead location", Accept::POINT),
+                    GripAction::RemoveLeader => ("Specify leader to remove", Accept::POINT),
+                    GripAction::HatchOrigin => ("Specify new hatch origin", Accept::POINT),
+                    GripAction::HatchAngle => ("Specify hatch angle", Accept::POINT_OR_NUMBER),
+                    GripAction::HatchScale => ("Specify hatch scale", Accept::POINT_OR_NUMBER),
                 };
                 Prompt::new(format!("{} {msg}", a.title()), accept).kw(&["eXit"]).base(base)
             }
@@ -481,6 +515,19 @@ impl Interactive for GripEdit {
 }
 
 impl Session {
+    /// Ctrl pressed while a GRIP edit is running: advance its multifunctional-grip cycle
+    /// (`GripEdit::ctrl_cycle`). A no-op when no grip edit (or some other command) is running.
+    pub fn grip_ctrl_cycle(&mut self) -> Result<()> {
+        let Some(mut run) = self.running.take() else { return Ok(()) };
+        if run.id != "grip" {
+            self.running = Some(run);
+            return Ok(());
+        }
+        let r = run.machine.ctrl_cycle(self);
+        self.running = Some(run);
+        r.map(|_| ())
+    }
+
     /// Make grips hot and start editing them (the UI's click on a grip; Shift+click collects
     /// several first). `hot` lists (object, grip index); the first is the base grip. The grip
     /// modes and their options then run at the command line like any prompt.

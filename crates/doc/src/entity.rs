@@ -622,8 +622,10 @@ pub struct DimMarks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inspect: Option<Inspection>,
     /// Flip that end's arrowhead to point the other way (grip right-click "Flip Arrow"; cosmetic
-    /// only, like AutoCAD's — the measurement and extension lines are unchanged). `flip1` is the
-    /// `p13`/first-extension-line end, `flip2` the `p14`/second.
+    /// only, like AutoCAD's — the measurement and extension lines are unchanged). For a linear
+    /// or aligned dimension, `flip1` is the `p13`/first-extension-line end, `flip2` the
+    /// `p14`/second. A radius or diameter dimension has only one arrowhead, at `defpt`; its grip
+    /// reuses `flip1` (`flip2` is unused for those dimension kinds, so there is no clash).
     #[serde(default)]
     pub flip1: bool,
     #[serde(default)]

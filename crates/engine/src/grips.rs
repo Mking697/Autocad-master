@@ -4,7 +4,7 @@
 //! The UI calls [`Session::grip_edit`]; every edit runs through a `grip.*` command so it is
 //! undoable and reachable from scripts, the control channel and MCP.
 
-use cadcraft_doc::{DimKind, EntityKind, Handle, LwPolyline};
+use cadcraft_doc::{DimKind, EntityKind, HAlign, Handle, LwPolyline, VAlign};
 use cadcraft_geom::{Arc, EPS, Mat3, Polyline, Vec2, Vec3, norm_angle};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -330,6 +330,20 @@ pub enum GripAction {
     /// An associative dimension definition point: stretch it together with the object it is
     /// attached to, instead of leaving the object behind (AutoCAD's "Stretch Dimension Group").
     StretchGroup,
+    /// Single-line text's grip: cycle to the next common justification (Left, Center, Right,
+    /// Middle), keeping the same anchor point on screen (as AutoCAD's JUSTIFYTEXT does).
+    CycleJustify,
+    /// A multileader's landing grip: add another leader line/arrowhead (MLEADEREDIT Add leader).
+    AddLeader,
+    /// A multileader's landing grip: remove the leader line nearest the picked point
+    /// (MLEADEREDIT Remove leader).
+    RemoveLeader,
+    /// A hatch's control grip: move the pattern's origin point without moving the hatch.
+    HatchOrigin,
+    /// A hatch's control grip: change the pattern angle about the control grip.
+    HatchAngle,
+    /// A hatch's control grip: change the pattern scale (distance from the control grip).
+    HatchScale,
 }
 
 impl GripAction {
@@ -344,6 +358,12 @@ impl GripAction {
             GripAction::Radius => "Radius",
             GripAction::FlipArrow => "Flip arrow",
             GripAction::StretchGroup => "Stretch group",
+            GripAction::CycleJustify => "Justify",
+            GripAction::AddLeader => "Add leader",
+            GripAction::RemoveLeader => "Remove leader",
+            GripAction::HatchOrigin => "Origin point",
+            GripAction::HatchAngle => "Hatch Angle",
+            GripAction::HatchScale => "Hatch Scale",
         }
     }
     /// The grip menu label.
@@ -357,6 +377,12 @@ impl GripAction {
             GripAction::Radius => "Radius",
             GripAction::FlipArrow => "Flip Arrow",
             GripAction::StretchGroup => "Stretch Dimension Group",
+            GripAction::CycleJustify => "Justify",
+            GripAction::AddLeader => "Add Leader",
+            GripAction::RemoveLeader => "Remove Leader",
+            GripAction::HatchOrigin => "Origin Point",
+            GripAction::HatchAngle => "Hatch Angle",
+            GripAction::HatchScale => "Hatch Scale",
         }
     }
     /// The mode name on the command line ("** ADD VERTEX **").
@@ -370,11 +396,17 @@ impl GripAction {
             GripAction::Radius => "** RADIUS **",
             GripAction::FlipArrow => "** FLIP ARROW **",
             GripAction::StretchGroup => "** STRETCH **",
+            GripAction::CycleJustify => "** JUSTIFY **",
+            GripAction::AddLeader => "** ADD LEADER **",
+            GripAction::RemoveLeader => "** REMOVE LEADER **",
+            GripAction::HatchOrigin => "** ORIGIN POINT **",
+            GripAction::HatchAngle => "** HATCH ANGLE **",
+            GripAction::HatchScale => "** HATCH SCALE **",
         }
     }
     /// Whether the option needs a point (or value); the others act at once.
     pub fn needs_point(self) -> bool {
-        !matches!(self, GripAction::RemoveVertex | GripAction::ToLine | GripAction::FlipArrow)
+        !matches!(self, GripAction::RemoveVertex | GripAction::ToLine | GripAction::FlipArrow | GripAction::CycleJustify)
     }
 }
 
@@ -401,13 +433,35 @@ pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
             if matches!(d.kind, DimKind::Linear { .. } | DimKind::Aligned) && (index == 0 || index == 1) {
                 v.push(GripAction::FlipArrow);
             }
+            // A radius/diameter dimension's leader grip (the point on the circle/arc, index 2)
+            // can flip which way the arrowhead points too, the same as a linear dimension's.
+            if matches!(d.kind, DimKind::Radius | DimKind::Diameter) && index == 2 {
+                v.push(GripAction::FlipArrow);
+            }
             if crate::assoc::point_name(index).is_some_and(|n| d.assoc.iter().any(|a| a.point == n)) {
                 v.push(GripAction::StretchGroup);
             }
             v
         }
+        EntityKind::Text(_) if index == 0 => vec![GripAction::CycleJustify],
+        EntityKind::MLeader(m) if index == mleader_landing_index(m) => {
+            let mut v = vec![GripAction::AddLeader];
+            if !m.leaders.is_empty() {
+                v.push(GripAction::RemoveLeader);
+            }
+            v
+        }
+        EntityKind::Hatch(h) if index == 0 && !h.solid && h.gradient.is_none() => {
+            vec![GripAction::HatchOrigin, GripAction::HatchAngle, GripAction::HatchScale]
+        }
         _ => Vec::new(),
     }
+}
+
+/// The index of a multileader's landing grip in [`EntityKind::grips`]'s order (every leader
+/// vertex, then the landing last).
+fn mleader_landing_index(m: &cadcraft_doc::MLeader) -> usize {
+    m.leaders.iter().map(|l| l.len()).sum()
 }
 
 /// The object after the multifunctional `action` on grip `index`, with the picked point `to`
@@ -519,13 +573,68 @@ pub fn grip_action(kind: &EntityKind, index: usize, action: GripAction, to: Opti
             match index {
                 0 => dm.marks.flip1 = !dm.marks.flip1,
                 1 => dm.marks.flip2 = !dm.marks.flip2,
+                // A radius/diameter dimension has one arrowhead (at the arc/circle, index 2);
+                // `flip1` doubles as its flip flag since the two kinds never use the same index.
+                2 if matches!(dm.kind, DimKind::Radius | DimKind::Diameter) => dm.marks.flip1 = !dm.marks.flip1,
                 _ => return None,
             }
             dm.block = None;
         }
+        (EntityKind::Text(t), GripAction::CycleJustify) => cycle_text_justify(t),
+        (EntityKind::MLeader(m), GripAction::AddLeader) => {
+            let to = to?;
+            crate::cmd::mleader_edit::add_leader_points(m, &[to]);
+        }
+        (EntityKind::MLeader(m), GripAction::RemoveLeader) => {
+            let to = to?;
+            if !crate::cmd::mleader_edit::remove_leader_at(m, to) {
+                return None;
+            }
+        }
+        (EntityKind::Hatch(h), GripAction::HatchOrigin) => h.origin = to?,
+        (EntityKind::Hatch(h), GripAction::HatchAngle) => {
+            let base = kind.grips().first().copied()?;
+            let ang = match (value, to) {
+                (Some(deg), _) => deg.to_radians(),
+                (None, Some(p)) if !p.near(base, EPS) => base.angle_to(p),
+                _ => return None,
+            };
+            h.angle = norm_angle(ang);
+        }
+        (EntityKind::Hatch(h), GripAction::HatchScale) => {
+            let base = kind.grips().first().copied()?;
+            let s = match (value, to) {
+                (Some(s), _) => s,
+                (None, Some(p)) => base.dist(p),
+                _ => return None,
+            };
+            if !(s > EPS && s.is_finite()) {
+                return None;
+            }
+            h.scale = s;
+        }
         _ => return None,
     }
     Some(k)
+}
+
+/// Cycle `t` to the next of the four common single-anchor justifications (Left, Center, Right,
+/// Middle), keeping the same point on screen (the way AutoCAD's JUSTIFYTEXT command does):
+/// Aligned and Fit are skipped, since they need a second point and can't be reached this way.
+fn cycle_text_justify(t: &mut cadcraft_doc::Text) {
+    const ORDER: [(HAlign, VAlign); 4] =
+        [(HAlign::Left, VAlign::Baseline), (HAlign::Center, VAlign::Baseline), (HAlign::Right, VAlign::Baseline), (HAlign::Middle, VAlign::Baseline)];
+    let at = t.justify_point();
+    let cur = ORDER.iter().position(|&(h, v)| h == t.halign && v == t.valign).unwrap_or(0);
+    let (h, v) = ORDER[(cur + 1) % ORDER.len()];
+    t.halign = h;
+    t.valign = v;
+    if h == HAlign::Left && v == VAlign::Baseline {
+        t.insert = at.to3(t.insert.z);
+        t.align_pt = None;
+    } else {
+        t.align_pt = Some(at.to3(t.insert.z));
+    }
 }
 
 /// The transform for a multi-functional grip mode about `base` with the dragged point `to`.

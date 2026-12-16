@@ -12,6 +12,11 @@ use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use crate::CadApp;
 use crate::theme::Tokens;
 
+/// How long the cursor rests over a multifunctional grip before its menu opens on its own
+/// (AutoCAD's hover-triggered grip menu; `crate::context_menu::HOLD_SECS` is the analogous delay
+/// for the held-right-click command menu).
+const GRIP_HOVER_SECS: f64 = 0.6;
+
 /// World ↔ screen transform for the canvas rect.
 #[derive(Clone, Copy, Debug)]
 pub struct Xf {
@@ -122,8 +127,15 @@ pub struct CanvasState {
     pub grip_dyn: crate::grip_dyn::GripDyn,
     /// A GRIP edit was running last frame (its grips go cold when it ends).
     grip_editing: bool,
-    /// The grip whose menu (Stretch, Add Vertex, Lengthen…) a right-click opened.
+    /// The grip whose menu (Stretch, Add Vertex, Lengthen…) a right-click or a hover opened.
     grip_menu: Option<(Handle, usize)>,
+    /// The click or hover that opened `grip_menu` isn't a click elsewhere, so it is drawn and
+    /// left open for one frame before the "click elsewhere closes it" check applies.
+    grip_menu_fresh: bool,
+    /// Where the cursor has been resting over a multifunctional grip, and since when
+    /// (`ui.input(|i| i.time)`): past [`GRIP_HOVER_SECS`] without moving off it, the grip menu
+    /// opens the way a right-click does (AutoCAD hovers a grip to show its menu).
+    grip_hover: Option<(Pos2, f64, (Handle, usize))>,
     /// Dynamic block grips of the selection (cached), the one being dragged, and the list grip
     /// whose choices are open (and whether it opened this frame).
     pub(crate) dyn_grips: crate::dyngrips::Cache,
@@ -1566,7 +1578,17 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     // previews that read `Session::ctrl_down` always see the current state. The engine
     // deliberately does not carry modifiers through `Input`, which is UI-agnostic (see PR
     // #407's Limits note: modifiers used to be dropped on the floor at this point).
+    let was_ctrl = app.session.ctrl_down;
     app.session.ctrl_down = mods.ctrl;
+    // Ctrl pressed (not just held) while a grip is hot cycles its multifunctional options —
+    // AutoCAD's Ctrl-cycling, the keyboard alternative to hovering the grip menu open.
+    if mods.ctrl
+        && !was_ctrl
+        && app.session.running.as_ref().is_some_and(|r| r.id == "grip")
+        && let Err(e) = app.session.grip_ctrl_cycle()
+    {
+        app.session.echo(e.to_string());
+    }
     // Shift, the same way (TRIM/EXTEND's shift-select swap, FILLET/CHAMFER's shift-select
     // sharp corner).
     app.session.shift_down = mods.shift;
@@ -1924,11 +1946,35 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     }
     // Right-click on a grip with options (polyline vertex, line end…) opens the grip menu.
     if inside && pressed_secondary && idle && !app.canvas.snap_menu {
-        app.canvas.grip_menu = grip_at(app, &xf, hover_pos).filter(|g| !grip_options(app, *g).is_empty());
+        let g = grip_at(app, &xf, hover_pos).filter(|g| !grip_options(app, *g).is_empty());
+        if g.is_some() && g != app.canvas.grip_menu {
+            app.canvas.grip_menu_fresh = true;
+        }
+        app.canvas.grip_menu = g;
+    }
+    // Hovering a multifunctional grip for GRIP_HOVER_SECS without moving off it shows the same
+    // menu without the click (AutoCAD's multifunctional grips: "Just hover over the grip of a
+    // compatible object without clicking and choose one of the available options.").
+    if inside && idle && !app.canvas.snap_menu && app.canvas.grip_menu.is_none() {
+        let now = ui.input(|i| i.time);
+        let here = hover_pos.and_then(|hp| grip_at(app, &xf, Some(hp)).map(|g| (hp, g))).filter(|(_, g)| !grip_options(app, *g).is_empty());
+        match (here, app.canvas.grip_hover) {
+            (Some((hp, g)), Some((hp0, t0, g0))) if g == g0 && hp.distance(hp0) <= 3.0 => {
+                if now - t0 >= GRIP_HOVER_SECS {
+                    app.canvas.grip_menu = Some(g);
+                    app.canvas.grip_menu_fresh = true;
+                    app.canvas.grip_hover = None;
+                }
+            }
+            (Some((hp, g)), _) => app.canvas.grip_hover = Some((hp, now, g)),
+            (None, _) => app.canvas.grip_hover = None,
+        }
+    } else if !inside || app.canvas.grip_menu.is_some() {
+        app.canvas.grip_hover = None;
     }
     crate::dyngrips::menu(app, ui.ctx(), &xf);
     if idle && !app.canvas.snap_menu && app.canvas.grip_menu.is_some() {
-        grip_menu(app, &resp);
+        grip_menu(app, ui.ctx(), &xf);
     } else if idle || app.canvas.snap_menu {
         crate::context_menu::show(app, &resp);
     }
@@ -2882,38 +2928,47 @@ fn grip_options(app: &CadApp, (h, i): (Handle, usize)) -> Vec<cadcraft_engine::g
 /// an extension origin), Continue Dimension and Baseline Dimension run those commands from this
 /// dimension instead, as AutoCAD's dimension grip menu does; "Stretch Dimension Group" appears
 /// when that definition point is associated with an object (`Dimension::assoc`), and also moves
-/// the associated object's point so the two stay consistent.
-fn grip_menu(app: &mut CadApp, resp: &egui::Response) {
-    let Some(g @ (h, _)) = app.canvas.grip_menu else { return };
+/// the associated object's point so the two stay consistent. Opened by a right-click on the grip
+/// or, as in AutoCAD, by resting the cursor on it for [`GRIP_HOVER_SECS`] (see the caller); drawn
+/// as a floating menu at the grip (not an egui `context_menu`, so hovering can open it too, not
+/// only a secondary click).
+fn grip_menu(app: &mut CadApp, ctx: &egui::Context, xf: &Xf) {
+    let Some(g @ (h, i)) = app.canvas.grip_menu else { return };
     let options = grip_options(app, g);
     let chain = dimension_chain_commands(app, h);
+    let Some(at) = app.session.state().ok().and_then(|st| st.doc.entity(h).map(|e| e.kind.grips())).and_then(|gs| gs.get(i).copied()) else {
+        app.canvas.grip_menu = None;
+        return;
+    };
+    let gs = app.session.settings.gripsize as f32;
+    let pos = xf.to_screen(at) + vec2(gs, gs);
     let mut chosen: Option<Option<cadcraft_engine::grips::GripAction>> = None;
     let mut chain_choice: Option<&'static str> = None;
-    let open = resp
-        .context_menu(|ui| {
+    let area = egui::Area::new(egui::Id::unique(("cc-grip-menu", h, i))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
             let vertex = options.contains(&cadcraft_engine::grips::GripAction::RemoveVertex);
             if ui.button(crate::i18n::t(if vertex { "Stretch Vertex" } else { "Stretch" })).clicked() {
                 chosen = Some(None);
-                ui.close();
             }
             for a in &options {
                 if ui.button(crate::i18n::t(a.label())).clicked() {
                     chosen = Some(Some(*a));
-                    ui.close();
                 }
             }
             if !chain.is_empty() {
                 ui.separator();
             }
-            for (id, label) in chain {
+            for &(id, label) in &chain {
                 if ui.button(crate::i18n::t(label)).clicked() {
                     chain_choice = Some(id);
-                    ui.close();
                 }
             }
-        })
-        .is_some();
-    if !open || chosen.is_some() || chain_choice.is_some() {
+        });
+    });
+    // The click or hover that opened the menu this frame isn't a click elsewhere.
+    let fresh = std::mem::take(&mut app.canvas.grip_menu_fresh);
+    let clicked_elsewhere = !fresh && ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer();
+    if chosen.is_some() || chain_choice.is_some() || clicked_elsewhere || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.canvas.grip_menu = None;
     }
     if let Some(id) = chain_choice {

@@ -99,10 +99,28 @@ fn add_leaders(s: &mut Session, h: Handle, pts: &[Vec2]) -> Result<()> {
     }
     s.doc_mut()?.modify_entity(h, |e| {
         if let EntityKind::MLeader(m) = &mut e.kind {
-            m.leaders.extend(pts.iter().map(|p| vec![v3(*p)]));
+            add_leader_points(m, pts);
         }
     })?;
     Ok(())
+}
+
+/// Push one more leader (arrowhead at `pts`, landing unchanged); the grip menu's Add Leader
+/// does exactly this to the hot grip's multileader, so the two share this one place.
+pub(crate) fn add_leader_points(m: &mut MLeader, pts: &[Vec2]) {
+    m.leaders.extend(pts.iter().map(|p| vec![v3(*p)]));
+}
+
+/// Drop the leader nearest `p`; `false` when there was none. The grip menu's Remove Leader
+/// shares this with the MLEADEREDIT command.
+pub(crate) fn remove_leader_at(m: &mut MLeader, p: Vec2) -> bool {
+    match nearest_leader(m, p) {
+        Some(i) if i < m.leaders.len() => {
+            m.leaders.remove(i);
+            true
+        }
+        _ => false,
+    }
 }
 
 fn remove_leaders(s: &mut Session, h: Handle, idx: &[usize]) -> Result<()> {

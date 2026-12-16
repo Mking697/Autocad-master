@@ -222,6 +222,13 @@ pub trait Interactive: Send {
     fn begin(&mut self, _s: &mut Session) -> Result<Step> {
         Ok(Step::Continue)
     }
+    /// Ctrl pressed while a grip is hot: advance a multifunctional grip's cycle of options
+    /// (Stretch itself first, then each of its `GripAction`s in order), the way clicking a grip
+    /// menu entry would, without opening the menu (AutoCAD's Ctrl-cycling). Commands other than
+    /// the hot-grip edit have nothing to cycle and ignore it.
+    fn ctrl_cycle(&mut self, _s: &mut Session) -> Result<Step> {
+        Ok(Step::Continue)
+    }
     /// Rubber-band geometry for the cursor position.
     fn preview(&self, _s: &Session, _cursor: Vec2) -> Vec<EntityKind> {
         Vec::new()

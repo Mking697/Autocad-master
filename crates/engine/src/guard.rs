@@ -66,6 +66,12 @@ impl Interactive for Guarded {
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         catch_unwind(AssertUnwindSafe(|| self.inner.begin(s))).unwrap_or_else(|p| Err(self.internal(&*p)))
     }
+    fn ctrl_cycle(&mut self, s: &mut Session) -> Result<Step> {
+        if let Some(m) = self.broken.get() {
+            return Err(EngineError::Internal(self.inner.name().to_ascii_lowercase(), m.into()));
+        }
+        catch_unwind(AssertUnwindSafe(|| self.inner.ctrl_cycle(s))).unwrap_or_else(|p| Err(self.internal(&*p)))
+    }
     fn preview(&self, s: &Session, cursor: Vec2) -> Vec<EntityKind> {
         if self.broken.get().is_some() {
             return Vec::new();

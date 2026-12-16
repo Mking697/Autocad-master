@@ -355,3 +355,138 @@ fn grip_option_json_form() {
         assert!(s.execute("grip.option", &p).is_err(), "{p}");
     }
 }
+
+// ---------------- U5: hover/Ctrl-cycle multifunctional grips (text, mleader, hatch, radial dim) ----------------
+
+#[test]
+fn radius_dimension_arrow_grip_flip_arrow() {
+    let mut s = Session::new();
+    let r = s.execute("dimradius", &json!({ "center": [0.0, 0.0], "point": [5.0, 0.0] })).unwrap();
+    let dm = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+    s.set_selection(vec![dm]);
+    let flip1 = |s: &Session| match &s.doc().unwrap().entity(dm).unwrap().kind {
+        EntityKind::Dimension(d) => d.marks.flip1,
+        k => panic!("not a dimension: {k:?}"),
+    };
+    assert!(!flip1(&s));
+    // Grip 2 (defpt, the arrowhead end) offers only Flip Arrow besides Stretch.
+    s.start_grip_edit(&[(dm, 2)]).unwrap();
+    assert!(s.prompt_text().contains("Flip arrow"), "{}", s.prompt_text());
+    typed(&mut s, &["F"]);
+    assert!(s.running.is_none(), "Flip Arrow acts at once");
+    assert!(flip1(&s));
+    // Toggles back.
+    s.start_grip_edit(&[(dm, 2)]).unwrap();
+    typed(&mut s, &["F"]);
+    assert!(!flip1(&s));
+}
+
+#[test]
+fn text_grip_cycles_justification_in_place() {
+    let mut s = Session::new();
+    let r = s.execute("text", &json!({ "at": [3.0, 4.0], "text": "hi", "height": 1.0 })).unwrap();
+    let h = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+    s.set_selection(vec![h]);
+    let anchor = |s: &Session| match &s.doc().unwrap().entity(h).unwrap().kind {
+        EntityKind::Text(t) => (t.justify_point(), t.halign, t.valign),
+        k => panic!("not text: {k:?}"),
+    };
+    let (p0, h0, v0) = anchor(&s);
+    assert!(near(p0, 3.0, 4.0));
+    s.start_grip_edit(&[(h, 0)]).unwrap();
+    assert!(s.prompt_text().contains("Justify"), "{}", s.prompt_text());
+    typed(&mut s, &["J"]);
+    assert!(s.running.is_none(), "Justify acts at once");
+    let (p1, h1, v1) = anchor(&s);
+    assert!(near(p1, 3.0, 4.0), "the anchor stays where it was: {p1:?}");
+    assert!((h1, v1) != (h0, v0), "the justification changed");
+    // Cycling four times (Left/Center/Right/Middle) returns to the start.
+    for _ in 0..3 {
+        s.start_grip_edit(&[(h, 0)]).unwrap();
+        typed(&mut s, &["J"]);
+    }
+    assert_eq!(anchor(&s), (p0, h0, v0));
+}
+
+#[test]
+fn mleader_landing_grip_add_and_remove_leader() {
+    let mut s = Session::new();
+    let r = s.execute("mleader", &json!({ "points": [[0.0, 0.0], [5.0, 2.0]], "text": "note" })).unwrap();
+    let h = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+    let leaders = |s: &Session| match &s.doc().unwrap().entity(h).unwrap().kind {
+        EntityKind::MLeader(m) => m.leaders.len(),
+        k => panic!("not a multileader: {k:?}"),
+    };
+    assert_eq!(leaders(&s), 1);
+    s.set_selection(vec![h]);
+    // The landing grip is the last one (every leader vertex, then the landing); it shifts after
+    // Add Leader pushes a new leader vertex in front of it, so it is recomputed each time.
+    let landing = s.grips_of(h).unwrap().len() - 1;
+    s.start_grip_edit(&[(h, landing)]).unwrap();
+    assert!(s.prompt_text().contains("Add leader"), "{}", s.prompt_text());
+    typed(&mut s, &["A", "-5,2"]);
+    assert!(s.running.is_none());
+    assert_eq!(leaders(&s), 2);
+    // With two leaders, Remove leader is offered and drops the one nearest the picked point.
+    let landing = s.grips_of(h).unwrap().len() - 1;
+    s.start_grip_edit(&[(h, landing)]).unwrap();
+    assert!(s.prompt_text().contains("Remove leader"), "{}", s.prompt_text());
+    typed(&mut s, &["R", "-5,2"]);
+    assert!(s.running.is_none());
+    assert_eq!(leaders(&s), 1);
+}
+
+#[test]
+fn hatch_control_grip_origin_angle_and_scale() {
+    let mut s = Session::new();
+    pline(&mut s, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], true);
+    let r = s.execute("hatch", &json!({ "points": [[5.0, 5.0]], "pattern": "ANSI31" })).unwrap();
+    let h = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+    s.set_selection(vec![h]);
+    s.start_grip_edit(&[(h, 0)]).unwrap();
+    assert!(s.prompt_text().contains("Origin point"), "{}", s.prompt_text());
+    assert!(s.prompt_text().contains("Hatch Angle"), "{}", s.prompt_text());
+    assert!(s.prompt_text().contains("Hatch Scale"), "{}", s.prompt_text());
+    typed(&mut s, &["O", "1,1"]);
+    assert!(s.running.is_none());
+    let hatch = |s: &Session| match &s.doc().unwrap().entity(h).unwrap().kind {
+        EntityKind::Hatch(ht) => ht.clone(),
+        k => panic!("not a hatch: {k:?}"),
+    };
+    assert!(near(hatch(&s).origin, 1.0, 1.0));
+    s.start_grip_edit(&[(h, 0)]).unwrap();
+    typed(&mut s, &["HA", "45"]);
+    assert!((hatch(&s).angle.to_degrees() - 45.0).abs() < 1e-6, "{}", hatch(&s).angle.to_degrees());
+    s.start_grip_edit(&[(h, 0)]).unwrap();
+    typed(&mut s, &["HS", "2.5"]);
+    assert!((hatch(&s).scale - 2.5).abs() < 1e-9, "{}", hatch(&s).scale);
+}
+
+#[test]
+fn ctrl_cycle_steps_stretch_then_each_option_then_wraps() {
+    let mut s = Session::new();
+    let h = pline(&mut s, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], false);
+    s.set_selection(vec![h]);
+    // The grip at (10,0) is a vertex with two options besides Stretch: Add/Remove vertex.
+    let vtx = grip_index(&s, h, 10.0, 0.0);
+    s.start_grip_edit(&[(h, vtx)]).unwrap();
+    assert!(s.prompt_text().contains("** STRETCH **"), "{}", s.prompt_text());
+    s.grip_ctrl_cycle().unwrap();
+    assert!(s.prompt_text().contains("** ADD VERTEX **"), "{}", s.prompt_text());
+    s.grip_ctrl_cycle().unwrap();
+    assert!(s.prompt_text().contains("** REMOVE VERTEX **"), "{}", s.prompt_text());
+    // One more Ctrl press wraps back to plain Stretch, same as the right-click menu's own list.
+    s.grip_ctrl_cycle().unwrap();
+    assert!(s.prompt_text().contains("** STRETCH **"), "wraps back to Stretch: {}", s.prompt_text());
+    // Committing the currently-cycled option (Add Vertex) works exactly as choosing it would.
+    s.grip_ctrl_cycle().unwrap();
+    typed(&mut s, &["15,5"]);
+    assert!(s.running.is_none());
+    assert_eq!(vertices(&s, h).len(), 4);
+    // Ctrl-cycle with no grip edit running (or some other command) is a harmless no-op.
+    s.grip_ctrl_cycle().unwrap();
+    s.cmdline("line").unwrap();
+    s.grip_ctrl_cycle().unwrap();
+    assert!(s.running.is_some(), "the unrelated command keeps running");
+    s.cancel();
+}

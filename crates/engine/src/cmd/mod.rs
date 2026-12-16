@@ -25,7 +25,7 @@ mod layer;
 mod layout;
 mod lisp;
 mod mleader_content;
-mod mleader_edit;
+pub(crate) mod mleader_edit;
 mod modify;
 mod modify2;
 mod mtext_opts;
