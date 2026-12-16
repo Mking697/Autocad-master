@@ -64,6 +64,7 @@ pub fn default_labels() -> RoomLabels {
         corner_outer: "Corner Panel (Outer)".into(),
         corner_inner: "Corner Panel (Inner)".into(),
         roof: "Roof Panel".into(),
+        floor: "Floor Panel".into(),
         door_top_outer: "Door Top Panel (Outer)".into(),
         door_top_inner: "Door Top Panel (Inner)".into(),
     }

@@ -95,6 +95,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
     let lbl = room.labels.clone().unwrap_or_else(default_labels);
     let rs = room_skin(room);
     let l_cut = room.l_cut.unwrap_or_else(|| l_cut_default(room.wall_th));
+    let floor_label = |d: &str| if d.is_empty() { lbl.floor.clone() } else { d.to_string() };
 
     // ---- floor -------------------------------------------------------------
     if room.floor.fitted
@@ -103,7 +104,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
         if room.floor.kind == FloorKind::PufSlab {
             let a = area(floor.w, floor.l, 1);
             rows.push(BoqRow {
-                desc: room.floor.desc.clone(),
+                desc: floor_label(&room.floor.desc),
                 panel_w: Some(floor.w),
                 panel_l: Some(floor.l),
                 panel_qty: Some(1),
@@ -115,7 +116,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
         } else {
             let desc = match &room.floor.layers {
                 Some(layers) if !layers.is_empty() => floor_desc(layers, room.floor.th),
-                _ => room.floor.desc.clone(),
+                _ => floor_label(&room.floor.desc),
             };
             for (w, qty) in tally(floor.widths.as_deref().unwrap_or(&[])) {
                 let a = area(w, floor.panel_length, qty);

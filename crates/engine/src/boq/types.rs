@@ -185,6 +185,7 @@ pub struct RoomLabels {
     pub corner_outer: String,
     pub corner_inner: String,
     pub roof: String,
+    pub floor: String,
     pub door_top_outer: String,
     pub door_top_inner: String,
 }
