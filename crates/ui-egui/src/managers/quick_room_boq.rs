@@ -1,11 +1,16 @@
 //! Quick Room BOQ: a pure numeric calculator, matching how the owner's old standalone BOQ
-//! calculator worked — type a room's outer dimensions and wall/floor/module settings (plus any
+//! calculator worked -- type a room's outer dimensions and wall/floor/module settings (plus any
 //! doors), and get the same PUF panel fabrication BOQ `boqpuf` produces for a real drawing, with
 //! no boundary polyline or meta attribute block needed. It builds a fully synthetic `RoomSpec`
 //! JSON (a rectangle, `[(0,0),(W,0),(W,L),(0,L)]`, the same known-good winding `boqpuf`'s own
 //! test fixture uses) and runs it through `boqpuf` via `app.run`, exactly like the `boq`/
-//! `boqpuf` dialogs' live preview + CSV/XLSX export pattern — this dialog never touches the
+//! `boqpuf` dialogs' live preview + CSV/XLSX export pattern -- this dialog never touches the
 //! drawing at all, so it works with nothing open.
+//!
+//! Multiple rooms: "+ Add Room" keeps a list of rooms (tabs along the top switch which one the
+//! form below is editing); every room is sent to `boqpuf` in one `job`, so each gets its own
+//! separate BOQ block -- matching how selecting several rooms on canvas for the BOQPUF dialog
+//! already combines into one job with one block per room (`crate::managers::boqpuf`).
 
 use egui::RichText;
 use serde_json::{Value, json};
@@ -18,14 +23,14 @@ const XLSX_ID: &str = "quick_room_boq_export_xlsx";
 const MSG_ID: &str = "quick_room_boq_export_msg";
 
 /// The outline's edge index for each wall, in the winding `boqpuf`'s fixture uses: edge 0 is
-/// point0→point1 ("South"), 1 is point1→point2 ("East"), 2 is point2→point3 ("North"), 3 is
-/// point3→point0 ("West").
+/// point0->point1 ("South"), 1 is point1->point2 ("East"), 2 is point2->point3 ("North"), 3 is
+/// point3->point0 ("West").
 const WALLS: [&str; 4] = ["South (edge 0)", "East (edge 1)", "North (edge 2)", "West (edge 3)"];
 
 /// A material + thickness skin, simplified to one value for both the outer and inner face (the
 /// shop's own default skin is always symmetric this way; a draftsman who genuinely needs
 /// different outer/inner materials still has the full `PartialSkinPair` available through the
-/// JSON/drawing paths — this quick calculator trades that rare case for one field instead of
+/// JSON/drawing paths -- this quick calculator trades that rare case for one field instead of
 /// four per surface).
 #[derive(Clone, Debug)]
 struct SkinField {
@@ -67,6 +72,8 @@ impl Default for DoorRow {
     }
 }
 
+/// One room's worth of the form. Several of these make up a [`DialogState`]'s `rooms` list; each
+/// independently builds its own `RoomSpec` JSON via [`build_room`] and so gets its own BOQ block.
 #[derive(Clone, Debug)]
 struct FormState {
     name: String,
@@ -84,14 +91,13 @@ struct FormState {
     /// Kept as `f64` so the same `num_field` widget as every other dimension can edit it; rounded
     /// and range-checked in [`build_room`].
     max_split_pieces: f64,
-    density: f64,
     /// The room's default skin (what a wall panel gets). Ceiling starts equal to this but is its
     /// own independently editable field, matching how AutoCAD/the drawing path already lets a
     /// wall, ceiling, floor or door each carry its own skin override.
     wall_skin: SkinField,
     ceil_skin: SkinField,
     /// Unlike wall/ceiling, floor and (per-door, see `DoorRow::skin`) always show an explicit
-    /// picker rather than silently inheriting the wall's — a floor's skin was easy to leave
+    /// picker rather than silently inheriting the wall's -- a floor's skin was easy to leave
     /// unset and blank before `FloorSpec` even had the field (see RoomLabels.floor's own history).
     floor_skin: SkinField,
     doors: Vec<DoorRow>,
@@ -113,7 +119,6 @@ impl Default for FormState {
             corner_leg: 300.0,
             min_panel_width: 150.0,
             max_split_pieces: 2.0,
-            density: 40.0,
             wall_skin: SkinField::default(),
             ceil_skin: SkinField::default(),
             floor_skin: SkinField::default(),
@@ -122,7 +127,31 @@ impl Default for FormState {
     }
 }
 
-/// `v` as a positive finite number, or a plain-language error naming the field — the guard
+/// A fresh room for "+ Add Room": same defaults, but named distinctly so two rooms' BOQ block
+/// titles (`"{wallTh}mm ({name})"`) never collide in the live preview or export.
+fn new_room(n: usize) -> FormState {
+    FormState { name: format!("Room {n}"), ..FormState::default() }
+}
+
+/// The dialog's full state: every room in the job, which one the form below is currently
+/// editing, the job number and the one density shared by the whole job -- `JobSpec` only carries
+/// one density for every room in it (real PUF chemical batches aren't mixed per room), so this
+/// lives above the room list rather than inside each [`FormState`].
+#[derive(Clone, Debug)]
+struct DialogState {
+    job_no: String,
+    density: f64,
+    rooms: Vec<FormState>,
+    current: usize,
+}
+
+impl Default for DialogState {
+    fn default() -> Self {
+        DialogState { job_no: String::new(), density: 40.0, rooms: vec![FormState::default()], current: 0 }
+    }
+}
+
+/// `v` as a positive finite number, or a plain-language error naming the field -- the guard
 /// between hostile numeric input (NaN, negative, zero) and the engine, which this calculator's
 /// every field needs since nothing here comes from the drawing.
 fn positive(v: f64, label: &str) -> Result<f64, String> {
@@ -142,8 +171,8 @@ fn skin_row(ui: &mut egui::Ui, id: impl egui::AsIdSalt, label: &str, skin: &mut 
     });
 }
 
-/// Builds the `room` RoomSpec JSON from the form, or a plain-language error if any field is
-/// missing, non-finite or out of range. Never calls into the engine itself: the caller only
+/// Builds the `room` RoomSpec JSON from one room's form, or a plain-language error if any field
+/// is missing, non-finite or out of range. Never calls into the engine itself: the caller only
 /// passes this on to `app.run` once it is `Ok`.
 fn build_room(st: &FormState) -> Result<Value, String> {
     let w = positive(st.w, "Width (W)")?;
@@ -180,7 +209,7 @@ fn build_room(st: &FormState) -> Result<Value, String> {
             return Err(format!("Door {}: wall selection is invalid", i + 1));
         }
         if !used_walls.insert(d.wall) {
-            return Err(format!("Door {}: {} already has a door on it — only one door per wall", i + 1, WALLS[d.wall]));
+            return Err(format!("Door {}: {} already has a door on it -- only one door per wall", i + 1, WALLS[d.wall]));
         }
         let label = if d.label.trim().is_empty() { "Flush Door PP".to_string() } else { d.label.trim().to_string() };
         let clear_w = positive(d.clear_w, &format!("Door {}'s clear width", i + 1))?;
@@ -213,144 +242,202 @@ fn build_room(st: &FormState) -> Result<Value, String> {
     }))
 }
 
-/// The full `boqpuf` parameters (`room` + `density`), or the same error [`build_room`] would
-/// give, plus a density check of its own.
-fn build_params(st: &FormState) -> Result<Value, String> {
-    let room = build_room(st)?;
-    let density = positive(st.density, "Density")?;
-    Ok(json!({"room": room, "density": density}))
+/// The full `boqpuf` `{"job": {...}}` parameters for every room in the dialog, or the first
+/// error any room's [`build_room`] (or the shared density) gives, named by that room's own tab
+/// so a mistake in room 3 of 5 doesn't read as a mistake in room 1.
+fn build_job(ds: &DialogState) -> Result<Value, String> {
+    if ds.rooms.is_empty() {
+        return Err("Add at least one room".into());
+    }
+    let density = positive(ds.density, "Density")?;
+    let mut rooms = Vec::with_capacity(ds.rooms.len());
+    for (i, r) in ds.rooms.iter().enumerate() {
+        let room = build_room(r).map_err(|e| {
+            let label = if r.name.trim().is_empty() { format!("Room {}", i + 1) } else { r.name.trim().to_string() };
+            format!("{label}: {e}")
+        })?;
+        rooms.push(room);
+    }
+    Ok(json!({"job": {"jobNo": ds.job_no, "density": density, "rooms": rooms}}))
+}
+
+/// One room's full form (dimensions, skins, floor, doors) -- everything but the job-level fields
+/// (job number, density, which room is selected), which the caller already drew in the tab bar.
+fn room_form(ui: &mut egui::Ui, st: &mut FormState) {
+    ui.horizontal(|ui| {
+        ui.label("Room name");
+        ui.text_edit_singleline(&mut st.name);
+    });
+    egui::Grid::new("quick_room_boq_dims").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
+        let l = ui.label("Width W (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_w", st.w, Some(l.id)) {
+            st.w = v;
+        }
+        ui.end_row();
+        let l = ui.label("Length L (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_l", st.l, Some(l.id)) {
+            st.l = v;
+        }
+        ui.end_row();
+        let l = ui.label("Height H (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_h", st.h, Some(l.id)) {
+            st.h = v;
+        }
+        ui.end_row();
+        let l = ui.label("Wall thickness (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_wallth", st.wall_th, Some(l.id)) {
+            st.wall_th = v;
+        }
+        ui.end_row();
+        let l = ui.label("Ceiling thickness (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_ceilth", st.ceil_th, Some(l.id)) {
+            st.ceil_th = v;
+        }
+        ui.end_row();
+        let l = ui.label("Module / panel width (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_module", st.module, Some(l.id)) {
+            st.module = v;
+        }
+        ui.end_row();
+        let l = ui.label("Corner leg (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_cornerleg", st.corner_leg, Some(l.id)) {
+            st.corner_leg = v;
+        }
+        ui.end_row();
+        let l = ui.label("Min panel width (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_minpanel", st.min_panel_width, Some(l.id)) {
+            st.min_panel_width = v;
+        }
+        ui.end_row();
+        let l = ui.label("Max split pieces");
+        if let Some(v) = super::num_field(ui, "qrb_maxsplit", st.max_split_pieces, Some(l.id)) {
+            st.max_split_pieces = v;
+        }
+        ui.end_row();
+    });
+    skin_row(ui, "qrb_wallskin", "Wall skin", &mut st.wall_skin);
+    skin_row(ui, "qrb_ceilskin", "Ceiling skin", &mut st.ceil_skin);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Floor:");
+        ui.selectable_value(&mut st.floor_panelised, false, "PUF Slab");
+        ui.selectable_value(&mut st.floor_panelised, true, "Panelised");
+    });
+    egui::Grid::new("quick_room_boq_floor").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
+        let l = ui.label("Floor thickness (mm)");
+        if let Some(v) = super::num_field(ui, "qrb_floorth", st.floor_th, Some(l.id)) {
+            st.floor_th = v;
+        }
+        ui.end_row();
+        if st.floor_panelised {
+            let l = ui.label("Floor module (mm)");
+            if let Some(v) = super::num_field(ui, "qrb_floormodule", st.floor_module, Some(l.id)) {
+                st.floor_module = v;
+            }
+            ui.end_row();
+        }
+    });
+    skin_row(ui, "qrb_floorskin", "Floor skin", &mut st.floor_skin);
+    ui.separator();
+    ui.label(RichText::new("Doors").strong());
+    let mut remove_at = None;
+    for (i, d) in st.doors.iter_mut().enumerate() {
+        ui.push_id(i, |ui| {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("qrb_door_wall", i)).selected_text(WALLS[d.wall.min(WALLS.len() - 1)]).show_ui(ui, |ui| {
+                    for (wi, name) in WALLS.iter().enumerate() {
+                        if ui.selectable_label(d.wall == wi, *name).clicked() {
+                            d.wall = wi;
+                        }
+                    }
+                });
+                ui.add(egui::TextEdit::singleline(&mut d.label).desired_width(140.0).hint_text("Label"));
+                let l = ui.label("Clear W");
+                if let Some(v) = super::num_field(ui, ("qrb_door_cw", i), d.clear_w, Some(l.id)) {
+                    d.clear_w = v;
+                }
+                let l = ui.label("Clear H");
+                if let Some(v) = super::num_field(ui, ("qrb_door_ch", i), d.clear_h, Some(l.id)) {
+                    d.clear_h = v;
+                }
+                let l = ui.label("Module W");
+                if let Some(v) = super::num_field(ui, ("qrb_door_mw", i), d.module_w, Some(l.id)) {
+                    d.module_w = v;
+                }
+                if ui.small_button("\u{2715}").on_hover_text("Remove this door").clicked() {
+                    remove_at = Some(i);
+                }
+            });
+            skin_row(ui, ("qrb_door_skin", i), "Door skin", &mut d.skin);
+        });
+    }
+    if let Some(i) = remove_at {
+        st.doors.remove(i);
+    }
+    if ui.button("+ Add door").clicked() {
+        st.doors.push(DoorRow::default());
+    }
 }
 
 /// Show the Quick Room BOQ dialog. Returns `None` always, same reasoning as `boq`/`boqpuf`:
 /// every interaction runs `boqpuf` itself through `app.run`.
 pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::Action {
-    let mut st = super::temp::<FormState>(ctx, STATE_ID).unwrap_or_default();
+    let mut ds = super::temp::<DialogState>(ctx, STATE_ID).unwrap_or_default();
     let mut path = super::temp::<String>(ctx, PATH_ID).unwrap_or_else(|| "quick_room_boq.csv".to_string());
     let mut xlsx = super::temp::<bool>(ctx, XLSX_ID).unwrap_or(false);
     let mut msg = super::temp::<String>(ctx, MSG_ID);
 
-    egui::Window::new("Quick Room BOQ").open(open).collapsible(true).resizable(true).default_width(700.0).default_height(680.0).show(ctx, |ui| {
+    egui::Window::new("Quick Room BOQ").open(open).collapsible(true).resizable(true).default_width(760.0).default_height(720.0).show(ctx, |ui| {
         ui.horizontal(|ui| {
-            ui.label("Room name");
-            ui.text_edit_singleline(&mut st.name);
+            ui.label("Job no.");
+            ui.add(egui::TextEdit::singleline(&mut ds.job_no).desired_width(100.0));
+            let l = ui.label("Density (kg/m\u{b3})");
+            if let Some(v) = super::num_field(ui, "qrb_density", ds.density, Some(l.id)) {
+                ds.density = v;
+            }
         });
-        egui::Grid::new("quick_room_boq_dims").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
-            let l = ui.label("Width W (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_w", st.w, Some(l.id)) {
-                st.w = v;
-            }
-            ui.end_row();
-            let l = ui.label("Length L (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_l", st.l, Some(l.id)) {
-                st.l = v;
-            }
-            ui.end_row();
-            let l = ui.label("Height H (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_h", st.h, Some(l.id)) {
-                st.h = v;
-            }
-            ui.end_row();
-            let l = ui.label("Wall thickness (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_wallth", st.wall_th, Some(l.id)) {
-                st.wall_th = v;
-            }
-            ui.end_row();
-            let l = ui.label("Ceiling thickness (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_ceilth", st.ceil_th, Some(l.id)) {
-                st.ceil_th = v;
-            }
-            ui.end_row();
-            let l = ui.label("Module / panel width (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_module", st.module, Some(l.id)) {
-                st.module = v;
-            }
-            ui.end_row();
-            let l = ui.label("Corner leg (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_cornerleg", st.corner_leg, Some(l.id)) {
-                st.corner_leg = v;
-            }
-            ui.end_row();
-            let l = ui.label("Min panel width (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_minpanel", st.min_panel_width, Some(l.id)) {
-                st.min_panel_width = v;
-            }
-            ui.end_row();
-            let l = ui.label("Max split pieces");
-            if let Some(v) = super::num_field(ui, "qrb_maxsplit", st.max_split_pieces, Some(l.id)) {
-                st.max_split_pieces = v;
-            }
-            ui.end_row();
-            let l = ui.label("Density (kg/m³)");
-            if let Some(v) = super::num_field(ui, "qrb_density", st.density, Some(l.id)) {
-                st.density = v;
-            }
-            ui.end_row();
-        });
-        skin_row(ui, "qrb_wallskin", "Wall skin", &mut st.wall_skin);
-        skin_row(ui, "qrb_ceilskin", "Ceiling skin", &mut st.ceil_skin);
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Floor:");
-            ui.selectable_value(&mut st.floor_panelised, false, "PUF Slab");
-            ui.selectable_value(&mut st.floor_panelised, true, "Panelised");
-        });
-        egui::Grid::new("quick_room_boq_floor").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
-            let l = ui.label("Floor thickness (mm)");
-            if let Some(v) = super::num_field(ui, "qrb_floorth", st.floor_th, Some(l.id)) {
-                st.floor_th = v;
-            }
-            ui.end_row();
-            if st.floor_panelised {
-                let l = ui.label("Floor module (mm)");
-                if let Some(v) = super::num_field(ui, "qrb_floormodule", st.floor_module, Some(l.id)) {
-                    st.floor_module = v;
-                }
-                ui.end_row();
-            }
-        });
-        skin_row(ui, "qrb_floorskin", "Floor skin", &mut st.floor_skin);
-        ui.separator();
-        ui.label(RichText::new("Doors").strong());
-        let mut remove_at = None;
-        for (i, d) in st.doors.iter_mut().enumerate() {
-            ui.push_id(i, |ui| {
+
+        // Room tabs: one per room in the job, each gets its own BOQ block (a 2-room job always
+        // means 2 blocks, never silently merged into one -- a real "combined" grouping, where a
+        // shared wall is deduplicated into one merged sheet, is a separate feature).
+        let mut remove_room = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, r) in ds.rooms.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt(("qrb_door_wall", i)).selected_text(WALLS[d.wall.min(WALLS.len() - 1)]).show_ui(ui, |ui| {
-                        for (wi, name) in WALLS.iter().enumerate() {
-                            if ui.selectable_label(d.wall == wi, *name).clicked() {
-                                d.wall = wi;
-                            }
-                        }
-                    });
-                    ui.add(egui::TextEdit::singleline(&mut d.label).desired_width(140.0).hint_text("Label"));
-                    let l = ui.label("Clear W");
-                    if let Some(v) = super::num_field(ui, ("qrb_door_cw", i), d.clear_w, Some(l.id)) {
-                        d.clear_w = v;
+                    let label = if r.name.trim().is_empty() { format!("Room {}", i + 1) } else { r.name.trim().to_string() };
+                    if ui.selectable_label(ds.current == i, label).clicked() {
+                        ds.current = i;
                     }
-                    let l = ui.label("Clear H");
-                    if let Some(v) = super::num_field(ui, ("qrb_door_ch", i), d.clear_h, Some(l.id)) {
-                        d.clear_h = v;
-                    }
-                    let l = ui.label("Module W");
-                    if let Some(v) = super::num_field(ui, ("qrb_door_mw", i), d.module_w, Some(l.id)) {
-                        d.module_w = v;
-                    }
-                    if ui.small_button("✕").on_hover_text("Remove this door").clicked() {
-                        remove_at = Some(i);
+                    if ds.rooms.len() > 1 && ui.small_button("\u{2715}").on_hover_text("Remove this room").clicked() {
+                        remove_room = Some(i);
                     }
                 });
-                skin_row(ui, ("qrb_door_skin", i), "Door skin", &mut d.skin);
-            });
-        }
-        if let Some(i) = remove_at {
-            st.doors.remove(i);
-        }
-        if ui.button("+ Add door").clicked() {
-            st.doors.push(DoorRow::default());
+            }
+            if ui.button("+ Add Room").clicked() {
+                ds.rooms.push(new_room(ds.rooms.len() + 1));
+                ds.current = ds.rooms.len() - 1;
+            }
+        });
+        if let Some(i) = remove_room {
+            ds.rooms.remove(i);
+            ds.current = ds.current.min(ds.rooms.len().saturating_sub(1));
         }
         ui.separator();
 
-        match build_params(&st) {
+        if let Some(room) = ds.rooms.get_mut(ds.current) {
+            // Scoped by the room's index so switching tabs doesn't carry a stale text-edit draft
+            // (egui keys a widget's transient state by id; every room reuses the same literal
+            // ids like "qrb_w" so they must be namespaced by which room is showing).
+            ui.push_id(ds.current, |ui| {
+                egui::ScrollArea::vertical().id_salt("quick_room_boq_form_scroll").max_height(300.0).show(ui, |ui| {
+                    room_form(ui, room);
+                });
+            });
+        }
+        ui.separator();
+
+        match build_job(&ds) {
             Err(e) => {
                 ui.label(RichText::new(e).color(egui::Color32::from_rgb(200, 60, 60)));
             }
@@ -362,7 +449,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                     if let Some(m) = r.get("message").and_then(Value::as_str) {
                         ui.label(m);
                     }
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("quick_room_boq_results_scroll").max_height(260.0).show(ui, |ui| {
                         if let Some(blocks) = r.get("blocks").and_then(Value::as_array) {
                             super::render_boq_blocks(ui, "quick_room_boq_table", blocks);
                         }
@@ -393,7 +480,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
         }
     });
 
-    super::set_temp(ctx, STATE_ID, st);
+    super::set_temp(ctx, STATE_ID, ds);
     super::set_temp(ctx, PATH_ID, path);
     super::set_temp(ctx, XLSX_ID, xlsx);
     if let Some(m) = msg {
@@ -422,6 +509,10 @@ mod tests {
             ],
             ..FormState::default()
         }
+    }
+
+    fn valid_dialog() -> DialogState {
+        DialogState { job_no: "T-1".into(), density: 40.0, rooms: vec![valid_form()], current: 0 }
     }
 
     #[test]
@@ -554,7 +645,7 @@ mod tests {
 
     #[test]
     fn opening_the_dialog_shows_a_live_preview_without_erroring() {
-        // Session::new() already starts with a fresh drawing, but this dialog never reads it —
+        // Session::new() already starts with a fresh drawing, but this dialog never reads it --
         // unlike `boqpuf`'s selection-driven dialog it needs no boundary/meta entities at all.
         let mut h = harness();
         let ctx = egui::Context::default();
@@ -569,8 +660,8 @@ mod tests {
     #[test]
     fn export_button_equivalent_writes_a_real_file_and_reports_success() {
         let mut h = harness();
-        let st = valid_form();
-        let params = build_params(&st).unwrap();
+        let ds = valid_dialog();
+        let params = build_job(&ds).unwrap();
         let dir = std::env::temp_dir().join(format!("cadcraft-quick-room-boq-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("quick_room_boq.csv");
@@ -580,5 +671,57 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         assert!(path.exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_job_of_two_rooms_builds_two_separate_blocks_not_one_merged_block() {
+        let mut h = harness();
+        let mut ds = valid_dialog();
+        let mut second = valid_form();
+        second.name = "Ante Room".into();
+        second.wall_th = 60.0;
+        second.doors.clear();
+        ds.rooms.push(second);
+        let params = build_job(&ds).unwrap();
+        let r = h.app.run("boqpuf", params).unwrap();
+        let blocks = r["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        let titles: Vec<&str> = blocks.iter().filter_map(|b| b["title"].as_str()).collect();
+        assert!(titles.iter().any(|t| t.contains("Freezer Room")), "{titles:?}");
+        assert!(titles.iter().any(|t| t.contains("Ante Room")), "{titles:?}");
+    }
+
+    #[test]
+    fn an_error_in_the_second_room_names_that_room_not_the_first() {
+        let mut ds = valid_dialog();
+        let mut bad = valid_form();
+        bad.name = "Bad Room".into();
+        bad.w = 0.0;
+        ds.rooms.push(bad);
+        let err = build_job(&ds).unwrap_err();
+        assert!(err.starts_with("Bad Room:"), "{err}");
+    }
+
+    #[test]
+    fn empty_room_list_is_a_clear_error_not_a_panic() {
+        let ds = DialogState { rooms: Vec::new(), ..DialogState::default() };
+        assert!(build_job(&ds).is_err());
+    }
+
+    #[test]
+    fn repeated_dialog_frames_never_panic_with_the_default_single_room_state() {
+        // The room tab's remove button is guarded (`ds.rooms.len() > 1`), so with the default
+        // single-room state there is no UI path that drops the room list to zero -- this
+        // repeated-frame pass is a plain regression guard against that invariant drifting.
+        let mut h = harness();
+        let ctx = egui::Context::default();
+        let mut open = true;
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                dialog(&mut h.app, ui.ctx(), &mut open);
+            })
+            .drop_without_applying_deltas();
+        }
+        assert!(open);
     }
 }
