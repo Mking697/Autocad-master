@@ -386,6 +386,41 @@ mod tests {
     }
 
     #[test]
+    fn floor_and_ceiling_skin_overrides_land_on_their_own_rows_not_the_wall_default() {
+        let mut s = Session::new();
+        let mut room = room_json();
+        room["skin"] = json!({"outer": {"material": "PPGI", "thickness": 0.4}, "inner": {"material": "PPGI", "thickness": 0.4}});
+        room["floor"] = json!({"skin": {"outer": {"material": "SS", "thickness": 0.6}, "inner": {"material": "SS", "thickness": 0.6}}});
+        room["ceiling"] = json!({"skin": {"outer": {"material": "AL. CHQ", "thickness": 0.8}, "inner": {"material": "AL. CHQ", "thickness": 0.8}}});
+        let r = s.execute("boqpuf", &json!({ "room": room })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        let floor_row = rows.iter().find(|row| row["desc"].as_str().unwrap_or_default().to_lowercase().contains("floor")).expect("a floor row");
+        assert_eq!(floor_row["skin"], json!("SS 0.6"), "{rows:?}");
+        let ceil_row = rows
+            .iter()
+            .find(|row| {
+                let d = row["desc"].as_str().unwrap_or_default().to_lowercase();
+                d.contains("roof") || d.contains("ceil")
+            })
+            .expect("a ceiling/roof row");
+        assert_eq!(ceil_row["skin"], json!("AL. CHQ 0.8"), "{rows:?}");
+        // A wall row keeps the room's own default, untouched by the floor/ceiling overrides.
+        let wall_row = rows.iter().find(|row| row["desc"].as_str().unwrap_or_default().contains("Wall")).expect("a wall row");
+        assert_eq!(wall_row["skin"], json!("PPGI 0.4"), "{rows:?}");
+    }
+
+    #[test]
+    fn floor_skin_falls_back_to_the_room_default_when_unset() {
+        let mut s = Session::new();
+        let r = s.execute("boqpuf", &json!({ "room": room_json() })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        let floor_row = rows.iter().find(|row| row["desc"].as_str().unwrap_or_default().to_lowercase().contains("floor")).expect("a floor row");
+        // No room-level skin either, so it falls all the way back to the PPGI 0.4 shop default —
+        // never blank, which was the whole point of adding the field.
+        assert_eq!(floor_row["skin"], json!("PPGI 0.4"), "{rows:?}");
+    }
+
+    #[test]
     fn job_of_two_rooms_builds_two_blocks() {
         let mut s = Session::new();
         let job = json!({"jobNo": "T-1", "density": 40.0, "rooms": [room_json(), room_json()]});

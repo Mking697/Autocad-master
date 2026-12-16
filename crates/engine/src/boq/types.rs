@@ -243,22 +243,29 @@ pub struct FloorSpec {
     pub module: Option<Mm>,
     pub split_axis: Option<SplitAxis>,
     pub layers: Option<Vec<FloorLayer>>,
+    /// Skin override; falls back to the room's (same as a wall/ceiling with no override of its
+    /// own) — unlike the wall/ceiling default this is stated explicitly by every caller that
+    /// cares, since a floor's skin is otherwise easy to leave unset and silently inherit PPGI 0.4.
+    pub skin: Option<PartialSkinPair>,
 }
 
 impl Default for FloorSpec {
     fn default() -> Self {
-        FloorSpec { fitted: true, kind: FloorKind::PufSlab, th: 0.0, desc: String::new(), module: None, split_axis: None, layers: None }
+        FloorSpec { fitted: true, kind: FloorKind::PufSlab, th: 0.0, desc: String::new(), module: None, split_axis: None, layers: None, skin: None }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct CeilingSpec {
     #[serde(default = "default_true")]
     pub fitted: bool,
     pub split_axis: SplitAxis,
     pub w_ends: [EndKind; 2],
     pub l_ends: [EndKind; 2],
+    /// Skin override; falls back to the room's (the wall default) when unset, same mechanism as
+    /// a wall's own [`PartialSkinPair`] override.
+    pub skin: Option<PartialSkinPair>,
 }
 
 fn default_true() -> bool {
@@ -310,7 +317,7 @@ impl Default for RoomExt {
 
 impl Default for CeilingSpec {
     fn default() -> Self {
-        CeilingSpec { fitted: true, split_axis: SplitAxis::W, w_ends: [EndKind::Own, EndKind::Own], l_ends: [EndKind::Own, EndKind::Own] }
+        CeilingSpec { fitted: true, split_axis: SplitAxis::W, w_ends: [EndKind::Own, EndKind::Own], l_ends: [EndKind::Own, EndKind::Own], skin: None }
     }
 }
 

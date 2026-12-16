@@ -71,6 +71,7 @@ mod verify {
                 split_axis: SplitAxis::L,
                 w_ends: [EndKind::Own, EndKind::Own],
                 l_ends: [EndKind::Own, EndKind::Own],
+                skin: None,
             },
             ..Default::default()
         }
@@ -106,6 +107,7 @@ mod verify {
                 split_axis: SplitAxis::L,
                 w_ends: [EndKind::Own, EndKind::Own],
                 l_ends: [EndKind::Own, EndKind::Shared],
+                skin: None,
             },
             ..Default::default()
         }

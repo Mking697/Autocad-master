@@ -22,6 +22,34 @@ const MSG_ID: &str = "quick_room_boq_export_msg";
 /// point3→point0 ("West").
 const WALLS: [&str; 4] = ["South (edge 0)", "East (edge 1)", "North (edge 2)", "West (edge 3)"];
 
+/// A material + thickness skin, simplified to one value for both the outer and inner face (the
+/// shop's own default skin is always symmetric this way; a draftsman who genuinely needs
+/// different outer/inner materials still has the full `PartialSkinPair` available through the
+/// JSON/drawing paths — this quick calculator trades that rare case for one field instead of
+/// four per surface).
+#[derive(Clone, Debug)]
+struct SkinField {
+    material: String,
+    thickness: f64,
+}
+
+impl Default for SkinField {
+    fn default() -> Self {
+        SkinField { material: "PPGI".into(), thickness: 0.4 }
+    }
+}
+
+impl SkinField {
+    /// A `PartialSkinPair` JSON value (same material/thickness on both faces), or a
+    /// plain-language error if the thickness is not a positive number.
+    fn to_json(&self, label: &str) -> Result<Value, String> {
+        let th = positive(self.thickness, label)?;
+        let material = if self.material.trim().is_empty() { "PPGI".to_string() } else { self.material.trim().to_string() };
+        let skin = json!({"material": material, "thickness": th});
+        Ok(json!({"outer": skin, "inner": skin}))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DoorRow {
     /// Index into [`WALLS`] / the outline's edge index.
@@ -30,11 +58,12 @@ struct DoorRow {
     clear_w: f64,
     clear_h: f64,
     module_w: f64,
+    skin: SkinField,
 }
 
 impl Default for DoorRow {
     fn default() -> Self {
-        DoorRow { wall: 0, label: "Flush Door PP".into(), clear_w: 900.0, clear_h: 2000.0, module_w: 1180.0 }
+        DoorRow { wall: 0, label: "Flush Door PP".into(), clear_w: 900.0, clear_h: 2000.0, module_w: 1180.0, skin: SkinField::default() }
     }
 }
 
@@ -56,6 +85,15 @@ struct FormState {
     /// and range-checked in [`build_room`].
     max_split_pieces: f64,
     density: f64,
+    /// The room's default skin (what a wall panel gets). Ceiling starts equal to this but is its
+    /// own independently editable field, matching how AutoCAD/the drawing path already lets a
+    /// wall, ceiling, floor or door each carry its own skin override.
+    wall_skin: SkinField,
+    ceil_skin: SkinField,
+    /// Unlike wall/ceiling, floor and (per-door, see `DoorRow::skin`) always show an explicit
+    /// picker rather than silently inheriting the wall's — a floor's skin was easy to leave
+    /// unset and blank before `FloorSpec` even had the field (see RoomLabels.floor's own history).
+    floor_skin: SkinField,
     doors: Vec<DoorRow>,
 }
 
@@ -76,6 +114,9 @@ impl Default for FormState {
             min_panel_width: 150.0,
             max_split_pieces: 2.0,
             density: 40.0,
+            wall_skin: SkinField::default(),
+            ceil_skin: SkinField::default(),
+            floor_skin: SkinField::default(),
             doors: Vec::new(),
         }
     }
@@ -86,6 +127,19 @@ impl Default for FormState {
 /// every field needs since nothing here comes from the drawing.
 fn positive(v: f64, label: &str) -> Result<f64, String> {
     if v.is_finite() && v > 0.0 { Ok(v) } else { Err(format!("{label} must be a positive number")) }
+}
+
+/// One row of a skin picker: a short material name field and a thickness number field, sharing
+/// the dialog's usual commit-on-enter-or-blur `num_field` widget.
+fn skin_row(ui: &mut egui::Ui, id: impl egui::AsIdSalt, label: &str, skin: &mut SkinField) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::TextEdit::singleline(&mut skin.material).desired_width(70.0).hint_text("Material"));
+        let l = ui.label("mm");
+        if let Some(v) = super::num_field(ui, id, skin.thickness, Some(l.id)) {
+            skin.thickness = v;
+        }
+    });
 }
 
 /// Builds the `room` RoomSpec JSON from the form, or a plain-language error if any field is
@@ -107,12 +161,17 @@ fn build_room(st: &FormState) -> Result<Value, String> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let max_split_pieces = st.max_split_pieces as u64;
 
-    let floor = if st.floor_panelised {
+    let wall_skin = st.wall_skin.to_json("Wall skin thickness")?;
+    let ceil_skin = st.ceil_skin.to_json("Ceiling skin thickness")?;
+    let floor_skin = st.floor_skin.to_json("Floor skin thickness")?;
+
+    let mut floor = if st.floor_panelised {
         let floor_module = positive(st.floor_module, "Floor module")?;
         json!({"fitted": true, "kind": "panelised", "th": floor_th, "module": floor_module})
     } else {
         json!({"fitted": true, "kind": "pufSlab", "th": floor_th})
     };
+    floor["skin"] = floor_skin;
 
     let mut edges = serde_json::Map::new();
     let mut used_walls = std::collections::HashSet::new();
@@ -127,7 +186,11 @@ fn build_room(st: &FormState) -> Result<Value, String> {
         let clear_w = positive(d.clear_w, &format!("Door {}'s clear width", i + 1))?;
         let clear_h = positive(d.clear_h, &format!("Door {}'s clear height", i + 1))?;
         let module_w = positive(d.module_w, &format!("Door {}'s module width", i + 1))?;
-        edges.insert(d.wall.to_string(), json!({"door": {"label": label, "clearW": clear_w, "clearH": clear_h, "moduleW": module_w}}));
+        let door_skin = d.skin.to_json(&format!("Door {}'s skin thickness", i + 1))?;
+        edges.insert(
+            d.wall.to_string(),
+            json!({"door": {"label": label, "clearW": clear_w, "clearH": clear_h, "moduleW": module_w, "skin": door_skin}}),
+        );
     }
 
     let name = if st.name.trim().is_empty() { "Room".to_string() } else { st.name.trim().to_string() };
@@ -140,6 +203,8 @@ fn build_room(st: &FormState) -> Result<Value, String> {
         "cornerLeg": corner_leg,
         "minPanelWidth": min_panel_width,
         "maxSplitPieces": max_split_pieces,
+        "skin": wall_skin,
+        "ceiling": {"skin": ceil_skin},
         "floor": floor,
         "outline": {
             "points": [[0.0, 0.0], [w, 0.0], [w, l], [0.0, l]],
@@ -221,6 +286,8 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
             }
             ui.end_row();
         });
+        skin_row(ui, "qrb_wallskin", "Wall skin", &mut st.wall_skin);
+        skin_row(ui, "qrb_ceilskin", "Ceiling skin", &mut st.ceil_skin);
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Floor:");
@@ -241,6 +308,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                 ui.end_row();
             }
         });
+        skin_row(ui, "qrb_floorskin", "Floor skin", &mut st.floor_skin);
         ui.separator();
         ui.label(RichText::new("Doors").strong());
         let mut remove_at = None;
@@ -271,6 +339,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                         remove_at = Some(i);
                     }
                 });
+                skin_row(ui, ("qrb_door_skin", i), "Door skin", &mut d.skin);
             });
         }
         if let Some(i) = remove_at {
@@ -348,8 +417,8 @@ mod tests {
     fn valid_form() -> FormState {
         FormState {
             doors: vec![
-                DoorRow { wall: 0, label: "Flush Door PP".into(), clear_w: 900.0, clear_h: 2000.0, module_w: 1180.0 },
-                DoorRow { wall: 2, label: "Service Door".into(), clear_w: 800.0, clear_h: 1900.0, module_w: 1030.0 },
+                DoorRow { wall: 0, label: "Flush Door PP".into(), clear_w: 900.0, clear_h: 2000.0, module_w: 1180.0, ..DoorRow::default() },
+                DoorRow { wall: 2, label: "Service Door".into(), clear_w: 800.0, clear_h: 1900.0, module_w: 1030.0, ..DoorRow::default() },
             ],
             ..FormState::default()
         }
@@ -444,6 +513,43 @@ mod tests {
         let st = FormState::default();
         let room = build_room(&st).expect("default form is valid");
         assert_eq!(room["outline"]["edges"].as_object().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn wall_ceiling_floor_and_door_skins_each_land_on_their_own_part_of_the_json() {
+        let mut st = valid_form();
+        st.wall_skin = SkinField { material: "PPGI".into(), thickness: 0.4 };
+        st.ceil_skin = SkinField { material: "AL. CHQ".into(), thickness: 0.8 };
+        st.floor_skin = SkinField { material: "SS".into(), thickness: 0.6 };
+        st.doors[0].skin = SkinField { material: "PPGI".into(), thickness: 0.5 };
+        let room = build_room(&st).unwrap();
+        assert_eq!(room["skin"]["outer"]["material"], json!("PPGI"));
+        assert_eq!(room["skin"]["outer"]["thickness"], json!(0.4));
+        assert_eq!(room["ceiling"]["skin"]["outer"]["material"], json!("AL. CHQ"));
+        assert_eq!(room["ceiling"]["skin"]["outer"]["thickness"], json!(0.8));
+        assert_eq!(room["floor"]["skin"]["outer"]["material"], json!("SS"));
+        assert_eq!(room["floor"]["skin"]["outer"]["thickness"], json!(0.6));
+        let door0 = &room["outline"]["edges"][st.doors[0].wall.to_string()]["door"];
+        assert_eq!(door0["skin"]["outer"]["material"], json!("PPGI"));
+        assert_eq!(door0["skin"]["outer"]["thickness"], json!(0.5));
+    }
+
+    #[test]
+    fn default_form_s_skins_all_resolve_to_ppgi_0_4_rows_through_the_real_engine() {
+        let mut h = harness();
+        let st = FormState::default();
+        let room = build_room(&st).unwrap();
+        let res = h.app.run("boqpuf", json!({"room": room})).unwrap();
+        let rows = res["blocks"][0]["rows"].as_array().unwrap();
+        let floor_row = rows.iter().find(|r| r["desc"].as_str().unwrap_or_default().to_lowercase().contains("floor")).expect("a floor row");
+        assert_eq!(floor_row["skin"], json!("PPGI 0.4"), "{rows:?}");
+    }
+
+    #[test]
+    fn zero_skin_thickness_is_rejected_without_ever_reaching_the_engine() {
+        let mut st = valid_form();
+        st.floor_skin.thickness = 0.0;
+        assert!(build_room(&st).is_err());
     }
 
     #[test]

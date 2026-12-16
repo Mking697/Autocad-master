@@ -96,6 +96,8 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
     let rs = room_skin(room);
     let l_cut = room.l_cut.unwrap_or_else(|| l_cut_default(room.wall_th));
     let floor_label = |d: &str| if d.is_empty() { lbl.floor.clone() } else { d.to_string() };
+    let floor_skin = skin_of(room.floor.skin.as_ref(), &rs);
+    let ceil_skin = skin_of(room.ceiling.skin.as_ref(), &rs);
 
     // ---- floor -------------------------------------------------------------
     if room.floor.fitted
@@ -111,6 +113,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
                 thk: room.floor.th,
                 area_sqmt: a,
                 chem_weight: weight(a, room.floor.th, density),
+                skin: Some(skin_label(&floor_skin.outer)),
                 ..Default::default()
             });
         } else {
@@ -132,7 +135,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
                     thk: room.floor.th,
                     area_sqmt: a,
                     chem_weight: weight(a, room.floor.th, density),
-                    skin: Some(skin_label(&rs.outer)),
+                    skin: Some(skin_label(&floor_skin.outer)),
                 });
             }
         }
@@ -153,7 +156,7 @@ pub fn build_room_block(room: &RoomSpec, density: Mm) -> Result<BoqBlock, String
                 thk: room.ceil_th,
                 area_sqmt: a,
                 chem_weight: weight(a, room.ceil_th, density),
-                skin: Some(skin_label(&rs.outer)),
+                skin: Some(skin_label(&ceil_skin.outer)),
                 ..Default::default()
             });
         }
