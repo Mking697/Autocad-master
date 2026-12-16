@@ -884,6 +884,7 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
     let ids: Vec<String> = sel.iter().map(|h| h.hex()).collect();
     let mut set: Option<Value> = None;
     let mut custom_set: Option<Value> = None;
+    let mut hyperlink_set: Option<Value> = None;
     let group = |ui: &mut egui::Ui, title: &str| {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
         ui.painter().rect_filled(r.shrink2(vec2(6.0, 1.0)), 2.0, t.chrome_dark);
@@ -977,6 +978,29 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                 }
             });
         });
+    });
+    {
+        let space = app.session.layout_space();
+        let layout = space.layout().and_then(|n| d.layout(n).map(|l| (n.to_string(), l.page.plot_style_table.clone())));
+        let table = layout.as_ref().and_then(|(_, t)| cadcraft_doc::plot_style_table(d, t));
+        let plot_style = same(&|e| e.common.plot_style.clone());
+        match table.as_ref().filter(|t| !t.is_color_dependent()) {
+            Some(t) => prop_row(ui, "Plot style", |ui| {
+                let items = ["ByLayer", "ByBlock"].map(String::from).into_iter().chain(t.styles.iter().map(|s| s.name.clone()));
+                let shown = if plot_style.trim().is_empty() || plot_style == "*VARIES*" { "ByLayer".to_string() } else { plot_style.clone() };
+                if let Some(n) = pick_menu(ui, &shown, items) {
+                    set = Some(json!({ "handles": ids, "plotStyle": n }));
+                }
+            }),
+            None => prop_row(ui, "Plot style", |ui| read_only(ui, "ByColor")),
+        }
+    }
+    let hyperlink = same(&|e| e.common.hyperlink().unwrap_or_default());
+    prop_row(ui, "Hyperlink", |ui| {
+        if let Some(s) = edit_field(ui, ui.scope_id().with(("hyperlink", &ids)), hyperlink.clone()) {
+            let s = s.trim().to_string();
+            hyperlink_set = Some(if s.is_empty() { json!({ "handles": ids, "clear": true }) } else { json!({ "handles": ids, "url": s }) });
+        }
     });
     if sel.len() == 1 {
         group(ui, "Geometry");
@@ -1099,6 +1123,15 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                         set = Some(json!({ "handles": ids, "dimStyle": n }));
                     }
                 });
+                group(ui, "Misc");
+                prop_row(ui, "Annotative", |ui| {
+                    let mut on = cadcraft_doc::is_annotative(&e);
+                    let label = if on { "Yes" } else { "No" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "annotative": on }));
+                    }
+                });
+                prop_row(ui, "Associative", |ui| read_only(ui, if dm.assoc.is_empty() { "No" } else { "Yes" }));
                 // The style's values with this dimension's own overrides; editing one overrides
                 // it for the selected dimensions, as AutoCAD's Properties palette does.
                 let st = d.dim_style(&dm.style).cloned().unwrap_or_default().with_overrides(&dm.overrides);
@@ -1136,6 +1169,70 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                 num(ui, "Ext line offset from origin", "extOffset", len(st.ext_offset), &mut set, &mut bad, &ids);
                 num(ui, "Dim line extension", "dimLineExtend", len(st.dim_line_extend), &mut set, &mut bad, &ids);
                 num(ui, "Center mark size", "centerMark", len(st.center_mark), &mut set, &mut bad, &ids);
+                num(ui, "Baseline Spacing", "baselineSpacing", len(st.baseline_spacing), &mut set, &mut bad, &ids);
+                let dim_linetype_row = |ui: &mut egui::Ui, label: &str, current: &str, key: &str, set: &mut Option<Value>| {
+                    prop_row(ui, label, |ui| {
+                        ui.menu_button(if current.is_empty() { crate::i18n::t("ByBlock") } else { current }, |ui| {
+                            if ui.button(crate::i18n::t("ByBlock")).clicked() {
+                                *set = Some(json!({ "handles": ids, key: "" }));
+                                ui.close();
+                            }
+                            for l in &linetypes {
+                                if ["ByLayer", "ByBlock"].contains(&l.as_str()) {
+                                    continue;
+                                }
+                                if ui.button(l).clicked() {
+                                    *set = Some(json!({ "handles": ids, key: l }));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                };
+                dim_linetype_row(ui, "Dim Line Linetype", &st.dim_linetype, "dimLinetype", &mut set);
+                dim_linetype_row(ui, "Ext Line 1 Linetype", &st.ext_linetype1, "extLinetype1", &mut set);
+                dim_linetype_row(ui, "Ext Line 2 Linetype", &st.ext_linetype2, "extLinetype2", &mut set);
+                let dim_lineweight_row = |ui: &mut egui::Ui, label: &str, current: i16, key: &str, set: &mut Option<Value>| {
+                    prop_row(ui, label, |ui| {
+                        ui.menu_button(crate::i18n::t(&cadcraft_doc::Lineweight::from_dxf(current).name()), |ui| {
+                            for n in ["ByLayer", "ByBlock", "Default"] {
+                                if ui.button(crate::i18n::t(n)).clicked() {
+                                    *set = Some(json!({ "handles": ids, key: n }));
+                                    ui.close();
+                                }
+                            }
+                            for v in cadcraft_doc::Lineweight::STANDARD {
+                                if ui.button(format!("{:.2} mm", f64::from(v) / 100.0)).clicked() {
+                                    *set = Some(json!({ "handles": ids, key: f64::from(v) / 100.0 }));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                };
+                dim_lineweight_row(ui, "Dim Line Lineweight", st.dim_lineweight, "dimLineweight", &mut set);
+                dim_lineweight_row(ui, "Ext Line Lineweight", st.ext_lineweight, "extLineweight", &mut set);
+                let suppress_row = |ui: &mut egui::Ui, label: &str, id_seed: &str, current: bool, key: &str, set: &mut Option<Value>| {
+                    prop_row(ui, label, |ui| {
+                        let mut on = current;
+                        if ui.checkbox(&mut on, "").changed() {
+                            *set = Some(json!({ "handles": ids, key: on }));
+                        }
+                    });
+                    let _ = id_seed;
+                };
+                suppress_row(ui, "Suppress: Dim Line 1", "suppressdim1", st.suppress_dim1, "suppressDim1", &mut set);
+                suppress_row(ui, "Suppress: Dim Line 2", "suppressdim2", st.suppress_dim2, "suppressDim2", &mut set);
+                suppress_row(ui, "Suppress: Ext Line 1", "suppressext1", st.suppress_ext1, "suppressExt1", &mut set);
+                suppress_row(ui, "Suppress: Ext Line 2", "suppressext2", st.suppress_ext2, "suppressExt2", &mut set);
+                prop_row(ui, "Fixed Extension Lines", |ui| {
+                    let mut on = st.fixed_ext;
+                    let label = if on { "On" } else { "Off" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "fixedExt": on }));
+                    }
+                });
+                num(ui, "Fixed Extension Line Length", "fixedExtLength", len(st.fixed_ext_length), &mut set, &mut bad, &ids);
 
                 group(ui, "Text");
                 color_row(ui, "Text color", "textcolor", st.text_color, "textColor", &mut set, &ids);
@@ -1168,6 +1265,47 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
 
                 group(ui, "Fit");
                 num(ui, "Dim scale overall", "dimScale", real(st.scale), &mut set, &mut bad, &ids);
+                prop_row(ui, "Fit options", |ui| {
+                    let cur = st.fit.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=3).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "fit": n }));
+                    }
+                });
+                prop_row(ui, "Text placement if arrows don't fit", |ui| {
+                    let cur = st.text_move.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=2).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "textMove": n }));
+                    }
+                });
+                num(ui, "Text vertical position", "textVerticalPos", real(st.text_vertical_pos), &mut set, &mut bad, &ids);
+                prop_row(ui, "Always keep text between ext lines", |ui| {
+                    let mut on = st.text_inside;
+                    let label = if on { "On" } else { "Off" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "textInside": on }));
+                    }
+                });
+                prop_row(ui, "Suppress arrows if they don't fit", |ui| {
+                    let mut on = st.suppress_outside_arrows;
+                    let label = if on { "On" } else { "Off" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "suppressOutsideArrows": on }));
+                    }
+                });
+                prop_row(ui, "Draw dim line between ext lines", |ui| {
+                    let mut on = st.force_line_inside;
+                    let label = if on { "On" } else { "Off" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "forceLineInside": on }));
+                    }
+                });
+                prop_row(ui, "Cursor also positions text", |ui| {
+                    let mut on = st.user_positioned_text;
+                    let label = if on { "On" } else { "Off" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "userPositionedText": on }));
+                    }
+                });
 
                 group(ui, "Primary Units");
                 prop_row(ui, "Precision", |ui| {
@@ -1202,6 +1340,50 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                     }
                 });
 
+                group(ui, "Angular Dimensions");
+                prop_row(ui, "Angular Dimension Precision", |ui| {
+                    let cur = st.angular_decimals.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=8).map(|n: u8| n.to_string())).and_then(|n| n.parse::<u8>().ok()) {
+                        set = Some(json!({ "handles": ids, "angularDecimals": n }));
+                    }
+                });
+                prop_row(ui, "Angular Units Format", |ui| {
+                    let cur = st.angular_unit.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=3).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "angularUnit": n }));
+                    }
+                });
+                num(ui, "Angular Zero Suppression", "angularZeroSuppression", st.angular_zero_suppression.to_string(), &mut set, &mut bad, &ids);
+
+                group(ui, "Alternate Units");
+                prop_row(ui, "Alternate Units", |ui| {
+                    let mut on = st.alt;
+                    let label = if on { "On" } else { "Off" };
+                    if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
+                        set = Some(json!({ "handles": ids, "alt": on }));
+                    }
+                });
+                num(ui, "Alternate Units: Multiplier", "altFactor", real(st.alt_factor), &mut set, &mut bad, &ids);
+                prop_row(ui, "Alternate Units: Precision", |ui| {
+                    let cur = st.alt_decimals.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=8).map(|n: u8| n.to_string())).and_then(|n| n.parse::<u8>().ok()) {
+                        set = Some(json!({ "handles": ids, "altDecimals": n }));
+                    }
+                });
+                prop_row(ui, "Alternate Units: Suffix", |ui| {
+                    if let Some(s) = edit_field(ui, ui.scope_id().with(("dimapost", &ids)), st.alt_post.clone()) {
+                        set = Some(json!({ "handles": ids, "altPost": s }));
+                    }
+                });
+                num(ui, "Alternate Units: Round Distance", "altRound", len(st.alt_round), &mut set, &mut bad, &ids);
+                prop_row(ui, "Alternate Units: Unit Format", |ui| {
+                    let cur = st.alt_unit.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (1..=8).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "altUnit": n }));
+                    }
+                });
+                num(ui, "Alternate Units: Zero Suppression", "altZeroSuppression", st.alt_zero_suppression.to_string(), &mut set, &mut bad, &ids);
+
                 group(ui, "Tolerances");
                 prop_row(ui, "Tolerances", |ui| {
                     let mut on = st.tolerance;
@@ -1217,6 +1399,20 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                     let label = if on { "On" } else { "Off" };
                     if ui.checkbox(&mut on, crate::i18n::t(label)).changed() {
                         set = Some(json!({ "handles": ids, "limits": on }));
+                    }
+                });
+                prop_row(ui, "Tolerance Decimal Places", |ui| {
+                    let cur = st.tol_decimals.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=8).map(|n: u8| n.to_string())).and_then(|n| n.parse::<u8>().ok()) {
+                        set = Some(json!({ "handles": ids, "tolDecimals": n }));
+                    }
+                });
+                num(ui, "Tolerance Text Scale", "tolScale", real(st.tol_scale), &mut set, &mut bad, &ids);
+                num(ui, "Tolerance Zero Suppression", "tolZeroSuppression", st.tol_zero_suppression.to_string(), &mut set, &mut bad, &ids);
+                prop_row(ui, "Tolerance Vertical Justification", |ui| {
+                    let cur = st.tol_just.to_string();
+                    if let Some(n) = pick_menu(ui, &cur, (0..=2).map(|n: u8| n.to_string())) {
+                        set = Some(json!({ "handles": ids, "tolJust": n }));
                     }
                 });
             }
@@ -1266,6 +1462,9 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
     report_bad(app, bad);
     if let Some(p) = custom_set {
         let _ = app.run("blocks.reference.set", p);
+    }
+    if let Some(p) = hyperlink_set {
+        let _ = app.run("hyperlink", p);
     }
 }
 

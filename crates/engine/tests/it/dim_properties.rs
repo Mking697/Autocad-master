@@ -85,3 +85,72 @@ fn properties_override_the_grouped_dimstyle_fields() {
     // Out-of-range values for these fields are refused, like the existing explicit ones.
     assert!(s.execute("properties.set", &json!({ "handles": [h], "tickSize": -1.0 })).is_err());
 }
+
+/// Fit, Angular Dimensions and Alternate Units group fields are also per-dimension overrides
+/// (#1259), on top of the extra Tolerances fields (DIMTDEC/DIMTFAC/DIMTZIN/DIMTOLJ).
+#[test]
+fn properties_override_fit_angular_alternate_and_tolerance_fields() {
+    let mut s = Session::new();
+    s.script("dimlinear 0,0 10,0 5,-3\n").unwrap();
+    let h = dims(&s)[0].0.clone();
+    s.execute(
+        "properties.set",
+        &json!({
+            "handles": [h],
+            "fit": 2,
+            "textInside": true,
+            "suppressOutsideArrows": true,
+            "forceLineInside": true,
+            "userPositionedText": true,
+            "textMove": 1,
+            "textVerticalPos": 1.5,
+            "angularDecimals": 2,
+            "angularUnit": 1,
+            "angularZeroSuppression": 3,
+            "alt": true,
+            "altFactor": 25.4,
+            "altDecimals": 2,
+            "altPost": "mm",
+            "altRound": 0.1,
+            "altUnit": 2,
+            "altZeroSuppression": 0,
+            "tolDecimals": 2,
+            "tolScale": 1.5,
+            "tolZeroSuppression": 1,
+            "tolJust": 1,
+        }),
+    )
+    .unwrap();
+    let dm = dims(&s)[0].1.clone();
+    assert_eq!(dm.overrides.get("fit"), Some(&json!(2)));
+    assert_eq!(dm.overrides.get("textInside"), Some(&json!(true)));
+    assert_eq!(dm.overrides.get("suppressOutsideArrows"), Some(&json!(true)));
+    assert_eq!(dm.overrides.get("forceLineInside"), Some(&json!(true)));
+    assert_eq!(dm.overrides.get("userPositionedText"), Some(&json!(true)));
+    assert_eq!(dm.overrides.get("textMove"), Some(&json!(1)));
+    assert_eq!(dm.overrides.get("textVerticalPos"), Some(&json!(1.5)));
+    assert_eq!(dm.overrides.get("angularDecimals"), Some(&json!(2)));
+    assert_eq!(dm.overrides.get("angularUnit"), Some(&json!(1)));
+    assert_eq!(dm.overrides.get("angularZeroSuppression"), Some(&json!(3)));
+    assert_eq!(dm.overrides.get("alt"), Some(&json!(true)));
+    assert_eq!(dm.overrides.get("altFactor"), Some(&json!(25.4)));
+    assert_eq!(dm.overrides.get("altDecimals"), Some(&json!(2)));
+    assert_eq!(dm.overrides.get("altPost"), Some(&json!("mm")));
+    assert_eq!(dm.overrides.get("altRound"), Some(&json!(0.1)));
+    assert_eq!(dm.overrides.get("altUnit"), Some(&json!(2)));
+    assert_eq!(dm.overrides.get("altZeroSuppression"), Some(&json!(0)));
+    assert_eq!(dm.overrides.get("tolDecimals"), Some(&json!(2)));
+    assert_eq!(dm.overrides.get("tolScale"), Some(&json!(1.5)));
+    assert_eq!(dm.overrides.get("tolZeroSuppression"), Some(&json!(1)));
+    assert_eq!(dm.overrides.get("tolJust"), Some(&json!(1)));
+
+    // The renderer actually computes a second, alternate-unit measurement when `alt` is on
+    // (crates/render/src/dim.rs `[altFactor×value]` suffix) — not just a stored style flag.
+    let (_, _, g) = &dims(&s)[0];
+    assert!(g.value.contains('['), "alt units should render a bracketed alternate measurement: {}", g.value);
+
+    // Out of range values for the new fields are refused the same way.
+    assert!(s.execute("properties.set", &json!({ "handles": [h], "fit": 4 })).is_err());
+    assert!(s.execute("properties.set", &json!({ "handles": [h], "angularZeroSuppression": 4 })).is_err());
+    assert!(s.execute("properties.set", &json!({ "handles": [h], "tolJust": 3 })).is_err());
+}

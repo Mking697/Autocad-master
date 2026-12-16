@@ -1042,6 +1042,37 @@ fn default_text_h() -> f64 {
 mod region;
 pub use region::*;
 
+/// The `PE_URL` extended-data application name an entity's hyperlink is stored under (matches
+/// Autodesk's own convention, read by `cadcraft_io::pdf`'s PDF export and
+/// [`Common::hyperlink`]/[`Common::set_hyperlink`]).
+pub const HYPERLINK_APP: &str = "PE_URL";
+
+/// Hostile-input cap on a hyperlink's length, mirroring `cadcraft_io::pdf`'s own `MAX_URL`.
+pub const MAX_HYPERLINK_LEN: usize = 2048;
+
+impl Common {
+    /// This entity's hyperlink (`PE_URL` extended data), if any.
+    pub fn hyperlink(&self) -> Option<String> {
+        let start = self.xdata.iter().position(|t| t.code == 1001 && t.value.eq_ignore_ascii_case(HYPERLINK_APP))?;
+        self.xdata.get(start + 1..)?.iter().take_while(|t| t.code != 1001).find(|t| t.code == 1000).map(|t| t.value.clone())
+    }
+
+    /// Set (`Some`) or clear (`None`) this entity's hyperlink, replacing any existing `PE_URL`
+    /// extended-data app block in place (other applications' xdata is untouched). The caller is
+    /// responsible for validating `url` first (see `cmd::props::run_hyperlink`'s scheme/length
+    /// checks) — this just stores whatever string it is given.
+    pub fn set_hyperlink(&mut self, url: Option<&str>) {
+        if let Some(start) = self.xdata.iter().position(|t| t.code == 1001 && t.value.eq_ignore_ascii_case(HYPERLINK_APP)) {
+            let end = self.xdata[start + 1..].iter().position(|t| t.code == 1001).map_or(self.xdata.len(), |i| start + 1 + i);
+            self.xdata.drain(start..end);
+        }
+        if let Some(u) = url {
+            self.xdata.push(RawTag { code: 1001, value: HYPERLINK_APP.into() });
+            self.xdata.push(RawTag { code: 1000, value: u.to_string() });
+        }
+    }
+}
+
 /// A raw DXF group: kept for round-tripping entities we do not model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawTag {

@@ -75,6 +75,13 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Format", "Point Style..."])
             .alias(&["ptype"])
             .params("{pdmode, pdsize}"),
+        CommandSpec::new("hyperlink", "Hyperlink...", run_hyperlink)
+            .menu(&["Insert", "Hyperlink..."])
+            .alias(&["hlink"])
+            .params(
+                "{handles?: [hex] (default: selection), url?: string (http(s)/mailto/file/ftp — javascript:/vbscript:/data: refused), clear?: bool} \
+                (neither url nor clear: reports each handle's current hyperlink) → {changed} or {links: [{handle, url}]}",
+            ),
         CommandSpec::new("rename", "Rename...", run_rename)
             .menu(&["Format", "Rename..."])
             .alias(&["ren", "-rename"])
@@ -95,7 +102,14 @@ pub(super) fn entity_props(d: &cadcraft_doc::Drawing, e: &cadcraft_doc::Entity) 
         "transparency": transparency_value(e.common.transparency),
         "thickness": e.common.thickness,
         "visible": e.common.visible,
+        "plotStyle": e.common.plot_style,
+        "hyperlink": e.common.hyperlink(),
     });
+    if let EntityKind::Dimension(dm) = &e.kind
+        && let Some(o) = v.as_object_mut()
+    {
+        o.insert("associative".into(), json!(!dm.assoc.is_empty()));
+    }
     if cadcraft_doc::can_be_annotative(&e.kind)
         && let Some(o) = v.as_object_mut()
     {
@@ -229,6 +243,9 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(l) = str_param(p, "layer") {
                 e.common.layer = l.to_string();
+            }
+            if let Some(ps) = str_param(p, "plotStyle") {
+                e.common.plot_style = ps.to_string();
             }
             if let Some(c) = color {
                 e.common.color = c;
@@ -1006,6 +1023,39 @@ const DIM_OVERRIDE_EXTRA_KEYS: &[&str] = &[
     "tolPlus",
     "tolMinus",
     "limits",
+    "suppressExt1",
+    "suppressExt2",
+    "suppressDim1",
+    "suppressDim2",
+    "dimLinetype",
+    "extLinetype1",
+    "extLinetype2",
+    "dimLineweight",
+    "extLineweight",
+    "fixedExt",
+    "fixedExtLength",
+    "baselineSpacing",
+    "tolDecimals",
+    "tolScale",
+    "tolZeroSuppression",
+    "tolJust",
+    "fit",
+    "textInside",
+    "suppressOutsideArrows",
+    "forceLineInside",
+    "userPositionedText",
+    "textMove",
+    "textVerticalPos",
+    "angularDecimals",
+    "angularUnit",
+    "angularZeroSuppression",
+    "alt",
+    "altFactor",
+    "altDecimals",
+    "altPost",
+    "altRound",
+    "altUnit",
+    "altZeroSuppression",
 ];
 
 /// A dimension's text height, arrow size, overall scale (DIMSCALE), precision and the other
@@ -1170,6 +1220,48 @@ fn run_mleaderstyle(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({ "current": d.header.str("CMLEADERSTYLE", "Standard"), "styles": serde_json::to_value(&d.mleader_styles).unwrap_or(Value::Null) }))
+}
+
+/// A dangerous scheme a hyperlink must never carry (matches `cadcraft_io::pdf`'s own filter at
+/// export time) — refused up front here so a bad link is never stored in the first place.
+fn hyperlink_scheme_ok(url: &str) -> bool {
+    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+    !matches!(scheme.as_str(), "javascript" | "vbscript" | "data")
+}
+
+/// Insert ▸ Hyperlink...: set, clear or report a `PE_URL` extended-data hyperlink on one or more
+/// entities (`cadcraft_doc::Common::hyperlink`/`set_hyperlink`).
+fn run_hyperlink(s: &mut Session, p: &Value) -> Result<Value> {
+    let hs = targets(s, p)?;
+    if hs.is_empty() {
+        return Err(bad("hyperlink", "nothing selected"));
+    }
+    let clear = bool_or(p, "clear", false);
+    let url = str_param(p, "url").map(str::trim).filter(|u| !u.is_empty());
+    if let Some(u) = url {
+        if u.len() > cadcraft_doc::MAX_HYPERLINK_LEN {
+            return Err(bad("hyperlink", format!("`url` is too long (over {} characters)", cadcraft_doc::MAX_HYPERLINK_LEN)));
+        }
+        if !hyperlink_scheme_ok(u) {
+            return Err(bad("hyperlink", "javascript:, vbscript: and data: links are refused"));
+        }
+    }
+    if url.is_none() && !clear {
+        // Neither given: report every handle's current link, same as the dialog opening on a
+        // selection shows what is already there.
+        let d = s.doc()?;
+        let links: Vec<Value> = hs.iter().filter_map(|h| d.entity(*h).map(|e| json!({ "handle": h.hex(), "url": e.common.hyperlink() }))).collect();
+        return Ok(json!({ "links": links }));
+    }
+    let d = s.doc_mut()?;
+    let mut n = 0;
+    for h in &hs {
+        d.modify_entity(*h, |e| {
+            e.common.set_hyperlink(if clear { None } else { url });
+            n += 1;
+        })?;
+    }
+    Ok(json!({ "changed": n }))
 }
 
 fn run_ptype(s: &mut Session, p: &Value) -> Result<Value> {

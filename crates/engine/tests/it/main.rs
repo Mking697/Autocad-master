@@ -53,6 +53,7 @@ mod hatch_dialog_helpers;
 mod hatch_numeric_validation;
 mod hatch_options;
 mod helix;
+mod hyperlink;
 mod inquiry_keywords;
 mod inquiry_z;
 mod insert_prompts;
