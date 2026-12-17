@@ -53,6 +53,7 @@ pub mod options;
 pub mod palettes;
 pub mod parametric;
 pub mod plotstyles;
+pub mod plottermanager;
 pub mod quick;
 pub mod ribbon;
 pub mod shortcut_menus;
