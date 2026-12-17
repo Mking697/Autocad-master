@@ -15,6 +15,7 @@ pub enum Panel {
     Canvas,
     ToolSets,
     QuickCalc,
+    BlockAuthoring,
     Layers,
     Properties,
     #[serde(rename = "externalReferences")]
@@ -22,12 +23,13 @@ pub enum Panel {
 }
 
 impl Panel {
-    pub const ALL: &[Self] = &[Self::Canvas, Self::ToolSets, Self::Layers, Self::Properties, Self::ExternalRefs];
+    pub const ALL: &[Self] = &[Self::Canvas, Self::ToolSets, Self::Layers, Self::Properties, Self::ExternalRefs, Self::BlockAuthoring];
     pub fn id(self) -> &'static str {
         match self {
             Self::Canvas => "canvas",
             Self::ToolSets => "toolSets",
             Self::QuickCalc => "quickCalc",
+            Self::BlockAuthoring => "blockAuthoring",
             Self::Layers => "layers",
             Self::Properties => "properties",
             Self::ExternalRefs => "externalReferences",
@@ -38,6 +40,7 @@ impl Panel {
             Self::Canvas => "Drawing",
             Self::ToolSets => "Tool Sets",
             Self::QuickCalc => "QuickCalc",
+            Self::BlockAuthoring => "Block Authoring Palette",
             Self::Layers => "Layers",
             Self::Properties => "Properties",
             Self::ExternalRefs => "External References",
@@ -50,13 +53,14 @@ impl Panel {
             Self::Canvas => None,
             Self::ToolSets => Some(Icon::Switcher),
             Self::QuickCalc => Some(Icon::Table),
+            Self::BlockAuthoring => Some(Icon::BlockEdit),
             Self::Layers => Some(Icon::Layers),
             Self::Properties => Some(Icon::Properties),
             Self::ExternalRefs => Some(Icon::Attach),
         }
     }
     /// Palettes outside the default arrangement, opened on request (QUICKCALC).
-    pub const ON_DEMAND: &[Self] = &[Self::QuickCalc];
+    pub const ON_DEMAND: &[Self] = &[Self::QuickCalc, Self::BlockAuthoring];
 }
 
 /// The drawing view never moves, floats, closes or takes tabs; palettes dock beside it.
@@ -149,6 +153,7 @@ fn home_anchor(layout: &Layout<Panel>, panel: Panel) -> Option<(Panel, bool)> {
         Panel::Properties => &[(Panel::Layers, true), (Panel::ExternalRefs, false)],
         Panel::ExternalRefs => &[(Panel::Properties, true), (Panel::Layers, true)],
         Panel::QuickCalc => &[(Panel::ExternalRefs, true), (Panel::Properties, true), (Panel::Layers, true)],
+        Panel::BlockAuthoring => &[(Panel::Properties, true), (Panel::Layers, true), (Panel::ExternalRefs, true)],
     };
     if let Some(found) = neighbours.iter().copied().find(|(neighbour, _)| docked(layout, *neighbour)) {
         return Some(found);
@@ -167,7 +172,8 @@ fn home_anchor(layout: &Layout<Panel>, panel: Panel) -> Option<(Panel, bool)> {
 /// docked neighbour, else a new dock on its side at its default width.
 fn home(layout: &Layout<Panel>, panel: Panel) -> Vec<Action<Panel>> {
     if let Some((anchor, below)) = home_anchor(layout, panel) {
-        return vec![Action::OpenAt { panel, anchor, placement: Placement::Group { below, height: None } }];
+        let placement = if panel == Panel::BlockAuthoring { Placement::Tab { before: None } } else { Placement::Group { below, height: None } };
+        return vec![Action::OpenAt { panel, anchor, placement }];
     }
     let (side, width) = home_side(panel);
     vec![Action::Open { panel, anchor: None }, Action::MovePanel { panel, to: Target::NewDock { side } }, Action::ResizeColumn { panel, width }]
@@ -297,6 +303,9 @@ pub fn command(app: &mut crate::CadApp, reset: bool, params: &Value) -> Result<V
     let mut workspace = app.ui.docking.clone();
     if reset {
         workspace = default_workspace();
+        if app.session.state().is_ok_and(|state| state.block_edit.is_some()) {
+            reveal_panel(&mut workspace, Panel::BlockAuthoring)?;
+        }
     } else {
         sync(&mut workspace, app)?;
         apply_command(&mut workspace, params)?;
@@ -312,6 +321,18 @@ pub fn command(app: &mut crate::CadApp, reset: bool, params: &Value) -> Result<V
 
 /// Validate and repair the stored workspace, sync it with the app, and render the dock panels; a failed restore falls back to the default layout with a status message.
 pub fn show(app: &mut crate::CadApp, ui: &mut egui::Ui) {
+    let editing = app.session.state().is_ok_and(|state| state.block_edit.is_some());
+    if Some(editing) != app.authoring_editor_open {
+        let result = if editing {
+            reveal_panel(&mut app.ui.docking, Panel::BlockAuthoring)
+        } else {
+            set_visible(&mut app.ui.docking, Panel::BlockAuthoring, false)
+        };
+        match result {
+            Ok(()) => app.authoring_editor_open = Some(editing),
+            Err(error) => app.set_status(format!("Block Authoring Palette could not be updated: {error}")),
+        }
+    }
     let t = crate::theme::Tokens::get();
     let mut workspace = app.ui.docking.clone();
     if let Err(error) = validate(&workspace).and_then(|()| sync(&mut workspace, app)) {
@@ -400,6 +421,11 @@ impl DockContent<Panel> for Panels<'_> {
             }
             Panel::ToolSets => crate::palettes::toolsets(app, ui),
             Panel::QuickCalc => crate::palettes::quickcalc::show(app, ui),
+            Panel::BlockAuthoring => {
+                egui::ScrollArea::vertical().id_salt("dock-block-authoring").auto_shrink([false, false]).show(ui, |ui| {
+                    crate::authoring_palette::show(app, ui);
+                });
+            }
             Panel::Layers => {
                 egui::ScrollArea::vertical()
                     .id_salt("dock-layers")
@@ -440,6 +466,7 @@ fn panel_limits(panel: &Panel) -> PanelLimits {
     let (min, max_width) = match panel {
         Panel::Canvas => (egui::vec2(300.0, 180.0), 1_000_000.0),
         Panel::QuickCalc => (egui::vec2(240.0, 160.0), 600.0),
+        Panel::BlockAuthoring => (egui::vec2(240.0, 180.0), 600.0),
         Panel::ToolSets => (egui::vec2(220.0, 150.0), 480.0),
         Panel::Layers | Panel::Properties | Panel::ExternalRefs => (egui::vec2(220.0, 100.0), 720.0),
     };

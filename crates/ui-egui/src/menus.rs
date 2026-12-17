@@ -33,6 +33,7 @@ pub const UI_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     ("ui.toggle.ribbon", "Ribbon", &["Window", "Ribbon"], None),
     ("ui.panel.properties", "Properties Inspector", &["Window", "Properties Inspector"], Some("Cmd+1")),
     ("ui.panel.layers", "Layers Palette", &["Window", "Layers Palette"], None),
+    ("ui.panel.blockauthoring", "Block Authoring Palette", &["Window", "Block Authoring Palette"], None),
     ("ui.toggle.quickcalc", "QuickCalc", &["Window", "QuickCalc"], Some("Cmd+8")),
     ("ui.panel.quickcalc", "QuickCalc", &[], None),
     ("ui.toggle.systemcursor", "Show System Cursor", &["View", "Accessibility", "Show System Cursor"], None),
@@ -116,6 +117,12 @@ fn run_ui_command_inner(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", params));
+    }
+    if id == "ui.panel.blockauthoring" {
+        if !app.session.state().is_ok_and(|state| state.block_edit.is_some()) {
+            return Some(Err("Open the Block Editor (BEDIT) first.".into()));
+        }
+        return Some(crate::docking::command(app, false, &json!({"operation":"open", "panel":"blockAuthoring"})));
     }
     if matches!(id, "ui.panel.properties" | "ui.panel.layers") {
         let panel = if id == "ui.panel.properties" { "properties" } else { "layers" };
