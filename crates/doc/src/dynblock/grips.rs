@@ -286,7 +286,7 @@ pub fn authoring_action_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynG
     let mut out = Vec::new();
     'actions: for a in &m.actions {
         match &a.kind {
-            super::ActionKind::Rotate { base } | super::ActionKind::Scale { base } => {
+            super::ActionKind::Rotate { base, .. } | super::ActionKind::Scale { base, .. } => {
                 out.push(DynGrip {
                     node: a.node,
                     part: GripPart::Base,
