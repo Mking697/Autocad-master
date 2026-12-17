@@ -387,6 +387,21 @@ fn fill_from_selection(app: &CadApp, st: &mut FormState) -> Result<(), String> {
     Ok(())
 }
 
+/// `true` while every one of `st`'s outer-dimension fields still equals [`FormState::default`]'s
+/// hardcoded placeholder ("Freezer Room", 3050x4575x2590) — i.e. nobody has typed real numbers
+/// into this room yet, nor clicked "Select Drawing" to pull them off the canvas. A blank/default
+/// room silently sitting in the results list is exactly what produced the owner-reported
+/// confusion (the BOQ looked like it came from the selected drawing but was actually just this
+/// calculator's untouched starting numbers) -- [`room_form`] turns this into a visible warning
+/// instead of letting it print a plausible-looking but unrelated BOQ.
+fn looks_untouched(st: &FormState) -> bool {
+    let default = FormState::default();
+    (st.w - default.w).abs() < f64::EPSILON
+        && (st.l - default.l).abs() < f64::EPSILON
+        && (st.h - default.h).abs() < f64::EPSILON
+        && (st.wall_th - default.wall_th).abs() < f64::EPSILON
+}
+
 /// One room's full form (dimensions, skins, floor, doors) -- everything but the job-level fields
 /// (job number, density, which room is selected), which the caller already drew in the tab bar.
 fn room_form(ui: &mut egui::Ui, app: &CadApp, st: &mut FormState, msg: &mut Option<String>) {
@@ -407,6 +422,17 @@ fn room_form(ui: &mut egui::Ui, app: &CadApp, st: &mut FormState, msg: &mut Opti
             });
         }
     });
+    if looks_untouched(st) {
+        ui.label(
+            RichText::new(
+                "\u{26a0} These are this calculator's own placeholder numbers (3050 x 4575 x 2590) \u{2014} \
+                 NOT read from your drawing. Either select this room's boundary polyline + meta block on \
+                 canvas and click \u{201c}Select Drawing\u{201d} above, or type this room's real Width/Length/\
+                 Height/Wall thickness below before trusting the BOQ underneath.",
+            )
+            .color(egui::Color32::from_rgb(210, 150, 40)),
+        );
+    }
     egui::Grid::new("quick_room_boq_dims").num_columns(2).spacing(egui::vec2(10.0, 6.0)).show(ui, |ui| {
         let l = ui.label("Width W (mm)");
         if let Some(v) = super::num_field(ui, "qrb_w", st.w, Some(l.id)) {
@@ -559,7 +585,13 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                 });
             }
             if ui.button("+ Add Room").clicked() {
-                ds.rooms.push(new_room(ds.rooms.len() + 1));
+                let mut room = new_room(ds.rooms.len() + 1);
+                // Convenience, not a requirement: if the canvas already has exactly one
+                // classifiable room selected (boundary + meta block), pre-fill the new tab from
+                // it instead of leaving the placeholder numbers for the user to notice and
+                // replace by hand -- same effect as clicking "Select Drawing" themselves.
+                let _ = fill_from_selection(app, &mut room);
+                ds.rooms.push(room);
                 ds.current = ds.rooms.len() - 1;
             }
         });
@@ -788,6 +820,46 @@ mod tests {
         let mut st = valid_form();
         st.floor_skin.thickness = 0.0;
         assert!(build_room(&st).is_err());
+    }
+
+    #[test]
+    fn default_form_is_flagged_as_untouched_placeholder_numbers() {
+        assert!(looks_untouched(&FormState::default()));
+    }
+
+    #[test]
+    fn editing_any_dimension_clears_the_untouched_warning() {
+        let st = FormState { w: 3000.0, ..FormState::default() };
+        assert!(!looks_untouched(&st), "a room with real typed-in numbers must not still read as the placeholder");
+    }
+
+    #[test]
+    fn a_room_filled_from_a_real_drawing_is_not_flagged_untouched() {
+        let mut h = harness();
+        // Deliberately NOT the 3050x4575 placeholder, so this only passes if the fields really
+        // came from the drawing rather than coincidentally matching defaults.
+        let (b, m) = draw_room(&mut h, 0.0, 0.0, 3000.0, 3000.0, "Room 2", None);
+        select(&mut h, &[b, m]);
+        let mut st = FormState::default();
+        fill_from_selection(&h.app, &mut st).expect("fills from the drawing");
+        assert!(!looks_untouched(&st), "a room read off the canvas must never show the owner the placeholder warning");
+    }
+
+    #[test]
+    fn adding_a_room_with_a_matching_selection_prefills_it_instead_of_leaving_placeholders() {
+        // Mirrors the "+ Add Room" button's own logic: a fresh room tab, pre-filled from
+        // whatever single room is currently selected on canvas (same effect as a manual
+        // "Select Drawing" click) -- this is what stops a second/third room tab from silently
+        // keeping the 3050x4575 placeholder while a real room sits selected on canvas.
+        let mut h = harness();
+        let (b, m) = draw_room(&mut h, 0.0, 0.0, 3000.0, 3000.0, "Room 2", None);
+        select(&mut h, &[b, m]);
+        let mut room = new_room(2);
+        let _ = fill_from_selection(&h.app, &mut room);
+        assert_eq!(room.name, "Room 2");
+        assert_eq!(room.w, 3000.0);
+        assert_eq!(room.l, 3000.0);
+        assert!(!looks_untouched(&room));
     }
 
     #[test]
