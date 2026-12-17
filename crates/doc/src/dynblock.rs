@@ -253,15 +253,38 @@ pub enum ActionKind {
     /// [`ActionKind::Rotate`] makes for its own base point.
     Scale {
         base: Vec3,
+        /// When set, the action's actual pivot at evaluation time is re-derived from the named
+        /// parameter node's own current point (AutoCAD's Action Tool Properties "Base Location:
+        /// Dependent", a pivot that moves with another parameter — see
+        /// `apply::resolved_base`'s own doc comment for the evaluation-time algorithm).
+        /// `None` (every action this build has authored so far) means the independent, fixed
+        /// `base` above, exactly as before this field existed.
+        ///
+        /// On disk this is `AcDbBlockActionWithBasePt`'s own 280 flag (confirmed as a boolean
+        /// named `Value280` in a real, MIT-licensed `BlockActionBasePt.cs` from `DomCR/ACadSharp`
+        /// on GitHub — licence confirmed through the GitHub API as MIT before the file was read,
+        /// clean-room; no (L)GPL/AGPL source was consulted) together with its 92/301 ("X
+        /// connection") and 93/302 ("Y connection") pair, which this build only accepts when
+        /// both name the *same* node (one connected parameter's own X and Y) and both carry a
+        /// non-empty property; any other shape (missing, mismatched nodes, flag clear) reads as
+        /// `None`, matching every file this build has ever written, since those always set the
+        /// flag to 0. The same two group-code pair is independently corroborated by the
+        /// `acadrust` crate (MPL-2.0, an existing unmodified workspace dependency; its own
+        /// `BlockActionWithBasePoint` carries a `dependent: bool` field read from 280) — the two
+        /// libraries disagree on whether 1011 or 1012 is the "current" vs. "cached/offset" point
+        /// (a pre-existing, previously reported evidence conflict; see `docs/gaps.md`'s F3 row),
+        /// but agree on 280/92/93/301/302, which is all this field reads or writes.
+        base_connection: Option<i32>,
     },
     /// Turns the selection about `base` by the angle change of the Rotation parameter it follows
     /// (the parameter's graph id and "AngleDelta" are in `connections` above). The public DXF
     /// Reference's `AcDbBlockRotateAction` carries a base point and a base-point connection pair
-    /// (for a pivot tied to another parameter) besides the angle connection; this build rotates
-    /// about a fixed `base` and does not yet follow a moving pivot, which a future slice can add
-    /// without changing this shape (the base-point connections would simply start being read).
+    /// (for a pivot tied to another parameter) besides the angle connection; `base_connection`
+    /// below follows that pivot connection the same way [`ActionKind::Scale`]'s own field does
+    /// (see its doc comment for the on-disk shape and evaluation-time algorithm).
     Rotate {
         base: Vec3,
+        base_connection: Option<i32>,
     },
     Flip,
     /// Repeats the selection in a real 2D grid, following the connected Point or XY
@@ -632,30 +655,53 @@ fn two_connections(tags: &[RawTag]) -> Vec<(i32, String)> {
     vec![(int(92), first(301)), (int(93), first(302))]
 }
 
+/// A Rotate/Scale action's own base-point connection: `AcDbBlockActionWithBasePt`'s 280 flag
+/// (see [`ActionKind::Scale`]'s own doc comment for the clean-room citation) plus its 92/301
+/// ("X connection") and 93/302 ("Y connection") pair, read independently of each other and of
+/// order the same way [`two_connections`] reads the generic two-connection shape. Only accepted
+/// when the flag is set, both connections name the *same* node and both properties are
+/// non-empty — any other shape (flag clear, mismatched nodes, an empty property, a malformed or
+/// hostile "280" text) reads as `None`, the independent/fixed-base case, never a panic and never
+/// a guess at which node is meant.
+fn base_point_connection(tags: &[RawTag]) -> Option<i32> {
+    let first = |code: i32| Cursor::new(tags).next(code).unwrap_or_default().to_string();
+    if first(280).trim() != "1" {
+        return None;
+    }
+    let node_x: i32 = first(92).trim().parse().ok()?;
+    let node_y: i32 = first(93).trim().parse().ok()?;
+    if node_x != node_y || first(301).trim().is_empty() || first(302).trim().is_empty() {
+        return None;
+    }
+    Some(node_x)
+}
+
 /// A rotate action: the base point it turns about (`AcDbBlockActionWithBasePt`'s current point,
-/// 1011/1021/1031 — read directly, as its surrounding base-point connections (92/93/301/302) are
-/// not yet followed, see [`ActionKind::Rotate`]) and the single connection to the Rotation
-/// parameter's angle (`AcDbBlockRotationAction`'s 94 and 303, named "AngleDelta" in files CADCraft
-/// has seen).
+/// 1011/1021/1031 — read directly) and its own optional base-point connection (see
+/// [`base_point_connection`]), plus the single connection to the Rotation parameter's angle
+/// (`AcDbBlockRotationAction`'s 94 and 303, named "AngleDelta" in files CADCraft has seen).
 fn rotate(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind) {
-    let base = Cursor::new(section(secs, "AcDbBlockActionWithBasePt")).point(1011);
+    let base_tags = section(secs, "AcDbBlockActionWithBasePt");
+    let base = Cursor::new(base_tags).point(1011);
+    let base_connection = base_point_connection(base_tags);
     let mut c = Cursor::new(section(secs, "AcDbBlockRotationAction"));
     let node = c.int(94);
     let property = c.string(303);
     let connections = if property.is_empty() { Vec::new() } else { vec![(node, property)] };
-    (connections, ActionKind::Rotate { base })
+    (connections, ActionKind::Rotate { base, base_connection })
 }
 
 /// A scale action: the base point it scales about (`AcDbBlockActionWithBasePt`'s current point,
-/// 1011/1021/1031 — read directly, like `rotate`'s own base point, since the surrounding
-/// base-point connections, 92/93/301/302, are not yet followed either) and up to three
-/// connections to a parameter's Scale/XScale/YScale properties (`AcDbBlockScaleAction`'s 94/303,
-/// 95/304, 96/305, always present and in that order in a real file, see
-/// [`ActionKind::Scale`]'s own doc comment); an authored-here Linear-paired action only ever
-/// carries the first, so the other two read as empty properties and are left out of
-/// `connections`.
+/// 1011/1021/1031 — read directly, like `rotate`'s own base point) and its own optional
+/// base-point connection (see [`base_point_connection`]), plus up to three connections to a
+/// parameter's Scale/XScale/YScale properties (`AcDbBlockScaleAction`'s 94/303, 95/304, 96/305,
+/// always present and in that order in a real file, see [`ActionKind::Scale`]'s own doc
+/// comment); an authored-here Linear-paired action only ever carries the first, so the other two
+/// read as empty properties and are left out of `connections`.
 fn scale(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind) {
-    let base = Cursor::new(section(secs, "AcDbBlockActionWithBasePt")).point(1011);
+    let base_tags = section(secs, "AcDbBlockActionWithBasePt");
+    let base = Cursor::new(base_tags).point(1011);
+    let base_connection = base_point_connection(base_tags);
     let mut c = Cursor::new(section(secs, "AcDbBlockScaleAction"));
     let node_s = c.int(94);
     let node_x = c.int(95);
@@ -664,7 +710,7 @@ fn scale(secs: &[(&str, &[RawTag])]) -> (Vec<(i32, String)>, ActionKind) {
     let prop_x = c.string(304);
     let prop_y = c.string(305);
     let connections = [(node_s, prop_s), (node_x, prop_x), (node_y, prop_y)].into_iter().filter(|(_, p)| !p.is_empty()).collect();
-    (connections, ActionKind::Scale { base })
+    (connections, ActionKind::Scale { base, base_connection })
 }
 
 /// A flip action: its connections to the Flip parameter's own properties

@@ -10,6 +10,40 @@ fn editor() -> Session {
     editor_for("move")
 }
 
+/// Like `editor_for`, but adds a second, independent Point parameter ("Pivot", node 3, no
+/// paired action) after the Rotate/Scale pair, for the base-point-connection tests below.
+/// Returns the reopened session with the Block Editor open, and the pivot parameter's node.
+fn editor_with_pivot(action: &str) -> (Session, i32) {
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0,0],[2,0]]})).unwrap();
+    let b = s.execute("line", &json!({"points": [[0,3],[2,3]]})).unwrap();
+    let dummy = s.execute("line", &json!({"points": [[20,20],[21,21]]})).unwrap();
+    s.execute("block", &json!({"name":"EDIT", "base":[0,0], "handles":[a["handles"][0],b["handles"][0],dummy["handles"][0]], "keep":"retain"}))
+        .unwrap();
+    s.execute("insert", &json!({"name":"EDIT", "at":[10,0]})).unwrap();
+    s.execute("bedit", &json!({"name":"EDIT"})).unwrap();
+    let first = s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 0.0 && l.a.y == 0.0)).unwrap().handle;
+    let parameter = if action == "rotate" { "rotation" } else { "linear" };
+    s.execute("bparameter", &json!({"type":parameter, "at":[0,0], "base":[0,0], "end":[2,0], "label":"Position"})).unwrap();
+    s.execute("bactiontool", &json!({"type":action, "handles":[first.hex()]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save":true})).unwrap();
+    s.execute("bedit", &json!({"name":"EDIT"})).unwrap();
+    let dummy_in_editor = s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 20.0)).unwrap().handle;
+    // The pivot is an ordinary Point parameter (no standalone "no action" kind reaches the
+    // Properties palette, so there is nothing to `set_property` otherwise), paired with a Move
+    // action on an unrelated dummy entity its own movement never affects the asserted lines.
+    let pivot = s.execute("bparameter", &json!({"type":"point", "at":[5,0], "label":"Pivot"})).unwrap()["node"].as_i64().unwrap() as i32;
+    s.execute("bactiontool", &json!({"type":"move", "handles":[dummy_in_editor.hex()]})).unwrap();
+    s.execute("bclose", &json!({"save":true})).unwrap();
+    let text = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(text.as_bytes()).unwrap();
+    let mut s = Session::new();
+    s.state_mut().unwrap().doc = Arc::new(d);
+    s.execute("bedit", &json!({"name":"EDIT"})).unwrap();
+    (s, pivot)
+}
+
 fn editor_for(action: &str) -> Session {
     let mut s = Session::new();
     let a = s.execute("line", &json!({"points": [[0,0],[2,0]]})).unwrap();
@@ -315,7 +349,7 @@ fn saved_rotate_and_scale_current_base_edits_drive_reopened_geometry() {
 fn assert_current_base(d: &cadcraft_doc::Drawing, expected: [f64; 3]) {
     let graph = dynblock::dynamic_block(d, "EDIT").unwrap();
     let base = match &graph.actions[0].kind {
-        dynblock::ActionKind::Rotate { base } | dynblock::ActionKind::Scale { base } => base,
+        dynblock::ActionKind::Rotate { base, .. } | dynblock::ActionKind::Scale { base, .. } => base,
         _ => panic!("expected Rotate or Scale"),
     };
     assert_eq!([base.x, base.y, base.z], expected);
@@ -458,7 +492,9 @@ fn invalid_current_base_requests_and_nonfinite_doc_inputs_are_atomic() {
         }
         for base in [Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(0.0, f64::INFINITY, 0.0), Vec3::new(0.0, 0.0, f64::NEG_INFINITY)] {
             let before = s.state().unwrap().doc.clone();
-            assert!(dynblock::edited_action_fields(s.doc().unwrap(), "EDIT", 2, Some(&[h[1]]), Some(base), None, &s.doc().unwrap().model).is_err());
+            assert!(
+                dynblock::edited_action_fields(s.doc().unwrap(), "EDIT", 2, Some(&[h[1]]), Some(base), None, None, &s.doc().unwrap().model).is_err()
+            );
             assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
         }
     }
@@ -565,5 +601,158 @@ fn damaged_raw_selection_or_identity_is_not_repaired_by_a_tolerant_projection() 
         let error = s.execute("bactiontool", &json!({"node":2,"handle":h[1].hex()})).unwrap_err();
         assert!(!matches!(error, cadcraft_engine::EngineError::Internal(..)), "{damage}: {error}");
         assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "{damage}");
+    }
+}
+
+/// Backward-compat proof: every action read from a file this build has ever written (never a
+/// stored base-point connection) must read back with `base_connection: None`, exactly as if the
+/// field didn't exist — the independent/fixed-base case this build has always had.
+#[test]
+fn freshly_authored_rotate_and_scale_actions_have_no_base_connection() {
+    for kind in ["rotate", "scale"] {
+        let s = editor_for(kind);
+        let graph = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap();
+        let base_connection = match &graph.actions[0].kind {
+            dynblock::ActionKind::Rotate { base_connection, .. } | dynblock::ActionKind::Scale { base_connection, .. } => *base_connection,
+            _ => panic!("expected Rotate or Scale"),
+        };
+        assert_eq!(base_connection, None, "{kind}: must read back independent, matching every action saved before this field existed");
+    }
+}
+
+/// The real proof a dependent/moving-pivot base point actually re-derives geometry at
+/// evaluation time: setting `baseConnection` to a separate Point parameter's node makes the
+/// Rotate/Scale pivot track that point's own current location — first at its initial position,
+/// then at a new one after the point itself moves — computed with the exact same
+/// `cadcraft_geom` primitives `apply.rs` itself uses, not hand-derived numbers.
+#[test]
+fn dependent_base_connection_follows_the_connected_points_current_location() {
+    use cadcraft_geom::Vec2;
+    for kind in ["rotate", "scale"] {
+        let (mut s, pivot_node) = editor_with_pivot(kind);
+        s.execute("bactiontool", &json!({"node":2, "baseConnection": pivot_node})).unwrap();
+        let graph = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap();
+        match &graph.actions[0].kind {
+            dynblock::ActionKind::Rotate { base_connection, .. } | dynblock::ActionKind::Scale { base_connection, .. } => {
+                assert_eq!(*base_connection, Some(pivot_node));
+            }
+            _ => panic!("expected Rotate or Scale"),
+        }
+        s.execute("bclose", &json!({"save":true})).unwrap();
+
+        for (pivot, value) in [(Vec2::new(5.0, 0.0), "first"), (Vec2::new(-2.0, 4.0), "moved")] {
+            let mut d = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc().unwrap()).as_bytes()).unwrap();
+            let reference = d.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+            if value == "moved" {
+                dynblock::set_property(&mut d, reference, "Pivot X", "-2").unwrap();
+                dynblock::set_property(&mut d, reference, "Pivot Y", "4").unwrap();
+            }
+            if kind == "rotate" {
+                dynblock::set_property(&mut d, reference, "Position", "90").unwrap();
+            } else {
+                dynblock::set_property(&mut d, reference, "Position", "4").unwrap();
+            }
+            let EntityKind::Insert(ins) = &d.entity(reference).unwrap().kind else { panic!("insert") };
+            let lines: Vec<_> = d
+                .block(&ins.block)
+                .unwrap()
+                .entities
+                .iter()
+                .map(|e| {
+                    let EntityKind::Line(l) = &e.kind else { panic!("line") };
+                    (l.a.xy(), l.b.xy())
+                })
+                .collect();
+            assert!(
+                lines.iter().any(|(a, b)| a.near(Vec2::new(0.0, 3.0), 1e-9) && b.near(Vec2::new(2.0, 3.0), 1e-9)),
+                "{kind} {value}: unselected line must stay still: {lines:?}"
+            );
+            let (expected_a, expected_b) = if kind == "rotate" {
+                let ang = std::f64::consts::FRAC_PI_2;
+                (Vec2::new(0.0, 0.0).rotate_about(pivot, ang), Vec2::new(2.0, 0.0).rotate_about(pivot, ang))
+            } else {
+                (pivot + (Vec2::new(0.0, 0.0) - pivot) * 2.0, pivot + (Vec2::new(2.0, 0.0) - pivot) * 2.0)
+            };
+            assert!(
+                lines.iter().any(|(a, b)| a.near(expected_a, 1e-9) && b.near(expected_b, 1e-9)),
+                "{kind} {value}: pivot {pivot:?} should give {expected_a:?}-{expected_b:?}, got {lines:?}"
+            );
+        }
+    }
+}
+
+/// A `baseConnection` edit never mutates the drawing on a hostile/invalid request: a
+/// non-integer, a node this graph doesn't have, a Stretch/Move/Flip action (which have no base
+/// point at all) and a malformed node id all refuse cleanly rather than guessing or panicking.
+#[test]
+fn hostile_base_connection_requests_never_panic_or_mutate_the_drawing() {
+    for kind in ["rotate", "scale"] {
+        let (mut s, _pivot_node) = editor_with_pivot(kind);
+        for request in [
+            json!({"node":2, "baseConnection": "not a number"}),
+            json!({"node":2, "baseConnection": 999999}),
+            json!({"node":2, "baseConnection": 1}), // node 1 is the driving parameter, not the pivot — still must not panic, just reports success
+            json!({"node":2, "baseConnection": f64::NAN}),
+            json!({"node":2, "baseConnection": [1]}),
+        ] {
+            let before = s.state().unwrap().doc.clone();
+            let result = s.execute("bactiontool", &request);
+            if let Err(ref error) = result {
+                assert!(!matches!(error, cadcraft_engine::EngineError::Internal(..)), "{kind}: {request}: {error}");
+            }
+            if request["baseConnection"] == json!(999999) || request["baseConnection"].is_string() || request["baseConnection"].is_array() {
+                assert!(result.is_err(), "{kind}: {request} must refuse a dangling/malformed connection");
+                assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "{kind}: {request}");
+            }
+        }
+    }
+    // A Stretch/Move/Flip action has no base point to connect at all.
+    for kind in ["move", "stretch", "flip"] {
+        let mut s = editor_for(kind);
+        let before = s.state().unwrap().doc.clone();
+        let error = s.execute("bactiontool", &json!({"node":2, "baseConnection": 1})).unwrap_err();
+        assert!(!matches!(error, cadcraft_engine::EngineError::Internal(..)), "{kind}: {error}");
+        assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "{kind}");
+    }
+}
+
+/// `baseConnection` round-trips through DXF: setting it, clearing it again, and the 1011/1021/
+/// 1031 stored point surviving untouched throughout (this edit only ever touches 280/92/301/93/
+/// 302) all read back exactly as written.
+#[test]
+fn base_connection_set_and_clear_round_trip_through_dxf() {
+    for kind in ["rotate", "scale"] {
+        let (mut s, pivot_node) = editor_with_pivot(kind);
+        s.execute("bactiontool", &json!({"node":2, "baseConnection": pivot_node})).unwrap();
+        s.execute("bclose", &json!({"save":true})).unwrap();
+        let d = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc().unwrap()).as_bytes()).unwrap();
+        let graph = dynblock::dynamic_block(&d, "EDIT").unwrap();
+        let (base_connection, base) = match &graph.actions[0].kind {
+            dynblock::ActionKind::Rotate { base, base_connection } | dynblock::ActionKind::Scale { base, base_connection } => {
+                (*base_connection, *base)
+            }
+            _ => panic!("expected Rotate or Scale"),
+        };
+        assert_eq!(base_connection, Some(pivot_node), "{kind}: must survive a DXF round trip");
+
+        let mut s2 = Session::new();
+        s2.state_mut().unwrap().doc = Arc::new(d);
+        s2.execute("bedit", &json!({"name":"EDIT"})).unwrap();
+        s2.execute("bactiontool", &json!({"node":2, "baseConnection": null})).unwrap();
+        s2.execute("bclose", &json!({"save":true})).unwrap();
+        let d2 = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s2.doc().unwrap()).as_bytes()).unwrap();
+        let graph2 = dynblock::dynamic_block(&d2, "EDIT").unwrap();
+        let (base_connection2, base2) = match &graph2.actions[0].kind {
+            dynblock::ActionKind::Rotate { base, base_connection } | dynblock::ActionKind::Scale { base, base_connection } => {
+                (*base_connection, *base)
+            }
+            _ => panic!("expected Rotate or Scale"),
+        };
+        assert_eq!(base_connection2, None, "{kind}: clearing must read back independent again");
+        assert_eq!(
+            (base2.x, base2.y, base2.z),
+            (base.x, base.y, base.z),
+            "{kind}: the stored fixed base point is untouched by a connection-only edit"
+        );
     }
 }

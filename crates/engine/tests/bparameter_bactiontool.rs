@@ -610,7 +610,7 @@ fn bparameter_rotation_bactiontool_rotate_bsave_round_trips_through_dxf_and_the_
     assert_eq!(label, "Angle1");
     let a = &m2.actions[0];
     assert_eq!(a.connections, [(p.node, "AngleDelta".to_string())]);
-    let dynblock::ActionKind::Rotate { base: action_base } = &a.kind else { panic!("{a:?}") };
+    let dynblock::ActionKind::Rotate { base: action_base, .. } = &a.kind else { panic!("{a:?}") };
     assert_eq!((action_base.x, action_base.y), (0.0, 0.0));
 
     // Dragging the reopened reference's angle grip from (100,1) (angle 90 degrees, reference base
@@ -731,7 +731,7 @@ fn bparameter_linear_bactiontool_scale_bsave_round_trips_through_dxf_and_setting
     assert_eq!(label, "Width");
     let a = &m2.actions[0];
     assert_eq!(a.connections, [(p.node, "Scale".to_string())]);
-    let dynblock::ActionKind::Scale { base: action_base } = &a.kind else { panic!("{a:?}") };
+    let dynblock::ActionKind::Scale { base: action_base, .. } = &a.kind else { panic!("{a:?}") };
     assert_eq!((action_base.x, action_base.y), (0.0, 0.0));
 
     // Setting Width to 4 on the reopened reference doubles the distance (2 -> 4), which scales

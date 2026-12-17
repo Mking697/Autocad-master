@@ -123,6 +123,26 @@ fn current(m: &DynamicBlock, values: &BTreeMap<i32, Value>, node: i32) -> Option
     })
 }
 
+/// A Rotate/Scale action's actual pivot/base point for this event: when `base_connection`
+/// names a parameter node (the "dependent"/moving-pivot base AutoCAD's own Action Tool
+/// Properties offer — see `ActionKind::Scale`'s own doc comment for the on-disk shape), that
+/// node's own current point — the value this same event is setting it to, when the event also
+/// touches it directly, else its pre-event current value — else the action's fixed `base`
+/// unchanged. Any point-valued parameter works (`Val::Point`, or the base of a `Val::Points`
+/// two-point parameter); any other shape, or a connection naming a node the graph doesn't have,
+/// falls back to `base` rather than guessing — never a panic, and the independent case (the
+/// overwhelming majority of saved actions, and every one of them before this field existed) is
+/// untouched: `base_connection` is `None` and this returns `base` immediately, same as reading
+/// `base.xy()` directly used to.
+fn resolved_base(m: &DynamicBlock, values: &BTreeMap<i32, Value>, set: &BTreeMap<i32, Val>, base: Vec3, base_connection: Option<i32>) -> Vec3 {
+    let Some(node) = base_connection else { return base };
+    match set.get(&node).cloned().or_else(|| current(m, values, node)) {
+        Some(Val::Point(p)) => p,
+        Some(Val::Points(b, _)) => b,
+        _ => base,
+    }
+}
+
 /// `v` as a value set allows it: the nearest listed value, a multiple of the increment from the
 /// minimum, within the minimum and maximum.
 fn allowed(set: &super::ValueSet, v: f64) -> f64 {
@@ -609,17 +629,18 @@ fn apply(
         if changed.is_empty() {
             continue;
         }
-        if let ActionKind::Rotate { base } = &a.kind {
+        if let ActionKind::Rotate { base, base_connection } = &a.kind {
             // A Rotate action's whole selection turns by its connected Rotation parameter's own
-            // angle change; a pivot tied to another parameter (a moving base point) is a future
-            // slice (see `ActionKind::Rotate`'s own doc comment), so `base` is taken as fixed.
+            // angle change, about `base` (or, when `base_connection` names one, the connected
+            // parameter's own current point — a moving pivot, see `ActionKind::Scale`'s own doc
+            // comment and `resolved_base`'s own algorithm).
             let Some((node, _)) = a.connections.first() else { continue };
             let (Some(new_v), Some(old_v)) = (set.get(node), current(&m, values, *node)) else { continue };
             let Some(ang) = rotation_delta(&old_v, new_v) else { continue };
             if !ang.is_finite() || ang == 0.0 {
                 continue;
             }
-            let pivot = base.xy();
+            let pivot = resolved_base(&m, values, set, *base, *base_connection).xy();
             let mut handled: HashSet<Handle> = HashSet::new();
             for h in &a.selection {
                 if !handled.insert(*h) || param_of.contains_key(h) {
@@ -708,12 +729,13 @@ fn apply(
             }
             continue;
         }
-        if let ActionKind::Scale { base } = &a.kind {
-            // A Scale action's whole selection scales about its connected parameter's own
-            // "XScale"/"YScale" (when present, an XY-paired Scale action) override each axis
-            // independently, in the order a real file writes them (see `ActionKind::Scale`'s
-            // own doc comment). A moving base point tied to another parameter is not yet
-            // followed, the same simplification `ActionKind::Rotate` makes for its own.
+        if let ActionKind::Scale { base, base_connection } = &a.kind {
+            // A Scale action's whole selection scales about `base` (or, when `base_connection`
+            // names one, the connected parameter's own current point — a moving pivot, see
+            // this own field's doc comment and `resolved_base`'s own algorithm), following its
+            // connected parameter's own "XScale"/"YScale" (when present, an XY-paired Scale
+            // action) override each axis independently, in the order a real file writes them
+            // (see `ActionKind::Scale`'s own doc comment).
             let (mut sx, mut sy) = (1.0, 1.0);
             let mut changed = false;
             for (node, property) in &a.connections {
@@ -736,7 +758,7 @@ fn apply(
             if !changed || ((sx - 1.0).abs() < 1e-12 && (sy - 1.0).abs() < 1e-12) {
                 continue;
             }
-            let pivot = base.xy();
+            let pivot = resolved_base(&m, values, set, *base, *base_connection).xy();
             let mut handled: HashSet<Handle> = HashSet::new();
             for h in &a.selection {
                 if !handled.insert(*h) || param_of.contains_key(h) {

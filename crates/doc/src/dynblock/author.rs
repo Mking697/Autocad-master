@@ -1587,7 +1587,7 @@ mod tests {
         assert_eq!((a.node, a.name.as_str()), (2, "Scale1"));
         assert_eq!(a.selection, [h2]);
         assert_eq!(a.connections, [(1, "Scale".to_string())]);
-        let super::super::ActionKind::Scale { base } = &a.kind else { panic!("{a:?}") };
+        let super::super::ActionKind::Scale { base, .. } = &a.kind else { panic!("{a:?}") };
         assert_eq!((base.x, base.y), (0.0, 0.0));
 
         // Doubling the distance (2 -> 4) scales the whole selected line, (2,0)-(2,1), by 2 about
@@ -1697,7 +1697,7 @@ mod tests {
         assert_eq!((a.node, a.name.as_str()), (2, "Rotate1"));
         assert_eq!(a.selection, [h2]);
         assert_eq!(a.connections, [(1, "AngleDelta".to_string())]);
-        let super::super::ActionKind::Rotate { base: action_base } = &a.kind else { panic!("{a:?}") };
+        let super::super::ActionKind::Rotate { base: action_base, .. } = &a.kind else { panic!("{a:?}") };
         assert_eq!((action_base.x, action_base.y), (0.0, 0.0));
 
         let (_, props) = super::super::custom_properties(&d, r).expect("custom properties");

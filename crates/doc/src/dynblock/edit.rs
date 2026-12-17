@@ -358,26 +358,29 @@ pub fn edited_parameter_fields(
 /// selection. Parameters, connection data, action geometry and opaque subclasses stay exact.
 /// Only the common AcDbBlockAction layout written by this build is admitted.
 pub fn edited_action_selection(d: &Drawing, block: &str, node: i32, selection: &[Handle], entities: &EntityStore) -> Result<ForeignObject, String> {
-    edited_action_fields(d, block, node, Some(selection), None, None, entities)
+    edited_action_fields(d, block, node, Some(selection), None, None, None, entities)
 }
 
-/// Prepare optional selection, CURRENT fixed-pivot and Stretch-frame edits on one owned clone.
-/// Base edits admit only Rotate/Scale and touch only 1011/1021/1031 in
-/// `AcDbBlockActionWithBasePt`; 1012/1022/1032, 280, connections and all opaque data have no
-/// inferred semantics here. Frame edits admit only Stretch and touch only the frame's own
-/// `72,(1011,1021)*n` region in `AcDbBlockStretchAction` (see [`apply_action_frame`]'s own doc
-/// comment); the listed vertices, distance multiplier/angle offset and connections are
-/// untouched. An omitted field stays untouched, independent of the editor's current selection.
+/// Prepare optional selection, CURRENT fixed-pivot/base-connection and Stretch-frame edits on
+/// one owned clone. Base edits admit only Rotate/Scale and touch only 1011/1021/1031 in
+/// `AcDbBlockActionWithBasePt`; 1012/1022/1032 have no inferred semantics here. Base-connection
+/// edits admit only Rotate/Scale too, and touch only 280 (and, when setting a connection,
+/// 92/301/93/302) in the same subclass — see [`apply_action_base_connection`]'s own doc
+/// comment. Frame edits admit only Stretch and touch only the frame's own `72,(1011,1021)*n`
+/// region in `AcDbBlockStretchAction` (see [`apply_action_frame`]'s own doc comment); the
+/// listed vertices, distance multiplier/angle offset and connections are untouched. An omitted
+/// field stays untouched, independent of the editor's current selection.
 pub fn edited_action_fields(
     d: &Drawing,
     block: &str,
     node: i32,
     selection: Option<&[Handle]>,
     base: Option<Vec3>,
+    base_connection: Option<Option<i32>>,
     frame: Option<&[Vec2]>,
     entities: &EntityStore,
 ) -> Result<ForeignObject, String> {
-    if selection.is_none() && base.is_none() && frame.is_none() {
+    if selection.is_none() && base.is_none() && base_connection.is_none() && frame.is_none() {
         return Err("Specify a field to edit.".into());
     }
     validate_graph_identity(d, block)?;
@@ -414,7 +417,46 @@ pub fn edited_action_fields(
         overwrite_coordinate(&mut object, start, end, 1021, base.y)?;
         overwrite_coordinate(&mut object, start, end, 1031, base.z)?;
     }
+    if let Some(connection) = base_connection {
+        apply_action_base_connection(&graph, action, &mut object, connection)?;
+    }
     Ok(object)
+}
+
+/// Prepare an edit to a saved Rotate/Scale action's own base-point connection: `None` makes the
+/// base point independent/fixed again (280 cleared; any leftover 92/301/93/302 placeholder is
+/// left exactly as stored, harmless since the clear flag means they are never read — matching
+/// every action this build has authored before this edit path existed); `Some(target)` makes it
+/// dependent on parameter node `target`'s own current point (280 set, 92/93 both set to
+/// `target`, 301/302 set to "UpdatedBaseX"/"UpdatedBaseY" — the same connection shape
+/// `rotate_object`/`scale_object` already write as unused placeholders, now made meaningful).
+/// `target` must name an existing parameter node in this same block (not an action, and not a
+/// node this graph doesn't have) — never a guess at a dangling reference. Each of 280/92/301/
+/// 93/302 must already exist exactly once in the subclass (the shape every action this build
+/// has ever authored has); a file with any other shape refuses rather than restructuring it.
+fn apply_action_base_connection(
+    graph: &super::DynamicBlock,
+    action: &super::Action,
+    object: &mut ForeignObject,
+    connection: Option<i32>,
+) -> Result<(), String> {
+    if !matches!(action.kind, super::ActionKind::Rotate { .. } | super::ActionKind::Scale { .. }) {
+        return Err("Base-point-connection editing is available for Rotate and Scale actions only.".into());
+    }
+    if let Some(target) = connection
+        && !graph.parameters.iter().any(|p| p.node == target)
+    {
+        return Err("The base-point connection must name an existing parameter node in this block.".into());
+    }
+    let (start, end) = subclass_bounds(object, "AcDbBlockActionWithBasePt")?;
+    overwrite_one(object, start, end, 280, if connection.is_some() { "1".to_string() } else { "0".to_string() })?;
+    if let Some(target) = connection {
+        overwrite_one(object, start, end, 92, target.to_string())?;
+        overwrite_one(object, start, end, 301, "UpdatedBaseX".to_string())?;
+        overwrite_one(object, start, end, 93, target.to_string())?;
+        overwrite_one(object, start, end, 302, "UpdatedBaseY".to_string())?;
+    }
+    Ok(())
 }
 
 fn apply_action_selection(action: &super::Action, object: &mut ForeignObject, selection: &[Handle], entities: &EntityStore) -> Result<(), String> {
