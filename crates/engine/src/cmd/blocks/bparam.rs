@@ -1,12 +1,17 @@
 //! BPARAMETER and BACTIONTOOL: author one parameter and its paired action into the block being
-//! edited (BEDIT). Linear, Rotation, XY, Polar, Alignment, Point, Flip, BasePoint and Lookup
-//! placement (and paired-action selection, where one exists) have interactive prompt machines;
-//! JSON calls run immediately. Lookup's own click only places its `at` point — its paired input
-//! parameter and lookup table still need the structured BACTIONTOOL (type "lookup") JSON call;
-//! see that call site's own doc comment. Visibility's `states`/`controlled` are JSON-only too
-//! (no interactive prompt machine of its own yet). Saved-graph parameter and action fields
-//! are edited in place without graph regeneration. Fresh pending authoring is written on
-//! BSAVE/BSAVEAS (`cadcraft_doc::dynblock::author_*`). No draggable graph editor is provided.
+//! edited (BEDIT). Linear, Rotation, XY, Polar, Alignment, Point, Flip, BasePoint, Lookup and
+//! Visibility placement (and paired-action selection, where one exists) have interactive prompt
+//! machines; JSON calls run immediately. Lookup's own click only places its `at` point — its
+//! paired input parameter and lookup table still need the structured BACTIONTOOL (type "lookup")
+//! JSON call; see that call site's own doc comment. Visibility's own click also places only its
+//! `at` point, defaulting `controlled` to the current selection and authoring a minimal usable
+//! pair of states ("Visible1" showing every controlled handle, "Visible2" showing none);
+//! renaming states, adding more of them, or editing which handles each one shows beyond that
+//! starting point still needs the JSON `bparameter` (type "visibility") call's own explicit
+//! `states` array — see `VisibilityParameterM`'s own doc comment. Saved-graph parameter and
+//! action fields are edited in place without graph regeneration. Fresh pending authoring is
+//! written on BSAVE/BSAVEAS (`cadcraft_doc::dynblock::author_*`). No draggable graph editor is
+//! provided.
 
 use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
@@ -105,6 +110,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LookupParameterM))),
+        CommandSpec::new("bparameter.visibility", "Visibility", run_bparameter_visibility)
+            .menu(&["Tools", "Block Editor", "Parameter", "Visibility"])
+            .params(
+                "{at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} — same shape as BPARAMETER's type:\"visibility\" (`type` defaults to \"visibility\" here, `states` is still required for this JSON form); the interactive click-to-place version defaults `controlled` to the current selection and authors a minimal two-state pair automatically (\"Visible1\" showing every controlled handle, \"Visible2\" showing none) — renaming states, adding more of them, or editing which handles each one shows beyond that starting point still needs this JSON form's own explicit `states` array; existing-node edits: see BPARAMETER",
+            )
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(VisibilityParameterM))),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -538,6 +550,57 @@ impl Interactive for LookupParameterM {
     }
 }
 
+/// Pick state stays local: neither pending authoring nor drawing changes before completion. A
+/// single click places the `at` point — like [`PointParameterM`]/[`LookupParameterM`], no
+/// direction/extent of its own. `controlled` isn't asked for separately: it defaults to the
+/// current selection, the same default `run_bparameter`'s own visibility branch already applies
+/// through [`targets`] for a bare JSON call that omits `handles`/`handle`. `states` can't
+/// reasonably be authored with one mouse click (each needs its own name and its own visible-set
+/// of handles), so this click creates a minimal, immediately usable pair instead: "Visible1"
+/// showing every controlled handle, "Visible2" showing none — a real, working Visibility
+/// parameter exists the moment the click lands, rather than leaving the drawing in a half-typed
+/// state. Renaming either state, adding more states, or changing which handles a state shows
+/// beyond this starting pair still needs the JSON `bparameter` (type "visibility") call's own
+/// explicit `states` array — this "first real slice, more detail still JSON-only" scope matches
+/// Lookup's own disclosed gap above (see `docs/gaps.md`'s F3 row for the convention).
+#[derive(Default)]
+struct VisibilityParameterM;
+
+impl Interactive for VisibilityParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        Prompt::new("Specify parameter location", Accept::POINT)
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                let visible: Vec<Value> = s.selection().iter().map(|h| Value::String(h.hex())).collect();
+                run_bparameter(
+                    s,
+                    &json!({
+                        "type": "visibility",
+                        "at": [point.x, point.y],
+                        "states": [
+                            {"name": "Visible1", "visible": visible},
+                            {"name": "Visible2", "visible": []},
+                        ],
+                    }),
+                )?;
+                Ok(Step::Done)
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+}
+
 /// Selection uses Session's shared pick/window modes and SelectPhase's add/remove/undo.
 /// Only a completed frame changes pending authoring; previews never clone selected geometry.
 #[derive(Default)]
@@ -940,6 +1003,23 @@ fn run_bparameter_lookup(s: &mut Session, p: &Value) -> Result<Value> {
     let mut merged = p.clone();
     if let Value::Object(map) = &mut merged {
         map.insert("type".to_string(), Value::String("lookup".to_string()));
+    }
+    run_bparameter(s, &merged)
+}
+
+/// BPARAMETER's Visibility menu/toolbar entry: shares BPARAMETER's own JSON form and node-edit
+/// path, defaulting `type` to "visibility" when a bare JSON call to this id omits it (the
+/// dedicated interactive factory above always supplies it explicitly, along with the `states`
+/// it builds automatically — see [`VisibilityParameterM`]'s own doc comment). A JSON call to
+/// this id that omits `type` still needs its own `states` array, exactly like calling
+/// `bparameter` with `type: "visibility"` directly.
+fn run_bparameter_visibility(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("type").is_some() || p.get("node").is_some() {
+        return run_bparameter(s, p);
+    }
+    let mut merged = p.clone();
+    if let Value::Object(map) = &mut merged {
+        map.insert("type".to_string(), Value::String("visibility".to_string()));
     }
     run_bparameter(s, &merged)
 }
