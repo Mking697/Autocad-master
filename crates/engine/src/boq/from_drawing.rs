@@ -12,8 +12,15 @@
 //!   leg, room height, …) come from an attributed block reference (`meta`) placed anywhere in the
 //!   drawing — the same mechanism real drafters already use to tag equipment, not a new drawing
 //!   feature. One ATTRIB per field, tag names case-insensitive: `NAME`, `H`, `WALLTH`, `CEILTH`,
-//!   `MODULE`, `CORNERLEG`, `MINPANELWIDTH`, `MAXSPLITPIECES` are required; `BALANCEPIECES`,
+//!   `MODULE`, `CORNERLEG`, `MINPANELWIDTH`, `MAXSPLITPIECES`; `BALANCEPIECES`,
 //!   `LCUT` (`"true"`/`"false"`), `BOQGROUP`, `FLOORTH`, `FLOORDESC` are optional.
+//! - `meta` itself is optional: a room drawn as just a dimensioned boundary (no attributed block
+//!   at all — the common case for a quick right-click BOQ off a plain outline) falls back to
+//!   [`DEFAULT_META`]'s own shop defaults (2590mm height, 120mm wall/ceiling, 1180mm module, 300mm
+//!   corner leg, 150mm minimum panel width, 2 max split pieces — the same numbers the Quick Room
+//!   BOQ calculator starts from) rather than refusing outright. A present `meta` always wins field
+//!   by field: any attribute it DOES carry overrides that one default, so a drafter can tag only
+//!   the fields that differ from the shop standard instead of repeating every one of them.
 //! - Doors are attributed block references placed on the wall they open through: `CLEARW`,
 //!   `CLEARH` and `MODULEW` are required; `LABEL` (defaults to the block name), `TYPE`, `CORE`,
 //!   `HAND`, `SWING` (`"IN"`/`"OUT"`), `FROMLEFT`, `FROMRIGHT`, `FRAME`, `CHQHEIGHT`,
@@ -49,6 +56,23 @@ const MAX_DOOR_CANDIDATES: usize = 50_000;
 /// Default auto-detected-door match tolerance, mm.
 const DEFAULT_DOOR_TOL: f64 = 500.0;
 
+/// Shop defaults for every room-level number a `meta` block can carry, used field-by-field
+/// whenever `meta` is absent or a present block doesn't state that particular attribute (see this
+/// module's own doc comment) — the same numbers Quick Room BOQ's own calculator starts a fresh
+/// room from, so a plain dimensioned boundary with no `meta` at all still produces a sensible BOQ
+/// instead of refusing.
+struct DefaultMeta {
+    h: f64,
+    wall_th: f64,
+    ceil_th: f64,
+    module: f64,
+    corner_leg: f64,
+    min_panel_width: f64,
+    max_split_pieces: u32,
+}
+const DEFAULT_META: DefaultMeta =
+    DefaultMeta { h: 2590.0, wall_th: 120.0, ceil_th: 120.0, module: 1180.0, corner_leg: 300.0, min_panel_width: 150.0, max_split_pieces: 2 };
+
 #[derive(Debug, thiserror::Error)]
 pub enum FromDrawingError {
     #[error("no such entity {0:?}")]
@@ -57,8 +81,6 @@ pub enum FromDrawingError {
     NotClosedPolyline(Handle, &'static str),
     #[error("`boundary` {0:?} has more than {MAX_VERTICES} vertices")]
     TooManyVertices(Handle),
-    #[error("`meta` (an attributed block reference with the room's numbers) is required")]
-    NoMeta,
     #[error("{0:?} must be a block reference (INSERT), found {1}")]
     NotInsert(Handle, &'static str),
     #[error("{0:?} has no `{1}` attribute")]
@@ -143,24 +165,45 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
     let (min_y, max_y) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), pt| (mn.min(pt.1), mx.max(pt.1)));
     let (w, l) = (max_x - min_x, max_y - min_y);
 
-    let meta_h = p.meta.ok_or(FromDrawingError::NoMeta)?;
-    let meta_e = get_entity(doc, meta_h)?;
-    if !matches!(meta_e.kind, EntityKind::Insert(_)) {
-        return Err(FromDrawingError::NotInsert(meta_h, meta_e.kind.type_name()));
-    }
-    let name = attrib(meta_e, "NAME").unwrap_or_default().to_string();
-    let h_room = num_attrib(meta_h, meta_e, "H")?;
-    let wall_th = num_attrib(meta_h, meta_e, "WALLTH")?;
-    let ceil_th = num_attrib(meta_h, meta_e, "CEILTH")?;
-    let module = num_attrib(meta_h, meta_e, "MODULE")?;
-    let corner_leg = num_attrib(meta_h, meta_e, "CORNERLEG")?;
-    let min_panel_width = num_attrib(meta_h, meta_e, "MINPANELWIDTH")?;
-    let max_split_pieces = num_attrib(meta_h, meta_e, "MAXSPLITPIECES")? as u32;
-    let balance_pieces = opt_num_attrib(meta_e, "BALANCEPIECES").map(|v| v as u32);
-    let l_cut = attrib(meta_e, "LCUT").map(|v| v.eq_ignore_ascii_case("true"));
-    let boq_group = attrib(meta_e, "BOQGROUP").map(str::to_string);
-    let floor_th = opt_num_attrib(meta_e, "FLOORTH").unwrap_or(0.0);
-    let floor_desc = attrib(meta_e, "FLOORDESC").unwrap_or_default().to_string();
+    // `meta` is optional (see this module's own doc comment): with none given, or a given block
+    // missing a particular attribute, each room-level number falls back to `DEFAULT_META`'s own
+    // shop default rather than refusing outright -- only a present-but-malformed (non-numeric)
+    // attribute is still a hard error, since that is a real drafting mistake, not an absence.
+    let meta_e = match p.meta {
+        Some(meta_h) => {
+            let e = get_entity(doc, meta_h)?;
+            if !matches!(e.kind, EntityKind::Insert(_)) {
+                return Err(FromDrawingError::NotInsert(meta_h, e.kind.type_name()));
+            }
+            Some((meta_h, e))
+        }
+        None => None,
+    };
+    let num_or_default = |tag: &'static str, default: f64| -> FResult<f64> {
+        let Some((h, e)) = meta_e else { return Ok(default) };
+        match attrib(e, tag) {
+            None => Ok(default),
+            Some(v) => v.trim().parse::<f64>().ok().filter(|f| f.is_finite()).ok_or_else(|| FromDrawingError::BadNumber {
+                handle: h,
+                tag,
+                value: v.to_string(),
+            }),
+        }
+    };
+    let name = meta_e.and_then(|(_, e)| attrib(e, "NAME")).unwrap_or_default().to_string();
+    let h_room = num_or_default("H", DEFAULT_META.h)?;
+    let wall_th = num_or_default("WALLTH", DEFAULT_META.wall_th)?;
+    let ceil_th = num_or_default("CEILTH", DEFAULT_META.ceil_th)?;
+    let module = num_or_default("MODULE", DEFAULT_META.module)?;
+    let corner_leg = num_or_default("CORNERLEG", DEFAULT_META.corner_leg)?;
+    let min_panel_width = num_or_default("MINPANELWIDTH", DEFAULT_META.min_panel_width)?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let max_split_pieces = num_or_default("MAXSPLITPIECES", f64::from(DEFAULT_META.max_split_pieces))?.max(1.0) as u32;
+    let balance_pieces = meta_e.and_then(|(_, e)| opt_num_attrib(e, "BALANCEPIECES")).map(|v| v as u32);
+    let l_cut = meta_e.and_then(|(_, e)| attrib(e, "LCUT")).map(|v| v.eq_ignore_ascii_case("true"));
+    let boq_group = meta_e.and_then(|(_, e)| attrib(e, "BOQGROUP")).map(str::to_string);
+    let floor_th = meta_e.and_then(|(_, e)| opt_num_attrib(e, "FLOORTH")).unwrap_or(0.0);
+    let floor_desc = meta_e.and_then(|(_, e)| attrib(e, "FLOORDESC")).unwrap_or_default().to_string();
 
     let n = points.len();
     let edge_lines: Vec<Line> =
@@ -416,14 +459,22 @@ mod tests {
     }
 
     #[test]
-    fn missing_meta_is_a_clear_error_not_a_panic() {
+    fn missing_meta_falls_back_to_shop_defaults_instead_of_erroring() {
         let (doc, boundary, _meta, _door) = fixture();
         let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None, ..Default::default() };
-        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::NoMeta)));
+        let room = room_from_drawing(&doc, &p).expect("no meta still builds a room from shop defaults");
+        assert_eq!(room.ext.h, DEFAULT_META.h);
+        assert_eq!(room.wall_th, DEFAULT_META.wall_th);
+        assert_eq!(room.ceil_th, DEFAULT_META.ceil_th);
+        assert_eq!(room.module, DEFAULT_META.module);
+        assert_eq!(room.corner_leg, DEFAULT_META.corner_leg);
+        assert_eq!(room.min_panel_width, DEFAULT_META.min_panel_width);
+        assert_eq!(room.max_split_pieces, DEFAULT_META.max_split_pieces);
+        assert_eq!(room.name, "", "no meta block means no name to read");
     }
 
     #[test]
-    fn meta_missing_a_required_attribute_is_a_clear_error() {
+    fn meta_missing_one_attribute_falls_back_to_default_for_only_that_field() {
         let (mut doc, boundary, meta, _door) = fixture();
         doc.modify_entity(meta, |e| {
             if let EntityKind::Insert(ins) = &mut e.kind {
@@ -432,7 +483,27 @@ mod tests {
         })
         .unwrap();
         let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
-        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::MissingAttrib(h, "WALLTH")) if h == meta));
+        let room = room_from_drawing(&doc, &p).expect("a block missing one attribute still builds, using the shop default for it");
+        assert_eq!(room.wall_th, DEFAULT_META.wall_th, "the one absent attribute falls back to the default");
+        assert_eq!(room.ceil_th, 120.0, "every other attribute the block DOES carry is still read, not defaulted");
+        assert_eq!(room.name, "Freezer Room");
+    }
+
+    #[test]
+    fn meta_present_but_a_number_is_malformed_is_still_a_clear_error() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(meta, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                for a in &mut ins.attribs {
+                    if a.tag == "WALLTH" {
+                        a.text.value = "not-a-number".into();
+                    }
+                }
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::BadNumber { tag: "WALLTH", .. })));
     }
 
     #[test]
@@ -482,7 +553,7 @@ mod tests {
         let boundary = outline.handle;
         doc.model.push(outline);
         let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None, ..Default::default() };
-        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::NoMeta)));
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::Plan(PlanError::TooFewPoints(2)))));
     }
 
     #[test]

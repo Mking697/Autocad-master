@@ -46,15 +46,20 @@ fn centroid(poly: &[Vec2]) -> Vec2 {
     poly.iter().fold(Vec2::ZERO, |a, p| a + *p) / n
 }
 
-/// Every room the current selection makes up: one `(boundary, meta)` handle pair per closed
-/// polyline, paired to the meta block whose insertion point it contains (nearest centroid as a
-/// fallback, so a meta block drawn just outside its own room's wall still matches). Boundaries
-/// with no meta anywhere in the selection, and meta blocks claimed by no boundary, are reported
-/// separately so the dialog can say exactly what's still missing instead of silently dropping
-/// rooms.
+/// Every room the current selection makes up: one `(boundary, meta)` pair per closed polyline,
+/// paired to the meta block whose insertion point it contains (nearest centroid as a fallback, so
+/// a meta block drawn just outside its own room's wall still matches). A boundary with no meta
+/// anywhere in the selection still becomes a room — `meta: None` — since `room_from_drawing` now
+/// falls back to the shop's own default numbers for whatever `meta` doesn't state (see
+/// `cadcraft_engine::boq::from_drawing`'s doc comment): a plain dimensioned outline with no
+/// attribute block at all is the common case for a quick right-click BOQ, not a mistake to refuse.
+/// Meta blocks claimed by no boundary are still reported separately, since THAT really is likely a
+/// missing/misplaced selection rather than an intentional "use defaults".
 pub(super) struct Rooms {
-    pub(super) pairs: Vec<(Handle, Handle)>,
-    boundaries_without_meta: usize,
+    pub(super) pairs: Vec<(Handle, Option<Handle>)>,
+    /// How many of `pairs` have no meta (informational only — they're still real rooms, built
+    /// from shop defaults, not dropped).
+    pub(super) boundaries_without_meta: usize,
     metas_without_boundary: usize,
 }
 
@@ -77,6 +82,7 @@ pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
 
     let mut used_meta = vec![false; metas.len()];
     let mut pairs = Vec::new();
+    let mut boundaries_without_meta = 0;
     for (bh, poly) in &boundaries {
         let contained = metas.iter().enumerate().find(|(i, (_, pt))| !used_meta[*i] && point_in_polygon(poly, *pt));
         let chosen = contained.map(|(i, _)| i).or_else(|| {
@@ -88,18 +94,24 @@ pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
                 .min_by(|(_, (_, a)), (_, (_, b))| (*a - c).len().partial_cmp(&(*b - c).len()).unwrap_or(std::cmp::Ordering::Equal))
                 .map(|(i, _)| i)
         });
-        if let Some(i) = chosen {
-            used_meta[i] = true;
-            pairs.push((*bh, metas[i].0));
+        match chosen {
+            Some(i) => {
+                used_meta[i] = true;
+                pairs.push((*bh, Some(metas[i].0)));
+            }
+            None => {
+                boundaries_without_meta += 1;
+                pairs.push((*bh, None));
+            }
         }
     }
-    let boundaries_without_meta = boundaries.len() - pairs.len();
     let metas_without_boundary = used_meta.iter().filter(|u| !**u).count();
     Rooms { pairs, boundaries_without_meta, metas_without_boundary }
 }
 
-fn job_params(pairs: &[(Handle, Handle)]) -> Value {
-    let rooms: Vec<Value> = pairs.iter().map(|(b, m)| json!({"fromDrawing": {"boundary": b.hex(), "meta": m.hex()}})).collect();
+fn job_params(pairs: &[(Handle, Option<Handle>)]) -> Value {
+    let rooms: Vec<Value> =
+        pairs.iter().map(|(b, m)| json!({"fromDrawing": {"boundary": b.hex(), "meta": m.map(|h| json!(h.hex())).unwrap_or(Value::Null)}})).collect();
     json!({"job": {"jobNo": "", "density": 40.0, "rooms": rooms}})
 }
 
@@ -118,21 +130,21 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
     egui::Window::new("BOQPUF Check & Export").open(open).collapsible(false).resizable(true).default_width(640.0).show(ctx, |ui| {
         if rooms.pairs.is_empty() {
             ui.label(
-                "Select every room's boundary polyline (closed LWPOLYLINE) and its meta \
-                 attribute block (has a WALLTH attribute) — one room, or several combined — \
-                 then reopen this dialog (Tools ▸ PUF Panel BOQ... or type BOQPUF). Door \
-                 blocks don't need to be selected: they're found automatically near each \
-                 room's own walls.",
+                "Select a room's boundary polyline (closed LWPOLYLINE) on canvas \u{2014} one room, or \
+                 several at once \u{2014} then reopen this dialog (Tools \u{25b8} PUF Panel BOQ... or type \
+                 BOQPUF). A meta attribute block (WALLTH, MODULE, etc.) is optional: add one to \
+                 override the shop defaults for a room, or leave it out and this uses 2590mm height, \
+                 120mm wall/ceiling, 1180mm module and the other defaults. Door blocks don't need to \
+                 be selected either: they're found automatically near each room's own walls.",
             );
             return;
         }
         if rooms.boundaries_without_meta > 0 || rooms.metas_without_boundary > 0 {
             ui.label(
                 RichText::new(format!(
-                    "{} boundary(ies) have no matching meta block, {} meta block(s) match no boundary — showing the {} room(s) that paired up.",
-                    rooms.boundaries_without_meta,
-                    rooms.metas_without_boundary,
-                    rooms.pairs.len()
+                    "{} room(s) have no meta attribute block \u{2014} using shop defaults (2590mm height, 120mm wall/ceiling, 1180mm \
+                     module) for them; {} meta block(s) matched no boundary and were ignored.",
+                    rooms.boundaries_without_meta, rooms.metas_without_boundary
                 ))
                 .color(egui::Color32::from_rgb(200, 140, 40)),
             );
@@ -294,7 +306,7 @@ mod tests {
         let (b, m) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
         select(&mut h, &[b, m]);
         let rooms = classify_rooms(&h.app);
-        assert_eq!(rooms.pairs, vec![(b, m)]);
+        assert_eq!(rooms.pairs, vec![(b, Some(m))]);
         assert_eq!(rooms.boundaries_without_meta, 0);
         assert_eq!(rooms.metas_without_boundary, 0);
 
@@ -315,8 +327,8 @@ mod tests {
         select(&mut h, &[b1, m1, b2, m2]);
         let rooms = classify_rooms(&h.app);
         assert_eq!(rooms.pairs.len(), 2, "both rooms paired, not dropped or merged");
-        assert!(rooms.pairs.contains(&(b1, m1)));
-        assert!(rooms.pairs.contains(&(b2, m2)));
+        assert!(rooms.pairs.contains(&(b1, Some(m1))));
+        assert!(rooms.pairs.contains(&(b2, Some(m2))));
         assert_eq!(rooms.boundaries_without_meta, 0);
         assert_eq!(rooms.metas_without_boundary, 0);
 
@@ -328,14 +340,47 @@ mod tests {
     }
 
     #[test]
-    fn a_boundary_with_no_meta_in_the_selection_is_reported_not_silently_dropped() {
+    fn a_boundary_with_no_meta_in_the_selection_still_becomes_a_room_using_defaults() {
         let mut h = harness();
         let (b1, m1) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
         let (b2, _m2) = draw_room(&mut h, 10_000.0, 0.0, 2000.0, 3000.0, "Chiller Room");
-        // Only the first room's meta is selected; the second boundary has nothing to pair with.
+        // Only the first room's meta is selected; the second boundary has nothing to pair with
+        // and must still turn into its own room (shop defaults), not get dropped.
         select(&mut h, &[b1, m1, b2]);
         let rooms = classify_rooms(&h.app);
-        assert_eq!(rooms.pairs, vec![(b1, m1)]);
+        assert_eq!(rooms.pairs, vec![(b1, Some(m1)), (b2, None)]);
         assert_eq!(rooms.boundaries_without_meta, 1);
+
+        let params = job_params(&rooms.pairs);
+        let res = h.app.run("boqpuf", params).expect("a meta-less boundary still builds a full job");
+        assert_eq!(res["blocks"].as_array().unwrap().len(), 2, "the meta-less room still gets its own BOQ block");
+    }
+
+    #[test]
+    fn selecting_only_a_boundary_with_no_meta_block_at_all_still_produces_a_boq() {
+        // Exactly the owner's reported workflow: draw a room, dimension it, select it, and get a
+        // BOQ straight away -- no meta attribute block authored at all.
+        let mut h = harness();
+        let b = h
+            .app
+            .session
+            .add_entity(EntityKind::LwPolyline(LwPolyline {
+                vertices: vec![
+                    PolyVertex { p: Vec2::new(0.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3000.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3000.0, 3000.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(0.0, 3000.0), ..Default::default() },
+                ],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }))
+            .unwrap();
+        select(&mut h, &[b]);
+        let rooms = classify_rooms(&h.app);
+        assert_eq!(rooms.pairs, vec![(b, None)]);
+        let res = h.app.run("boqpuf", job_params(&rooms.pairs)).expect("a bare boundary alone still builds a BOQ");
+        assert_eq!(res["blocks"].as_array().unwrap().len(), 1);
     }
 }

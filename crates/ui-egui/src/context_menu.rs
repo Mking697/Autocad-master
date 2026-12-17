@@ -111,6 +111,7 @@ pub fn entries(app: &CadApp) -> Vec<Vec<Entry>> {
         edit.extend(items(app, GROUP));
         push(&mut groups, edit);
         push(&mut groups, object_entries(app));
+        push(&mut groups, boq_entries(app));
         push(&mut groups, items(app, SELECT));
     }
     push(&mut groups, items(app, VIEW));
@@ -156,6 +157,19 @@ fn object_commands(app: &CadApp) -> Vec<(&'static str, Option<&'static str>)> {
 /// [`object_commands`] that are registered, as menu items.
 pub fn object_entries(app: &CadApp) -> Vec<Entry> {
     object_commands(app).into_iter().filter_map(|(id, label)| item(app, id, label)).collect()
+}
+
+/// "Create BOQ" when at least one closed LWPOLYLINE is selected (a candidate room boundary) --
+/// the owner's own requested workflow: draw a dimensioned room, select it, right-click, get its
+/// BOQ. Opens the same selection-driven `boqpuf` dialog as Tools ▸ PUF Panel BOQ..., which builds
+/// a room from shop defaults when the boundary carries no meta attribute block at all (see
+/// `cadcraft_engine::boq::from_drawing`'s doc comment) -- a plain dimensioned outline is enough,
+/// no block authoring required.
+fn boq_entries(app: &CadApp) -> Vec<Entry> {
+    let Ok(d) = app.session.doc() else { return Vec::new() };
+    let has_boundary =
+        app.session.selection().iter().any(|h| d.entity(*h).is_some_and(|e| matches!(&e.kind, EntityKind::LwPolyline(pl) if pl.closed)));
+    if has_boundary { item(app, "boqpuf", Some("Create BOQ")).into_iter().collect() } else { Vec::new() }
 }
 
 /// The command menu while a command runs (`None` when none does): Enter and Cancel, Recent Input,
@@ -351,4 +365,64 @@ pub fn in_command(app: &mut CadApp, ui: &egui::Ui, inside: bool, right_clicked: 
         choose(app, &id);
     }
     enter
+}
+
+#[cfg(test)]
+mod tests {
+    use cadcraft_doc::LwPolyline;
+    use cadcraft_geom::{PolyVertex, Vec2};
+    use serde_json::json;
+
+    use super::*;
+
+    fn harness() -> CadApp {
+        CadApp::new(cadcraft_engine::Session::new(), crate::Services::default())
+    }
+
+    fn add_rect(app: &mut CadApp, closed: bool) -> cadcraft_doc::Handle {
+        app.session
+            .add_entity(EntityKind::LwPolyline(LwPolyline {
+                vertices: vec![
+                    PolyVertex { p: Vec2::new(0.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3000.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3000.0, 3000.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(0.0, 3000.0), ..Default::default() },
+                ],
+                closed,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }))
+            .unwrap()
+    }
+
+    fn select(app: &mut CadApp, h: cadcraft_doc::Handle) {
+        app.session.execute("select", &json!({"handles": [h.hex()]})).unwrap();
+    }
+
+    fn has_boq_item(groups: &[Vec<Entry>]) -> bool {
+        groups.iter().flatten().any(|e| matches!(e, Entry::Item { id, .. } if id == "boqpuf"))
+    }
+
+    #[test]
+    fn create_boq_is_absent_with_nothing_selected() {
+        let app = harness();
+        assert!(!has_boq_item(&entries(&app)), "no selection means no room to build a BOQ from");
+    }
+
+    #[test]
+    fn create_boq_appears_when_a_closed_boundary_is_selected() {
+        let mut app = harness();
+        let h = add_rect(&mut app, true);
+        select(&mut app, h);
+        assert!(has_boq_item(&entries(&app)), "a selected closed boundary is exactly the owner's \"draw, select, right-click\" workflow");
+    }
+
+    #[test]
+    fn create_boq_is_absent_for_an_open_polyline() {
+        let mut app = harness();
+        let h = add_rect(&mut app, false);
+        select(&mut app, h);
+        assert!(!has_boq_item(&entries(&app)), "an open polyline is never a valid room boundary");
+    }
 }

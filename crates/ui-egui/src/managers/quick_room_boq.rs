@@ -308,7 +308,7 @@ fn fill_from_selection(app: &CadApp, st: &mut FormState) -> Result<(), String> {
     }
     let (boundary, meta) = rooms.pairs[0];
     let doc = app.session.doc().map_err(|e| e.to_string())?;
-    let params = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+    let params = DrawingRoomParams { boundary, meta, ..Default::default() };
     let room = room_from_drawing(doc, &params).map_err(|e| e.to_string())?;
 
     let outline = room.outline.as_ref().ok_or("the selected room has no plan geometry")?;
