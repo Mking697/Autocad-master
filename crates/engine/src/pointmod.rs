@@ -420,6 +420,150 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cadcraft_doc::EntityKind;
+
+    /// The one Line entity drawn so far, as `(start, end)` in the XY plane.
+    fn only_line(s: &Session) -> (Vec2, Vec2) {
+        let model = &s.doc().expect("doc").model;
+        assert_eq!(model.len(), 1, "expected exactly one entity, got {model:?}");
+        match &model.iter().next().expect("one entity").kind {
+            EntityKind::Line(l) => (l.a.xy(), l.b.xy()),
+            other => panic!("expected a Line, got {other:?}"),
+        }
+    }
+
+    /// `FROM` at LINE's first point: base `5,5` then offset `@2,3` resolves to `base + offset`
+    /// (`7,8`), never the bare base and never the offset typed literally (`2,3`).
+    #[test]
+    fn from_resolves_to_base_plus_offset() {
+        let mut s = Session::new();
+        s.cmdline("LINE").unwrap();
+        s.cmdline("FROM").unwrap();
+        s.cmdline("5,5").unwrap();
+        s.cmdline("@2,3").unwrap();
+        s.cmdline("20,0").unwrap();
+        s.cmdline("").unwrap(); // Enter ends LINE
+        assert!(s.running.is_none());
+        let (start, end) = only_line(&s);
+        assert!(start.near(Vec2::new(7.0, 8.0), 1e-9), "FROM did not resolve to base+offset: {start:?}");
+        assert!(!start.near(Vec2::new(5.0, 5.0), 1e-9), "FROM used the bare base point");
+        assert!(!start.near(Vec2::new(2.0, 3.0), 1e-9), "FROM used the offset literally");
+        assert!(end.near(Vec2::new(20.0, 0.0), 1e-9));
+    }
+
+    /// `M2P`/`MTP` at LINE's first point: two real points `0,0` and `10,10` resolve to their
+    /// midpoint `5,5`, not either point itself.
+    #[test]
+    fn m2p_resolves_to_midpoint() {
+        let mut s = Session::new();
+        s.cmdline("LINE").unwrap();
+        s.cmdline("M2P").unwrap();
+        s.cmdline("0,0").unwrap();
+        s.cmdline("10,10").unwrap();
+        s.cmdline("20,20").unwrap();
+        s.cmdline("").unwrap();
+        assert!(s.running.is_none());
+        let (start, end) = only_line(&s);
+        assert!(start.near(Vec2::new(5.0, 5.0), 1e-9), "M2P did not resolve to the midpoint: {start:?}");
+        assert!(end.near(Vec2::new(20.0, 20.0), 1e-9));
+        // MTP is the same modifier under its other name.
+        let mut s = Session::new();
+        s.cmdline("LINE").unwrap();
+        s.cmdline("MTP").unwrap();
+        s.cmdline("4,0").unwrap();
+        s.cmdline("4,8").unwrap();
+        s.cmdline("0,0").unwrap();
+        s.cmdline("").unwrap();
+        let (start, _) = only_line(&s);
+        assert!(start.near(Vec2::new(4.0, 4.0), 1e-9), "MTP did not resolve to the midpoint: {start:?}");
+    }
+
+    /// `FROM` typed mid-command, then Escape/Cancel before the base point is given: no panic,
+    /// and any geometry the command already committed stays exactly as it was (the hostile
+    /// sub-prompt cancel does not roll back or corrupt the command's own prior state).
+    #[test]
+    fn from_then_cancel_mid_subprompt_does_not_panic_or_corrupt_prior_state() {
+        let mut s = Session::new();
+        s.cmdline("LINE").unwrap();
+        s.cmdline("0,0").unwrap();
+        s.cmdline("10,0").unwrap(); // one real segment committed
+        assert_eq!(s.doc().unwrap().model.len(), 1);
+        s.cmdline("FROM").unwrap();
+        assert_eq!(s.point_mods.len(), 1, "FROM did not push its frame");
+        s.cancel(); // Escape mid sub-prompt, before the base point is given
+        assert!(s.point_mods.is_empty(), "point modifiers were not cleared by cancel");
+        assert!(s.running.is_none(), "cancel should end the command cleanly, not panic or hang");
+        // The already-drawn segment from before FROM was typed is untouched.
+        let (start, end) = only_line(&s);
+        assert!(start.near(Vec2::ZERO, 1e-9) && end.near(Vec2::new(10.0, 0.0), 1e-9));
+    }
+
+    /// `FROM`/`M2P` typed at a prompt that does not accept points at all (LTSCALE's scale-factor
+    /// prompt, `Accept::NUMBER`) are rejected cleanly: not treated as a point modifier, no
+    /// pending frame pushed, no panic, and the command just reports its usual "needs a number"
+    /// message and keeps running.
+    #[test]
+    fn from_and_m2p_rejected_at_a_prompt_with_no_points() {
+        for kw in ["FROM", "M2P", "MTP", "TK"] {
+            let mut s = Session::new();
+            s.cmdline("LTSCALE").unwrap();
+            assert!(s.running.is_some());
+            s.cmdline(kw).unwrap();
+            assert!(s.point_mods.is_empty(), "{kw} was treated as a point modifier at a non-point prompt");
+            assert!(s.running.is_some(), "{kw} should not crash or silently end the command");
+            // The command still works normally afterwards.
+            s.cmdline("2.5").unwrap();
+            assert!(s.running.is_none());
+            assert!((s.doc().unwrap().header.f64("LTSCALE", 1.0) - 2.5).abs() < 1e-9, "{kw}");
+        }
+    }
+
+    /// The modifier layer belongs to the point prompt, not LINE: nested M2P resolves FROM's
+    /// base at a CIRCLE center prompt, then the offset resolves the final center.
+    #[test]
+    fn nested_midpoint_as_from_base_at_circle_prompt() {
+        let mut s = Session::new();
+        s.cmdline("CIRCLE").unwrap();
+        s.cmdline("FROM").unwrap();
+        assert!(s.prompt_text().contains("Base point"));
+        s.cmdline("M2P").unwrap();
+        assert!(s.prompt_text().contains("First point of mid"));
+        s.cmdline("2,4").unwrap();
+        s.cmdline("6,8").unwrap();
+        assert!(s.prompt_text().contains("<Offset>"));
+        s.cmdline("@3,-2").unwrap();
+        assert!(s.prompt_text().contains("radius"));
+        s.cmdline("5").unwrap();
+        assert!(s.running.is_none());
+        assert!(s.point_mods.is_empty());
+        let model = &s.doc().unwrap().model;
+        assert_eq!(model.len(), 1);
+        match &model.iter().next().unwrap().kind {
+            EntityKind::Circle(c) => {
+                assert!(c.center.xy().near(Vec2::new(7.0, 4.0), 1e-9));
+                assert!((c.radius - 5.0).abs() < 1e-9);
+            }
+            other => panic!("expected a Circle, got {other:?}"),
+        }
+    }
+
+    /// Existing TK/TRA tracking resolves its final point to the command only on Enter.
+    #[test]
+    fn tracking_modifier_delivers_last_orthogonal_point() {
+        let mut s = Session::new();
+        s.cmdline("LINE").unwrap();
+        s.cmdline("TRA").unwrap();
+        s.cmdline("2,3").unwrap();
+        s.cmdline("8,4").unwrap();
+        assert_eq!(s.doc().unwrap().model.len(), 0);
+        s.cmdline("").unwrap(); // finish tracking, not LINE
+        assert!(s.running.is_some());
+        s.cmdline("10,10").unwrap();
+        s.cmdline("").unwrap();
+        let (start, end) = only_line(&s);
+        assert!(start.near(Vec2::new(8.0, 3.0), 1e-9), "TK result: {start:?}");
+        assert!(end.near(Vec2::new(10.0, 10.0), 1e-9));
+    }
 
     #[test]
     fn filters() {
