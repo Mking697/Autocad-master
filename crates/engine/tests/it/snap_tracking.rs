@@ -390,3 +390,89 @@ fn hostile_inputs_never_panic() {
     assert!(polar_angles(1e-9, &[f64::NAN], f64::NAN).len() <= 360);
     assert!(polar_angles(1e-4, &[], 0.0).len() <= 360);
 }
+
+/// Insert a line entity straight into the document, bypassing the LINE command's own
+/// zero-length rejection, to drive degenerate geometry through tracking.
+fn insert_line(s: &mut Session, a: (f64, f64), b: (f64, f64)) {
+    s.doc_mut()
+        .unwrap()
+        .add(&Space::Model, Common::default(), EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) }))
+        .unwrap();
+}
+
+#[test]
+fn extension_toggle_off_disables_the_extension_snap() {
+    // EXT off: resting on the line's end acquires the endpoint (OTRACK is on by default) but
+    // records no extension path, and a point beyond the end resolves to the raw cursor, not
+    // the line's extension — proving the toggle is not a no-op in the "off" direction.
+    let mut s = session(mode::END);
+    s.execute("otrack", &json!({ "on": false })).unwrap();
+    line(&mut s, (0.0, 0.0), (10.0, 0.0));
+    rest(&mut s, v(10.02, 0.02), None);
+    // With OTRACK and EXT both off, resting on the endpoint acquires nothing at all: there is
+    // no tracking use for the point (candidate_from_prims only returns a plain endpoint when
+    // OTRACK is on, and no extension when EXT is off).
+    assert!(s.tracking.acquired.is_empty(), "EXT and OTRACK off: {:?}", s.tracking.acquired);
+    let r = at(&mut s, v(14.0, 0.05), None);
+    assert!(r.track.is_none(), "EXT off: must not snap onto the extension, got {r:?}");
+    assert!(r.point.near(v(14.0, 0.05), 1e-9), "EXT off: the raw cursor position is used instead, got {:?}", r.point);
+
+    // Turning EXT on (OSMODE gains the EXT bit) and re-acquiring now offers the extension —
+    // the same behaviour `extension_runs_on_from_a_line_end_and_round_an_arc` already proves.
+    setvar(&mut s, "OSMODE", json!(mode::END | mode::EXT));
+    s.tracking.clear();
+    rest(&mut s, v(10.02, 0.02), None);
+    let t = at(&mut s, v(14.0, 0.05), None).track.expect("EXT on: the extension now offers a track");
+    assert!(t.point.near(v(14.0, 0.0), 1e-9));
+    assert_eq!(t.paths[0].kind, PathKind::Extension);
+}
+
+#[test]
+fn parallel_toggle_off_disables_the_parallel_snap() {
+    // PAR off: resting over the line (away from its endpoints, so END doesn't fire) with a
+    // base point present acquires nothing, and the cursor near where a parallel guide would
+    // run resolves to the raw cursor, not a snapped point.
+    let mut s = session(mode::END);
+    line(&mut s, (0.0, 0.0), (10.0, 10.0));
+    let base = Some(v(20.0, 0.0));
+    rest(&mut s, v(5.0, 5.02), base);
+    assert!(s.tracking.acquired.is_empty(), "PAR off: nothing should be acquired, got {:?}", s.tracking.acquired);
+    let r = at(&mut s, v(25.05, 4.98), base);
+    assert!(r.track.is_none(), "PAR off: must not snap onto a parallel path, got {r:?}");
+    assert!(r.point.near(v(25.05, 4.98), 1e-9), "PAR off: the raw cursor position is used instead, got {:?}", r.point);
+
+    // Turning PAR on (OSMODE gains the PAR bit) offers the same guide the dedicated
+    // `parallel_path_through_the_base_point` test proves.
+    setvar(&mut s, "OSMODE", json!(mode::END | mode::PAR));
+    rest(&mut s, v(5.0, 5.02), base);
+    assert!(matches!(s.tracking.acquired.first(), Some(Acquired::Parallel { .. })), "PAR on: {:?}", s.tracking.acquired);
+    let t = at(&mut s, v(25.05, 4.98), base).track.expect("PAR on: now offers a parallel track");
+    assert_eq!(t.paths[0].kind, PathKind::Parallel);
+}
+
+#[test]
+fn degenerate_geometry_finds_no_extension_or_parallel_and_never_panics() {
+    // A zero-length line still snaps its coincident endpoint (mode::END fires on the point
+    // itself), but has no direction: no extension path is attached to it, and running EXT must
+    // not crash computing one.
+    let mut s = session(mode::END | mode::EXT | mode::PAR);
+    insert_line(&mut s, (3.0, 3.0), (3.0, 3.0));
+    rest(&mut s, v(3.02, 3.02), Some(v(0.0, 0.0)));
+    assert!(matches!(s.tracking.acquired.as_slice(), [Acquired::Point { ext: None, .. }]), "{:?}", s.tracking.acquired);
+    let r = at(&mut s, v(3.02, 3.02), Some(v(0.0, 0.0)));
+    assert!(r.track.is_none() && r.point.is_finite());
+
+    // Without END (so no snap hit on the point itself), PAR alone must find no direction to
+    // run parallel to either — a zero-length line's normalized direction is the zero vector,
+    // which candidate_from_prims filters out — and must not panic doing so.
+    let mut s2 = session(mode::PAR);
+    insert_line(&mut s2, (3.0, 3.0), (3.0, 3.0));
+    rest(&mut s2, v(3.02, 3.02), Some(v(0.0, 0.0)));
+    assert!(s2.tracking.acquired.is_empty(), "{:?}", s2.tracking.acquired);
+
+    // A real line far from the cursor: nothing acquired, nothing tracked, never panics.
+    line(&mut s2, (0.0, 0.0), (1.0, 0.0));
+    let far = v(1e6, 1e6);
+    let r = s2.snap_cursor(far, &query(Some(v(2e6, -3e6)), 0.0));
+    assert!(r.track.is_none() && r.snap.is_none() && r.point.is_finite());
+}
