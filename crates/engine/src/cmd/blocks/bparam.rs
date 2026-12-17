@@ -1,6 +1,10 @@
 //! BPARAMETER and BACTIONTOOL: author one parameter and its paired action into the block being
-//! edited (BEDIT). Linear, Rotation and XY placement and paired-action selection have interactive
-//! prompt machines; JSON calls run immediately. Saved-graph parameter and action fields
+//! edited (BEDIT). Linear, Rotation, XY, Polar, Alignment, Point, Flip, BasePoint and Lookup
+//! placement (and paired-action selection, where one exists) have interactive prompt machines;
+//! JSON calls run immediately. Lookup's own click only places its `at` point — its paired input
+//! parameter and lookup table still need the structured BACTIONTOOL (type "lookup") JSON call;
+//! see that call site's own doc comment. Visibility's `states`/`controlled` are JSON-only too
+//! (no interactive prompt machine of its own yet). Saved-graph parameter and action fields
 //! are edited in place without graph regeneration. Fresh pending authoring is written on
 //! BSAVE/BSAVEAS (`cadcraft_doc::dynblock::author_*`). No draggable graph editor is provided.
 
@@ -41,7 +45,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Parameter", "Linear"])
             .alias(&["param"])
             .params(
-                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" | \"polar\" | \"alignment\" | \"basepoint\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); {type: \"polar\", base: [x,y], end: [x,y] (sets the starting distance and angle), label? (default \"Distance1\"), description?} for polar (shown on a reference as one combined distance+angle stretch grip; native interoperability unverified); {type: \"alignment\", base: [x,y], end: [x,y] (the alignment direction)} for alignment (pairs with no action; shows no Properties-palette entry, matching real AutoCAD; dragging its grip and the geometry-snap behaviour are not acted on yet); {type: \"basepoint\", at: [x,y]} for basepoint (moves the block's own base point; pairs with no action; shows no Properties-palette entry, matching real AutoCAD); existing-graph metadata/geometry/value-set edit: {node: integer, label?: string, description?: string, base?: [x,y], end?: [x,y], at?: [x,y], minimum?/maximum?/increment?: number, list?: [number,…]} (Linear/Rotation/Point/Flip only; base/end for two-point kinds, at for Point, minimum/maximum/increment/list for Linear/Rotation only — degrees for Rotation, same convention as fresh authoring; value-set editing refuses if the stored data isn't exactly this build's own canonical layout; no other structural changes) → {node}",
+                "{type: \"linear\" | \"point\" | \"visibility\" | \"rotation\" | \"flip\" | \"xy\" | \"polar\" | \"alignment\" | \"basepoint\" | \"lookup\" (default \"linear\"), base: [x,y], end: [x,y], label? (default \"Distance1\"), description?, fromMidpoint?: bool (default false), minimum?/maximum?: number (either bound alone is fine), increment?: number (> 0), list?: [number,…] (an allowed-values list; overrides minimum/maximum/increment when given)} for linear; {type: \"point\", at: [x,y], label? (default \"Position1\"), description?} for point; {type: \"visibility\", at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} for visibility; {type: \"rotation\", base: [x,y], end: [x,y] (sets the starting angle and radius), label? (default \"Angle1\"), description?, minimum?/maximum?/increment?: number in degrees (either bound alone is fine), list?: [number,…] (degrees; overrides minimum/maximum/increment when given)} for rotation; {type: \"flip\", base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} for flip; {type: \"xy\", base: [x,y], end: [x,y], label? (default \"Position1\"), description?} for xy (shared label prefix for separate X/Y properties; native interoperability unverified); {type: \"polar\", base: [x,y], end: [x,y] (sets the starting distance and angle), label? (default \"Distance1\"), description?} for polar (shown on a reference as one combined distance+angle stretch grip; native interoperability unverified); {type: \"alignment\", base: [x,y], end: [x,y] (the alignment direction)} for alignment (pairs with no action; shows no Properties-palette entry, matching real AutoCAD; dragging its grip and the geometry-snap behaviour are not acted on yet); {type: \"basepoint\", at: [x,y]} for basepoint (moves the block's own base point; pairs with no action; shows no Properties-palette entry, matching real AutoCAD); {type: \"lookup\", at: [x,y], label? (default \"Lookup1\"), description?} for lookup (pairs with a Lookup action — BACTIONTOOL type \"lookup\" — whose paired input Linear parameter and row table travel inside that call); existing-graph metadata/geometry/value-set edit: {node: integer, label?: string, description?: string, base?: [x,y], end?: [x,y], at?: [x,y], minimum?/maximum?/increment?: number, list?: [number,…]} (Linear/Rotation/Point/Flip/Lookup only; base/end for two-point kinds, at for Point/Lookup, minimum/maximum/increment/list for Linear/Rotation only — degrees for Rotation, same convention as fresh authoring; value-set editing refuses if the stored data isn't exactly this build's own canonical layout; no other structural changes) → {node}",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LinearParameterM::default()))),
@@ -94,6 +98,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(BasePointParameterM))),
+        CommandSpec::new("bparameter.lookup", "Lookup", run_bparameter_lookup)
+            .menu(&["Tools", "Block Editor", "Parameter", "Lookup"])
+            .params(
+                "{at: [x,y], label? (default \"Lookup1\"), description?} — same shape as BPARAMETER's type:\"lookup\" (`type` defaults to \"lookup\" here); pairs with a Lookup action (BACTIONTOOL type \"lookup\"), whose input parameter and row table are JSON-only (no interactive prompt machine for those yet); existing-node edits: see BPARAMETER",
+            )
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(LookupParameterM))),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -496,6 +507,37 @@ impl Interactive for BasePointParameterM {
     }
 }
 
+/// Pick state stays local: neither pending authoring nor drawing changes before completion. A
+/// single click places the `at` point for a Lookup parameter — like [`PointParameterM`]/
+/// [`BasePointParameterM`], no direction/extent of its own. Its paired input Linear parameter
+/// and row table remain JSON-only (BACTIONTOOL type "lookup"): see the module doc comment.
+#[derive(Default)]
+struct LookupParameterM;
+
+impl Interactive for LookupParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        Prompt::new("Specify parameter location", Accept::POINT)
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                run_bparameter(s, &json!({"type": "lookup", "at": [point.x, point.y]}))?;
+                Ok(Step::Done)
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+}
+
 /// Selection uses Session's shared pick/window modes and SelectPhase's add/remove/undo.
 /// Only a completed frame changes pending authoring; previews never clone selected geometry.
 #[derive(Default)]
@@ -882,6 +924,22 @@ fn run_bparameter_basepoint(s: &mut Session, p: &Value) -> Result<Value> {
     let mut merged = p.clone();
     if let Value::Object(map) = &mut merged {
         map.insert("type".to_string(), Value::String("basepoint".to_string()));
+    }
+    run_bparameter(s, &merged)
+}
+
+/// BPARAMETER's Lookup menu/toolbar entry: shares BPARAMETER's own JSON form and node-edit
+/// path, defaulting `type` to "lookup" when a bare JSON call to this id omits it (the dedicated
+/// interactive factory above always supplies it explicitly). A Lookup parameter's paired input
+/// Linear parameter and row table are authored separately, through BACTIONTOOL (type "lookup"),
+/// same as calling `bparameter` with `type: "lookup"` directly.
+fn run_bparameter_lookup(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("type").is_some() || p.get("node").is_some() {
+        return run_bparameter(s, p);
+    }
+    let mut merged = p.clone();
+    if let Value::Object(map) = &mut merged {
+        map.insert("type".to_string(), Value::String("lookup".to_string()));
     }
     run_bparameter(s, &merged)
 }

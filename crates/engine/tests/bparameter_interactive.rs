@@ -1460,3 +1460,162 @@ fn basepoint_programmatic_json_defaults_type_and_round_trips() {
     s.execute("bclose", &json!({})).unwrap();
     assert_basepoint_saved(s.doc().unwrap());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Lookup canvas placement (`bparameter.lookup`, `LookupParameterM`): a single click places the
+// `at` point, mirroring BasePoint's own "parameter alone, no interactive action" pattern — the
+// paired input Linear parameter and the row table still need the structured BACTIONTOOL (type
+// "lookup") JSON call, which `bparameter_bactiontool.rs`'s own end-to-end test already proves
+// drives real dynamic behaviour through a DXF round trip. This section proves only the piece
+// that was missing: BPARAMETER's own click-to-place `at` now has a command, a menu entry and a
+// real prompt/preview machine instead of being JSON-only, same as every other parameter type.
+// ---------------------------------------------------------------------------------------------
+
+fn lookup_editor() -> Session {
+    let mut s = Session::new();
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "LOOKUPIT", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "LOOKUPIT", "at": [100, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "LOOKUPIT"})).unwrap();
+    s
+}
+
+fn assert_lookup_saved(d: &Drawing) {
+    let block = dynblock::dynamic_block(d, "LOOKUPIT").expect("saved dynamic parameter");
+    assert_eq!(block.parameters.len(), 2, "the Lookup parameter and its paired input Linear parameter");
+    assert_eq!(block.actions.len(), 1);
+    let lookup = block.parameters.iter().find(|p| matches!(p.kind, ParameterKind::Lookup { .. })).expect("Lookup parameter");
+    let ParameterKind::Lookup { at, label, description } = &lookup.kind else { panic!("expected Lookup") };
+    assert_eq!((at.x, at.y), (3.0, 4.0));
+    assert_eq!(label, "Lookup1");
+    assert_eq!(description, "");
+    let input = block.parameters.iter().find(|p| matches!(p.kind, ParameterKind::Linear { .. })).expect("input parameter");
+    let ParameterKind::Linear { base, end, label, .. } = &input.kind else { panic!("expected Linear input") };
+    assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 2.0, 0.0));
+    assert_eq!(label, "Width");
+    assert!(matches!(block.actions[0].kind, dynblock::ActionKind::Lookup { .. }));
+}
+
+/// Interactive placement: the click puts `at` into pending authoring without touching the
+/// drawing until BSAVE, same guarantee as every other parameter type's own menu-start test.
+#[test]
+fn lookup_menu_start_single_point_and_preview() {
+    let mut s = lookup_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.lookup").unwrap();
+    let first = s.current_prompt().expect("point prompt");
+    assert!(first.accept.point && first.accept.enter);
+    assert_eq!(first.base, None);
+    assert_eq!(first.message, "Specify parameter location");
+    assert!(s.preview(Vec2::new(1.0, 1.0)).is_empty(), "a single-click parameter has no rubber-band preview");
+    assert_unchanged(&s, &before, &authoring);
+    s.input(Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "placement is pending until BSAVE");
+    let be = s.state().unwrap().block_edit.as_ref().unwrap().clone();
+    assert!(matches!(be.pending_param, Some(cadcraft_engine::blockedit::PendingParam::Lookup(_))));
+}
+
+/// The full arc: canvas-placed Lookup parameter paired with BACTIONTOOL's structured (JSON-only)
+/// Lookup action — its input parameter and row table — a real BSAVE/BCLOSE, and a real
+/// `cadcraft_io::write_dxf`/`read_dxf` byte round trip proving both parameters and the action
+/// survive together.
+#[test]
+fn lookup_canvas_placement_pairs_with_json_lookup_action_and_round_trips_through_dxf() {
+    let mut s = lookup_editor();
+    s.start("bparameter.lookup").unwrap();
+    s.input(Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.running.is_none());
+
+    s.execute(
+        "bactiontool",
+        &json!({
+            "type": "lookup",
+            "input": {"base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width"},
+            "rows": [["2", "Small"], ["5", "Large"]],
+            "unmatched": "Custom",
+            "name": "Lookup1",
+        }),
+    )
+    .unwrap();
+    let be = s.state().unwrap().block_edit.clone().unwrap();
+    assert!(matches!(be.pending_action, Some(cadcraft_engine::blockedit::PendingAction::Lookup(_))));
+
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_lookup_saved(s.doc().unwrap());
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert_lookup_saved(&reopened);
+
+    // Real dynamic behaviour on the reopened reference: Width starts at 2 (row 1), so Lookup1
+    // already reads "Small"; setting Width to 5 follows the table to "Large".
+    let reference = reopened.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    let (_, props) = dynblock::custom_properties(&reopened, reference).expect("custom properties");
+    assert_eq!(props.iter().find(|p| p.name == "Lookup1").expect("Lookup1 is shown").value, "Small");
+    dynblock::set_property(&mut reopened, reference, "Width", "5").unwrap();
+    let (_, props) = dynblock::custom_properties(&reopened, reference).expect("custom properties");
+    assert_eq!(props.iter().find(|p| p.name == "Lookup1").expect("Lookup1 is shown").value, "Large");
+}
+
+#[test]
+fn lookup_escape_and_enter_preserve_existing_parameter_and_action() {
+    for escape in [false, true] {
+        let mut s = lookup_editor();
+        s.execute("bparameter", &json!({"type": "lookup", "at": [3, 4]})).unwrap();
+        s.execute(
+            "bactiontool",
+            &json!({
+                "type": "lookup",
+                "input": {"base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width"},
+                "rows": [["2", "Small"]],
+                "name": "Lookup1",
+            }),
+        )
+        .unwrap();
+        let before = s.state().unwrap().doc.clone();
+        let authoring = pending(&s);
+        s.start("bparameter.lookup").unwrap();
+        assert_unchanged(&s, &before, &authoring);
+        if escape {
+            s.cancel();
+        } else {
+            s.cmdline("").unwrap();
+        }
+        assert!(s.running.is_none());
+        assert_unchanged(&s, &before, &authoring);
+    }
+}
+
+#[test]
+fn lookup_outside_bedit_refuses_interactive_and_json_without_mutation() {
+    let mut s = Session::new();
+    let before = s.state().unwrap().doc.clone();
+    for result in [s.start("bparameter.lookup"), s.cmdline("BPARAMETER.LOOKUP")] {
+        assert!(matches!(result, Err(EngineError::Disabled(..))), "{result:?}");
+    }
+    assert!(matches!(s.execute("bparameter.lookup", &json!({"at": [3, 4]})), Err(EngineError::Disabled(..))));
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+#[test]
+fn lookup_programmatic_json_defaults_type_and_round_trips() {
+    let mut s = lookup_editor();
+    assert_eq!(s.execute("bparameter.lookup", &json!({"at": [3, 4]})).unwrap(), json!({"node": 2}));
+    assert!(s.running.is_none());
+    s.execute(
+        "bactiontool",
+        &json!({
+            "type": "lookup",
+            "input": {"base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width"},
+            "rows": [["2", "Small"], ["5", "Large"]],
+            "name": "Lookup1",
+        }),
+    )
+    .unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_lookup_saved(s.doc().unwrap());
+}
