@@ -171,8 +171,19 @@ impl GripEdit {
     }
 
     /// The object after the multifunctional `action` with the point `to` or value `value`.
+    /// `ChainContinue`/`ChainBaseline` don't edit the hot grip's own object; `h` here is only the
+    /// handle the resulting preview geometry is drawn near (`preview()` never actually applies it
+    /// to `h` -- see `act`, which really adds the new dimension as its own entity).
     fn acted(&self, s: &Session, action: GripAction, to: Option<Vec2>, value: Option<f64>) -> Option<(Handle, EntityKind)> {
         let &(h, i) = self.hot.first()?;
+        if matches!(action, GripAction::ChainContinue | GripAction::ChainBaseline) {
+            let EntityKind::Dimension(d) = &s.doc().ok()?.entity(h)?.kind else { return None };
+            if !matches!(d.kind, cadcraft_doc::DimKind::Linear { .. } | cadcraft_doc::DimKind::Aligned) {
+                return None;
+            }
+            let k = super::annotate::chained(s, d, to?, action == GripAction::ChainBaseline);
+            return Some((h, k));
+        }
         let e = s.doc().ok()?.entity(h)?;
         grip_action(&e.kind, i, action, to, value).map(|k| (h, k))
     }
@@ -181,6 +192,16 @@ impl GripEdit {
     fn act(&mut self, s: &mut Session, action: GripAction, to: Option<Vec2>, value: Option<f64>) -> Result<Step> {
         if self.hot.first().is_some_and(|(h, _)| super::curves::is_locked(s, *h)) {
             return Err(other("The object is on a locked layer."));
+        }
+        if matches!(action, GripAction::ChainContinue | GripAction::ChainBaseline) {
+            // Unlike every other action here, this doesn't edit the hot grip's own object: it
+            // adds a brand-new dimension continuing (or baselining) from it, exactly as choosing
+            // "Continue Dimension"/"Baseline Dimension" from the grip's hover/right-click menu
+            // does -- Ctrl-cycling to it mid-drag reaches the same result without opening the menu.
+            let &(h, _) = self.hot.first().ok_or_else(|| other("No hot grip."))?;
+            let to = to.ok_or_else(|| other("Requires a point."))?;
+            super::annotate::chain_from_grip(s, h, to, action == GripAction::ChainBaseline)?;
+            return Ok(Step::Done);
         }
         let (h, k) = self.acted(s, action, to, value).ok_or_else(|| other("That would make a degenerate object."))?;
         // Stretch Dimension Group: move the associated geometry's point with the dimension's own
@@ -405,6 +426,7 @@ impl Interactive for GripEdit {
                     GripAction::HatchOrigin => ("Specify new hatch origin", Accept::POINT),
                     GripAction::HatchAngle => ("Specify hatch angle", Accept::POINT_OR_NUMBER),
                     GripAction::HatchScale => ("Specify hatch scale", Accept::POINT_OR_NUMBER),
+                    GripAction::ChainContinue | GripAction::ChainBaseline => ("Specify a second extension line origin", Accept::POINT),
                 };
                 Prompt::new(format!("{} {msg}", a.title()), accept).kw(&["eXit"]).base(base)
             }

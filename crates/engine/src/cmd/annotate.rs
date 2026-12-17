@@ -375,7 +375,7 @@ fn last_linear(s: &Session) -> Option<Dimension> {
 }
 
 /// Next dimension in a chain from `prev` to a new second origin.
-fn chained(s: &Session, prev: &Dimension, next: Vec2, baseline: bool) -> EntityKind {
+pub(crate) fn chained(s: &Session, prev: &Dimension, next: Vec2, baseline: bool) -> EntityKind {
     // DIMDLI × the overall scale of the dimension being continued: its overrides (SETVAR DIM*)
     // included, and DIMSCALE 0 falling back to the drawing's DIMSCALE as when it is drawn.
     let spacing = s
@@ -444,6 +444,30 @@ fn run_continue(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn run_baseline(s: &mut Session, p: &Value) -> Result<Value> {
     chain_run(s, p, true)
+}
+
+/// One dimension continuing (CONTINUE) or baselining (BASELINE) from `from`'s own last origin to
+/// `next` -- the same per-point math `chain_run` uses for the DIMCONTINUE/DIMBASELINE commands,
+/// but anchored to a specific dimension handle instead of `Session::last_dim`, and adding exactly
+/// one dimension instead of DIMCONTINUE's own multi-point loop. Used by a dimension grip's own
+/// "Continue Dimension"/"Baseline Dimension" multifunctional option (`cmd::griphot::act`), so that
+/// option works mid-drag exactly like picking it from the grip's hover/right-click menu would.
+pub(crate) fn chain_from_grip(s: &mut Session, from: Handle, next: Vec2, baseline: bool) -> Result<Handle> {
+    let id = if baseline { "dimbaseline" } else { "dimcontinue" };
+    let prev = match s.doc()?.entity(from).map(|e| &e.kind) {
+        Some(EntityKind::Dimension(d)) if matches!(d.kind, DimKind::Linear { .. } | DimKind::Aligned) => d.clone(),
+        _ => return Err(bad(id, "not a linear or aligned dimension")),
+    };
+    let mut k = chained(s, &prev, next, baseline);
+    if assoc_enabled(s)
+        && let EntityKind::Dimension(dm) = &mut k
+    {
+        let ix = crate::assoc::SnapIndex::new(s.doc()?, &s.space());
+        dm.assoc = ix.auto_assoc(&[("p13", dm.p13.xy()), ("p14", dm.p14.xy())]);
+    }
+    let h = s.add_entity(k)?;
+    s.last_dim = Some(h);
+    Ok(h)
 }
 
 /// QDIM: its modes and prompts.

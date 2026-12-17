@@ -2,6 +2,7 @@
 //! Copy, Undo, Reference and eXit; Enter cycles the modes; several grips can be hot at once.
 //! A whole grip edit, copies included, is one undo step.
 
+use cadcraft_engine::Input;
 use cadcraft_engine::Session;
 use cadcraft_engine::doc::{EntityKind, Handle};
 use cadcraft_engine::geom::Vec2;
@@ -318,7 +319,7 @@ fn dimension_extension_grip_flip_arrow() {
     assert_eq!(flip1(&s), (false, false));
     // Grip 0 is the first extension origin (p13): only Flip Arrow besides Stretch.
     s.start_grip_edit(&[(dm, 0)]).unwrap();
-    assert!(s.prompt_text().contains("Undo/Flip arrow/eXit"), "{}", s.prompt_text());
+    assert!(s.prompt_text().contains("Undo/Flip arrow/COntinue dimension/BAseline dimension/eXit"), "{}", s.prompt_text());
     typed(&mut s, &["F"]);
     assert!(s.running.is_none(), "Flip Arrow acts at once");
     assert_eq!(flip1(&s), (true, false));
@@ -333,6 +334,51 @@ fn dimension_extension_grip_flip_arrow() {
     s.start_grip_edit(&[(dm, 2)]).unwrap();
     assert!(!s.prompt_text().contains("Flip"), "{}", s.prompt_text());
     s.cancel();
+}
+
+/// A linear dimension's grip offers Continue Dimension/Baseline Dimension (AutoCAD's own
+/// dimension grip menu, `GripAction::ChainContinue`/`ChainBaseline`): choosing one adds a brand
+/// new dimension continuing (or offset, for baseline) from this one, leaving the original
+/// untouched — the same per-point math DIMCONTINUE/DIMBASELINE use, reached directly from the
+/// grip instead of a separate command. Ctrl-cycling to it mid-drag (not just picking it from the
+/// hover/right-click menu beforehand) reaches the exact same result.
+#[test]
+fn dimension_grip_continue_and_baseline_dimension() {
+    let mut s = Session::new();
+    let r = s.execute("dimlinear", &json!({ "p1": [0, 0], "p2": [10, 0], "at": [0, -5] })).unwrap();
+    let dm = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+    s.set_selection(vec![dm]);
+
+    // Picking it like a menu click would (typing its keyword at the mode prompt).
+    s.start_grip_edit(&[(dm, 1)]).unwrap();
+    typed(&mut s, &["CO", "20,0"]);
+    assert!(s.running.is_none(), "the grip edit ends once the new dimension is added");
+    let count = |s: &Session| s.doc().unwrap().model.iter().filter(|e| matches!(e.kind, EntityKind::Dimension(_))).count();
+    assert_eq!(count(&s), 2, "a new dimension was added, the original untouched");
+    let EntityKind::Dimension(orig) = s.doc().unwrap().entity(dm).unwrap().kind.clone() else { panic!() };
+    assert!(near(orig.p14.xy(), 10.0, 0.0), "the original dimension's own geometry is unchanged: {orig:?}");
+    let added_h = s.last_dim.expect("chain_from_grip sets last_dim to the new dimension");
+    assert_ne!(added_h, dm, "a genuinely new entity, not the original rewritten");
+    let EntityKind::Dimension(added) = s.doc().unwrap().entity(added_h).unwrap().kind.clone() else { panic!() };
+    assert!(near(added.p13.xy(), 10.0, 0.0), "continues from the original's second origin: {added:?}");
+    assert!(near(added.p14.xy(), 20.0, 0.0), "{added:?}");
+
+    // Ctrl-cycling (Stretch -> Flip arrow -> Continue Dimension) reaches the same option without
+    // ever opening a menu, exactly like AutoCAD's own Ctrl-cycle during an active drag.
+    s.start_grip_edit(&[(dm, 1)]).unwrap();
+    s.grip_ctrl_cycle().unwrap();
+    assert!(s.prompt_text().contains("** FLIP ARROW **"), "{}", s.prompt_text());
+    s.grip_ctrl_cycle().unwrap();
+    assert!(s.prompt_text().contains("** CONTINUE DIMENSION **"), "{}", s.prompt_text());
+    s.input(Input::Point(Vec2::new(30.0, 0.0))).unwrap();
+    assert_eq!(count(&s), 3, "Ctrl-cycling to Continue Dimension then picking a point added a third");
+
+    // Baseline offsets the new dimension's own line instead of continuing along the original's.
+    s.start_grip_edit(&[(dm, 1)]).unwrap();
+    typed(&mut s, &["BA", "20,0"]);
+    let baseline_h = s.last_dim.expect("chain_from_grip sets last_dim to the new dimension");
+    let EntityKind::Dimension(baseline) = s.doc().unwrap().entity(baseline_h).unwrap().kind.clone() else { panic!() };
+    assert!(!near(baseline.defpt.xy(), orig.defpt.xy().x, orig.defpt.xy().y), "baseline offsets the dimension line: {baseline:?}");
 }
 
 #[test]

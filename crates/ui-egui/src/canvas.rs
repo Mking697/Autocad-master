@@ -2924,18 +2924,19 @@ fn grip_options(app: &CadApp, (h, i): (Handle, usize)) -> Vec<cadcraft_engine::g
 }
 
 /// The menu of a multifunctional grip: Stretch and its options. A choice makes the grip hot and
-/// runs the option at the grip prompt, as typing its keyword would. For a dimension grip (near
-/// an extension origin), Continue Dimension and Baseline Dimension run those commands from this
-/// dimension instead, as AutoCAD's dimension grip menu does; "Stretch Dimension Group" appears
-/// when that definition point is associated with an object (`Dimension::assoc`), and also moves
-/// the associated object's point so the two stay consistent. Opened by a right-click on the grip
-/// or, as in AutoCAD, by resting the cursor on it for [`GRIP_HOVER_SECS`] (see the caller); drawn
-/// as a floating menu at the grip (not an egui `context_menu`, so hovering can open it too, not
-/// only a secondary click).
+/// runs the option at the grip prompt, as typing its keyword would. A linear/aligned dimension's
+/// grip lists Continue Dimension/Baseline Dimension among those options (`GripAction::
+/// ChainContinue`/`ChainBaseline`): choosing one starts the grip edit and immediately asks for the
+/// next point, adding a brand-new dimension rather than editing this one -- the same mechanism
+/// also lets Ctrl-cycling to it mid-drag reach the same result without opening this menu at all.
+/// "Stretch Dimension Group" appears when that definition point is associated with an object
+/// (`Dimension::assoc`), and also moves the associated object's point so the two stay consistent.
+/// Opened by a right-click on the grip or, as in AutoCAD, by resting the cursor on it for
+/// [`GRIP_HOVER_SECS`] (see the caller); drawn as a floating menu at the grip (not an egui
+/// `context_menu`, so hovering can open it too, not only a secondary click).
 fn grip_menu(app: &mut CadApp, ctx: &egui::Context, xf: &Xf) {
     let Some(g @ (h, i)) = app.canvas.grip_menu else { return };
     let options = grip_options(app, g);
-    let chain = dimension_chain_commands(app, h);
     let Some(at) = app.session.state().ok().and_then(|st| st.doc.entity(h).map(|e| e.kind.grips())).and_then(|gs| gs.get(i).copied()) else {
         app.canvas.grip_menu = None;
         return;
@@ -2943,7 +2944,6 @@ fn grip_menu(app: &mut CadApp, ctx: &egui::Context, xf: &Xf) {
     let gs = app.session.settings.gripsize as f32;
     let pos = xf.to_screen(at) + vec2(gs, gs);
     let mut chosen: Option<Option<cadcraft_engine::grips::GripAction>> = None;
-    let mut chain_choice: Option<&'static str> = None;
     let area = egui::Area::new(egui::Id::unique(("cc-grip-menu", h, i))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             let vertex = options.contains(&cadcraft_engine::grips::GripAction::RemoveVertex);
@@ -2955,26 +2955,13 @@ fn grip_menu(app: &mut CadApp, ctx: &egui::Context, xf: &Xf) {
                     chosen = Some(Some(*a));
                 }
             }
-            if !chain.is_empty() {
-                ui.separator();
-            }
-            for &(id, label) in &chain {
-                if ui.button(crate::i18n::t(label)).clicked() {
-                    chain_choice = Some(id);
-                }
-            }
         });
     });
     // The click or hover that opened the menu this frame isn't a click elsewhere.
     let fresh = std::mem::take(&mut app.canvas.grip_menu_fresh);
     let clicked_elsewhere = !fresh && ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer();
-    if chosen.is_some() || chain_choice.is_some() || clicked_elsewhere || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if chosen.is_some() || clicked_elsewhere || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.canvas.grip_menu = None;
-    }
-    if let Some(id) = chain_choice {
-        app.session.last_dim = Some(h);
-        app.start(id);
-        return;
     }
     let Some(choice) = chosen else { return };
     app.canvas.hot_grips = vec![g];
@@ -2986,20 +2973,6 @@ fn grip_menu(app: &mut CadApp, ctx: &egui::Context, xf: &Xf) {
         app.canvas.hot_grips.clear();
         app.session.echo(e.to_string());
     }
-}
-
-/// Continue Dimension / Baseline Dimension, when `h` is a linear or aligned dimension and the
-/// commands are registered: (command id, menu label).
-fn dimension_chain_commands(app: &CadApp, h: Handle) -> Vec<(&'static str, &'static str)> {
-    let Ok(d) = app.session.doc() else { return Vec::new() };
-    let Some(cadcraft_doc::EntityKind::Dimension(dm)) = d.entity(h).map(|e| &e.kind) else { return Vec::new() };
-    if !matches!(dm.kind, cadcraft_doc::DimKind::Linear { .. } | cadcraft_doc::DimKind::Aligned) {
-        return Vec::new();
-    }
-    [("dimcontinue", "Continue Dimension"), ("dimbaseline", "Baseline Dimension")]
-        .into_iter()
-        .filter(|(id, _)| cadcraft_engine::find_command(id).is_some())
-        .collect()
 }
 
 /// Polyline segment midpoint grips are rectangular; vertex grips remain square.
@@ -3271,21 +3244,28 @@ pub(crate) mod tests {
         assert!(text.contains(&format!("   {}  <", arch(c.len()))), "no {} in:\n{text}", arch(c.len()));
     }
 
-    /// Continue Dimension / Baseline Dimension are offered for a linear dimension's grip menu
-    /// (both commands are registered), but not for a radius dimension (DIMCONTINUE/DIMBASELINE
-    /// only chain linear/aligned dimensions).
+    /// Continue Dimension / Baseline Dimension are offered among a linear dimension's grip
+    /// options (`GripAction::ChainContinue`/`ChainBaseline`), but not for a radius dimension
+    /// (DIMCONTINUE/DIMBASELINE only chain linear/aligned dimensions) -- the same unified
+    /// multifunctional-grip mechanism Ctrl-cycling and the hover/right-click menu both use, not a
+    /// separate menu section.
     #[test]
-    fn dimension_chain_commands_only_for_linear_or_aligned() {
+    fn dimension_chain_actions_only_for_linear_or_aligned() {
+        use cadcraft_engine::grips::GripAction;
+
         let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
         let lin = app.session.execute("dimlinear", &serde_json::json!({ "p1": [0, 0], "p2": [10, 0], "at": [0, -5] })).unwrap();
         let lin_h = Handle::parse_hex(lin["handle"].as_str().unwrap()).unwrap();
-        let chain = dimension_chain_commands(&app, lin_h);
-        assert_eq!(chain.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec!["dimcontinue", "dimbaseline"]);
+        let options = grip_options(&app, (lin_h, 0));
+        assert!(options.contains(&GripAction::ChainContinue), "{options:?}");
+        assert!(options.contains(&GripAction::ChainBaseline), "{options:?}");
 
         app.session.execute("circle", &serde_json::json!({ "center": [0, 0], "radius": 5 })).unwrap();
         let rad = app.session.execute("dimradius", &serde_json::json!({ "center": [0, 0], "point": [5, 0] })).unwrap();
         let rad_h = Handle::parse_hex(rad["handle"].as_str().unwrap()).unwrap();
-        assert!(dimension_chain_commands(&app, rad_h).is_empty());
+        let rad_options = grip_options(&app, (rad_h, 0));
+        assert!(!rad_options.contains(&GripAction::ChainContinue));
+        assert!(!rad_options.contains(&GripAction::ChainBaseline));
     }
 }
 

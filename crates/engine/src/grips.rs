@@ -344,6 +344,16 @@ pub enum GripAction {
     HatchAngle,
     /// A hatch's control grip: change the pattern scale (distance from the control grip).
     HatchScale,
+    /// A linear/aligned dimension's grip: add a new dimension continuing from this one's own
+    /// second origin to a newly picked point, on the same dimension line (AutoCAD's "Continue
+    /// Dimension" grip option) — the original dimension is left untouched; a brand-new one is
+    /// added (`cmd::annotate::chain_from_grip`), unlike every other `GripAction` here, which edits
+    /// the same entity in place.
+    ChainContinue,
+    /// The same as [`GripAction::ChainContinue`], but the new dimension's line is offset from the
+    /// original by the style's baseline spacing instead of continuing along it (AutoCAD's
+    /// "Baseline Dimension" grip option).
+    ChainBaseline,
 }
 
 impl GripAction {
@@ -364,6 +374,8 @@ impl GripAction {
             GripAction::HatchOrigin => "Origin point",
             GripAction::HatchAngle => "Hatch Angle",
             GripAction::HatchScale => "Hatch Scale",
+            GripAction::ChainContinue => "COntinue dimension",
+            GripAction::ChainBaseline => "BAseline dimension",
         }
     }
     /// The grip menu label.
@@ -383,6 +395,8 @@ impl GripAction {
             GripAction::HatchOrigin => "Origin Point",
             GripAction::HatchAngle => "Hatch Angle",
             GripAction::HatchScale => "Hatch Scale",
+            GripAction::ChainContinue => "Continue Dimension",
+            GripAction::ChainBaseline => "Baseline Dimension",
         }
     }
     /// The mode name on the command line ("** ADD VERTEX **").
@@ -402,6 +416,8 @@ impl GripAction {
             GripAction::HatchOrigin => "** ORIGIN POINT **",
             GripAction::HatchAngle => "** HATCH ANGLE **",
             GripAction::HatchScale => "** HATCH SCALE **",
+            GripAction::ChainContinue => "** CONTINUE DIMENSION **",
+            GripAction::ChainBaseline => "** BASELINE DIMENSION **",
         }
     }
     /// Whether the option needs a point (or value); the others act at once.
@@ -440,6 +456,13 @@ pub fn grip_actions(kind: &EntityKind, index: usize) -> Vec<GripAction> {
             }
             if crate::assoc::point_name(index).is_some_and(|n| d.assoc.iter().any(|a| a.point == n)) {
                 v.push(GripAction::StretchGroup);
+            }
+            // Continue Dimension/Baseline Dimension (AutoCAD's own dimension grip menu): any
+            // grip of a linear/aligned dimension, not just the extension-origin ones — matching
+            // real AutoCAD, which offers both from the dimension-line grip too.
+            if matches!(d.kind, DimKind::Linear { .. } | DimKind::Aligned) {
+                v.push(GripAction::ChainContinue);
+                v.push(GripAction::ChainBaseline);
             }
             v
         }
