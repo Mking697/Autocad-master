@@ -10,6 +10,7 @@
 
 pub mod aliasdlg;
 pub mod animation;
+pub mod authoring_palette;
 pub mod autosave;
 pub mod bedit;
 pub mod bedit_grips;
@@ -84,6 +85,8 @@ pub const RECENT_FILES: usize = 9;
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
     pub docking: docking::Workspace,
+    /// Active tab in the dockable Block Authoring Palette.
+    pub authoring_tab: authoring_palette::Tab,
 
     pub interface_language: i18n::Preference,
     pub show_toolsets: bool,
@@ -182,6 +185,7 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             docking: docking::default_workspace(),
+            authoring_tab: authoring_palette::Tab::default(),
 
             interface_language: i18n::Preference::default(),
             show_toolsets: true,
@@ -267,6 +271,8 @@ pub struct CadApp {
     /// A panel opened from a menu or command, whose floating window comes to the front on the
     /// next frame (craft-ui's `DockArea::raise_panel`).
     pub raise_panel: Option<docking::Panel>,
+    /// Last rendered BEDIT state, so opening/closing the editor changes the palette only once.
+    pub(crate) authoring_editor_open: Option<bool>,
     /// One synthetic batch has been put into `RawInput` and is waiting for a real `App::ui` call.
     synthetic_injected: bool,
     /// Counts settled UI passes (one per painted frame; never hidden logic-only ticks or
@@ -346,6 +352,7 @@ impl CadApp {
             forwarded_modifiers: None,
             restore_modifiers: None,
             raise_panel: None,
+            authoring_editor_open: None,
             synthetic_injected: false,
             ui_frames: 0,
             #[cfg(not(target_arch = "wasm32"))]

@@ -1,5 +1,6 @@
 mod animation_effects;
 mod bedit_grip_drag;
+mod block_authoring_palette;
 mod chrome_geometry;
 mod context_menu;
 mod context_menus;
