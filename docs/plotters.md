@@ -108,9 +108,11 @@ In the file name, characters other than letters, digits, spaces and `-_()+,` bec
     an active offset is rejected rather than ignored. Layout plots do not use model offsets.
   - `exportpdf` takes the same options and always writes PDF.
 
-Model-space PDF plots don't apply the paper's margins yet. They fit the drawing inside the
-default margins. PNG plots apply them. SVG plots show a layout's whole sheet, or the
-model-space extents.
+Model-space PDF plots now apply the paper's margins (re-checked 2026-12-17, already fixed
+2026-11-24 — this row was stale): `cmd/plotters.rs::plot_options` inserts the device paper's
+margins into a model-space plot's options, and `pdf::PdfOptions::from_json`/`page_for` apply
+them, proven by `crates/io/tests/plot_margins.rs::model_pdf_device_margins_match_layout_printable_area_and_content`.
+PNG plots apply them too. SVG plots show a layout's whole sheet, or the model-space extents.
 
 ## Plot transparency
 
