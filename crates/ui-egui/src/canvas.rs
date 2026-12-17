@@ -1744,6 +1744,26 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         && app.session.pending_window.is_none()
         && !app.session.realtime_zoom_active();
     let pressed_primary = pressed_primary || (point_prompt && resp.drag_stopped_by(egui::PointerButton::Primary));
+    // The tooltip is painted over the canvas. Remember a press on one of its value boxes before
+    // it follows the mouse; on release that press must edit the box, not place a drawing point.
+    if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+        app.cmd.input_box_press = if point_prompt && crate::cmdline::dyn_frame(app).is_some() {
+            app.cmd.input_boxes.and_then(|boxes| {
+                let at = ui.input(|i| i.pointer.press_origin())?;
+                boxes.iter().position(|r| r.contains(at))
+            })
+        } else {
+            None
+        };
+    }
+    let editing_box = if pressed_primary { app.cmd.input_box_press.take() } else { None };
+    if editing_box == Some(1)
+        && let Some(f) = crate::cmdline::dyn_frame(app)
+        && let Some(sep) = crate::dyninput::tab_separator(&app.cmd.buffer, &f)
+    {
+        app.cmd.buffer.push(sep);
+    }
+    let pressed_primary = pressed_primary && editing_box.is_none();
     if point_prompt && inside && pressed_primary && !middle_down && app.cmd.options.is_none() && app.cmd.buffer.is_empty() {
         let releases: Vec<egui::Pos2> = ui.input(|i| {
             i.events
@@ -2656,6 +2676,7 @@ fn draw_crosshair(app: &CadApp, p: &egui::Painter, rect: Rect, at: Pos2, pickbox
 /// (a distance prompt's field is on show, [`crate::grip_dyn`]) only the prompt and its options.
 fn dynamic_input(app: &mut CadApp, p: &egui::Painter, hover: Pos2, fields: bool) {
     app.cmd.option_rows.clear();
+    app.cmd.input_boxes = None;
     // While the options menu is open the tooltip stays where it opened, so the menu can be reached.
     let at = match app.cmd.options {
         Some(_) => *app.cmd.options_anchor.get_or_insert(hover),
@@ -2674,7 +2695,8 @@ fn dynamic_input(app: &mut CadApp, p: &egui::Painter, hover: Pos2, fields: bool)
         && let Some(c) = app.canvas.cursor
     {
         let message = if show_prompt { crate::i18n::t(&prompt.message) } else { "" };
-        let r = dynamic_input_boxes(p, at, message, &f, &e, c, app.cmd.second_locked(), options, length_units(&app.session));
+        let (r, boxes) = dynamic_input_boxes(p, at, message, &f, &e, c, app.cmd.second_locked(), options, length_units(&app.session));
+        app.cmd.input_boxes = Some(boxes);
         options_menu(app, p, r, hover);
         return;
     }
@@ -2783,7 +2805,7 @@ fn dynamic_input_boxes(
     second_locked: bool,
     options: bool,
     (lu, lp): (i64, i64),
-) -> Rect {
+) -> (Rect, [Rect; 2]) {
     use crate::dyninput::Format;
     let t = Tokens::get();
     let font = crate::theme::small();
@@ -2849,12 +2871,16 @@ fn dynamic_input_boxes(
     let mw = marker.size().x;
     p.galley(pos2(x, cy - marker.size().y / 2.0), marker, t.text_faint);
     x += mw;
-    for (label, value, bw, locked, active) in laid {
+    let mut boxes = [Rect::NOTHING; 2];
+    for (index, (label, value, bw, locked, active)) in laid.into_iter().enumerate() {
         x += gap;
         let lw = label.size().x;
         p.galley(pos2(x, cy - label.size().y / 2.0), label, t.text_faint);
         x += lw + 3.0;
         let b = Rect::from_min_size(pos2(x, cy - box_h / 2.0), vec2(bw, box_h));
+        if let Some(slot) = boxes.get_mut(index) {
+            *slot = b;
+        }
         p.rect_filled(b, 2.0, t.chrome_dark);
         let stroke = if active { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.border) };
         p.rect_stroke(b, 2.0, stroke, egui::StrokeKind::Inside);
@@ -2869,7 +2895,7 @@ fn dynamic_input_boxes(
         }
         x += bw;
     }
-    r
+    (r, boxes)
 }
 
 /// A small padlock, drawn in code: body plus shackle.

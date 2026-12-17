@@ -365,11 +365,13 @@ mod tests {
     }
 
     fn run_frame(app: &mut crate::CadApp, ctx: &egui::Context, events: Vec<egui::Event>) {
-        let raw = egui::RawInput {
+        let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))),
             events,
             ..Default::default()
         };
+        // Match the native/web app's pre-frame Tab interception, not egui's focus traversal.
+        crate::cmdline::capture_tab(ctx, &mut raw);
         let mut out = ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -442,5 +444,124 @@ mod tests {
         let f = second_point(Vec2::ZERO);
         let e = parse("", &f).unwrap();
         assert_eq!((e.format, e.split), (Format::Polar, false));
+    }
+
+    fn text(s: &str) -> egui::Event {
+        egui::Event::Text(s.to_string())
+    }
+
+    /// The box is already genuinely editable (no click needed): typing while a LINE command's
+    /// second-point prompt is live goes straight into the boxes (the command line is their single
+    /// source of truth, see the module doc), Tab moves field to field exactly like
+    /// `tab_separator`/`can_lock_second` above, and Enter commits through the very same
+    /// `app.cmdline` acceptance path real command-line text uses (`cmdline::submit`), landing the
+    /// real LINE entity at the typed value, not wherever the cursor happened to be.
+    #[test]
+    fn typing_into_the_box_tabs_and_enter_commits_through_cmdline() {
+        let mut app = crate::CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, Vec::new());
+        // The cursor sits far from the typed values, proving they (not the cursor) are used.
+        let hover = vec![egui::Event::PointerMoved(egui::pos2(1200.0, 850.0))];
+        app.cmdline("line");
+        app.cmdline("0,0"); // first point, off the UI path (not this test's target)
+        run_frame(&mut app, &ctx, hover.clone());
+        assert!(app.session.current_prompt().is_some(), "next point prompt is live");
+
+        // Type "40", Tab (types the polar separator "<"), type "90", Tab again (locks both).
+        run_frame(&mut app, &ctx, vec![text("4"), text("0")]);
+        assert_eq!(app.cmd.buffer, "40");
+        run_frame(&mut app, &ctx, key(egui::Key::Tab));
+        assert_eq!(app.cmd.buffer, "40<", "Tab typed the separator and moved to the angle field");
+        run_frame(&mut app, &ctx, vec![text("9"), text("0")]);
+        assert_eq!(app.cmd.buffer, "40<90");
+        run_frame(&mut app, &ctx, key(egui::Key::Tab));
+        assert!(app.cmd.second_locked(), "Tab locked the angle too");
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+
+        assert!(app.cmd.buffer.is_empty(), "Enter consumed the typed entry");
+        // LINE remains active for another segment until an empty Enter ends it.
+        assert!(app.session.running.is_some());
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        assert!(app.session.running.is_none());
+        let seg = app.session.doc().unwrap().model.iter().next().map(|e| match &e.kind {
+            cadcraft_engine::doc::EntityKind::Line(l) => (Vec2::new(l.a.x, l.a.y), Vec2::new(l.b.x, l.b.y)),
+            _ => panic!("expected a line entity"),
+        });
+        let (start, end) = seg.expect("the line was placed");
+        assert!(close(Some(start), Vec2::ZERO));
+        // 40 units at 90 degrees from (0,0): straight up, not wherever the cursor hovered.
+        assert!(close(Some(end), Vec2::new(0.0, 40.0)), "{end:?}");
+    }
+
+    /// A malformed typed value (not a number) is rejected through the ordinary command-line error
+    /// path, without panicking and without corrupting the running command: the prompt is still
+    /// live and a later, valid entry still works.
+    #[test]
+    fn malformed_typed_value_is_rejected_without_crashing_or_desyncing() {
+        let mut app = crate::CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, Vec::new());
+        app.cmdline("line");
+        app.cmdline("0,0");
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(700.0, 450.0))]);
+
+        // Not a number: falls back to plain command-line text, same as typing it at the bottom bar.
+        run_frame(&mut app, &ctx, vec![text("z"), text("z"), text("z")]);
+        assert_eq!(app.cmd.buffer, "zzz");
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        assert!(app.session.running.is_some(), "LINE keeps running after a bad entry");
+        assert!(app.session.doc().unwrap().model.iter().next().is_none(), "nothing was placed");
+
+        // A valid typed point still works afterwards; LINE then ends on a further empty Enter.
+        run_frame(&mut app, &ctx, vec![text("1"), text("0"), text("<"), text("9"), text("0")]);
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        assert!(app.session.doc().unwrap().model.iter().next().is_some(), "the valid point was placed");
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        assert!(app.session.running.is_none());
+    }
+
+    /// Clicking the angle value box transfers editing from the first field without letting the
+    /// canvas treat the click as a point; typed input still commits through the command line.
+    #[test]
+    fn clicking_second_box_edits_it_without_placing_a_point() {
+        let mut app = crate::CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, Vec::new());
+        app.cmdline("line");
+        app.cmdline("0,0");
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(700.0, 450.0))]);
+        run_frame(&mut app, &ctx, vec![text("4"), text("0")]);
+        let second = app.cmd.input_boxes.expect("value boxes are visible")[1].center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: second, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(second), button(true)]);
+        run_frame(&mut app, &ctx, vec![button(false)]);
+        assert_eq!(app.cmd.buffer, "40<", "clicking the angle box starts editing it");
+        assert!(app.session.doc().unwrap().model.iter().next().is_none(), "click did not place a point");
+        run_frame(&mut app, &ctx, vec![text("9"), text("0")]);
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        let end = app.session.doc().unwrap().model.iter().next().and_then(|e| match &e.kind {
+            cadcraft_engine::doc::EntityKind::Line(l) => Some(Vec2::new(l.b.x, l.b.y)),
+            _ => None,
+        });
+        assert!(close(end, Vec2::new(0.0, 40.0)), "{end:?}");
+    }
+
+    /// Escape while a value is typed into the box cancels the whole running command.
+    #[test]
+    fn escape_while_editing_the_box_cancels_the_whole_command() {
+        let mut app = crate::CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, Vec::new());
+        app.cmdline("line");
+        app.cmdline("0,0");
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(egui::pos2(700.0, 450.0))]);
+        run_frame(&mut app, &ctx, vec![text("4"), text("0")]);
+        assert_eq!(app.cmd.buffer, "40");
+        run_frame(&mut app, &ctx, key(egui::Key::Escape));
+        assert!(app.cmd.buffer.is_empty(), "the typed text is cleared");
+        assert!(app.session.running.is_none(), "and the whole LINE command is cancelled, not just the field");
+        assert!(app.session.doc().unwrap().model.iter().next().is_none(), "no partial line was left behind");
     }
 }
