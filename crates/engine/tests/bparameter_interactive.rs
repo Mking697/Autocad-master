@@ -1797,3 +1797,142 @@ fn visibility_programmatic_json_defaults_type_and_round_trips() {
     s.execute("bclose", &json!({})).unwrap();
     assert_visibility_saved(s.doc().unwrap());
 }
+
+// F3: canvas editing of a saved Stretch action's own frame (BACTIONTOOL's existing-node
+// `{node, frame}` form, `cadcraft_doc::dynblock::edited_action_fields` underneath; the matching
+// canvas grip lives in `crates/ui-egui/src/bedit_grips.rs`, its own tests there). Mirrors
+// `bactiontool_existing.rs`'s own base-point edit tests: close+reopen before the edit (the same
+// "edit a graph already saved before this session" precondition), hostile/degenerate inputs
+// proven to refuse without mutating the document.
+// ---------------------------------------------------------------------------------------------
+
+/// Open the Block Editor on a fresh block "STRETCH", author+save one Linear parameter paired
+/// with a Stretch action (frame two opposite corners (0,-1)-(3,4)) through the real
+/// BPARAMETER/BACTIONTOOL/BSAVE commands, then close and reopen so the saved graph is readable
+/// the same way `edit_existing_action`'s own precondition requires.
+fn stretch_editor() -> Session {
+    let mut s = Session::new();
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "STRETCH", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("bedit", &json!({"name": "STRETCH"})).unwrap();
+    let h = s.doc().unwrap().model.iter().next().unwrap().handle;
+    s.execute("bparameter", &json!({"type": "linear", "base": [0.0, 0.0], "end": [5.0, 0.0]})).unwrap();
+    s.execute("bactiontool", &json!({"type": "stretch", "handles": [h.hex()], "frame": [[0.0, -1.0], [3.0, 4.0]]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    s.execute("bedit", &json!({"name": "STRETCH"})).unwrap();
+    s
+}
+
+fn stretch_node(s: &Session) -> i32 {
+    let st = s.state().unwrap();
+    let m = dynblock::dynamic_block(&st.doc, "STRETCH").unwrap();
+    m.actions.iter().find(|a| matches!(a.kind, dynblock::ActionKind::Stretch { .. })).unwrap().node
+}
+
+fn stretch_frame(s: &Session) -> Vec<(f64, f64)> {
+    let st = s.state().unwrap();
+    let m = dynblock::dynamic_block(&st.doc, "STRETCH").unwrap();
+    let dynblock::ActionKind::Stretch { frame, .. } = &m.actions.iter().find(|a| a.node == stretch_node(s)).unwrap().kind else {
+        panic!("expected Stretch")
+    };
+    frame.iter().map(|p| (p.x, p.y)).collect()
+}
+
+#[test]
+fn bactiontool_frame_edit_moves_a_corner_and_round_trips_through_a_real_dxf_save() {
+    let mut s = stretch_editor();
+    assert_eq!(stretch_frame(&s), vec![(0.0, -1.0), (3.0, 4.0)]);
+    let node = stretch_node(&s);
+    s.execute("bactiontool", &json!({"node": node, "frame": [[0.0, -1.0], [8.0, 9.0]]})).unwrap();
+    assert_eq!(stretch_frame(&s), vec![(0.0, -1.0), (8.0, 9.0)]);
+    // The other saved fields (the paired Linear parameter, the action's own selection) are
+    // untouched by a frame-only edit.
+    let st = s.state().unwrap();
+    let m = dynblock::dynamic_block(&st.doc, "STRETCH").unwrap();
+    assert_eq!(m.parameters.len(), 1);
+    assert_eq!(m.actions.iter().find(|a| a.node == node).unwrap().selection.len(), 1);
+    // A real DXF round trip keeps the edited frame, not the originally authored one.
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let m = dynblock::dynamic_block(&reopened, "STRETCH").unwrap();
+    let dynblock::ActionKind::Stretch { frame, .. } = &m.actions.iter().find(|a| a.node == node).unwrap().kind else { panic!("expected Stretch") };
+    assert_eq!(frame.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(), vec![(0.0, -1.0), (8.0, 9.0)]);
+}
+
+/// A frame can also grow into a polygon (a structural point-count change, unlike every other
+/// field BACTIONTOOL's existing-node form edits) — not just move an existing corner.
+#[test]
+fn bactiontool_frame_edit_can_change_the_point_count_into_a_polygon() {
+    let mut s = stretch_editor();
+    let node = stretch_node(&s);
+    s.execute("bactiontool", &json!({"node": node, "frame": [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]})).unwrap();
+    assert_eq!(stretch_frame(&s), vec![(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]);
+}
+
+#[test]
+fn bactiontool_hostile_or_degenerate_frame_edits_refuse_without_mutation() {
+    let mut s = stretch_editor();
+    let node = stretch_node(&s);
+    let before_frame = stretch_frame(&s);
+    let requests = vec![
+        json!({"node": node, "frame": []}),
+        json!({"node": node, "frame": [[1.0, 2.0]]}),
+        json!({"node": node, "frame": [[f64::NAN, 0.0]]}),
+        json!({"node": node, "frame": [[1.0, 2.0], [f64::INFINITY, 0.0]]}),
+        json!({"node": node, "frame": [[1.0, 2.0], ["not a number", 0.0]]}),
+        json!({"node": node, "frame": "not an array"}),
+        json!({"node": node, "frame": [[1.0, 2.0], [3.0]]}),
+    ];
+    for request in requests {
+        let before = s.state().unwrap().doc.clone();
+        let error = s.execute("bactiontool", &request).unwrap_err();
+        assert!(!matches!(error, EngineError::Internal(..)), "{request}: {error}");
+        assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "{request}");
+    }
+    assert_eq!(stretch_frame(&s), before_frame, "no request above actually changed the saved frame");
+}
+
+/// A frame edit is available for Stretch actions only — a Rotate/Scale action's own node
+/// refuses it (the same scope `edited_action_fields`'s own doc comment states), changing
+/// nothing.
+#[test]
+fn bactiontool_frame_edit_on_a_non_stretch_action_refuses_without_mutation() {
+    let mut s = Session::new();
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "ROT", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("bedit", &json!({"name": "ROT"})).unwrap();
+    let h = s.doc().unwrap().model.iter().next().unwrap().handle;
+    s.execute("bparameter", &json!({"type": "rotation", "base": [0.0, 0.0], "end": [5.0, 0.0]})).unwrap();
+    s.execute("bactiontool", &json!({"type": "rotate", "handles": [h.hex()]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    s.execute("bedit", &json!({"name": "ROT"})).unwrap();
+    let st = s.state().unwrap();
+    let m = dynblock::dynamic_block(&st.doc, "ROT").unwrap();
+    let node = m.actions.iter().find(|a| matches!(a.kind, dynblock::ActionKind::Rotate { .. })).unwrap().node;
+    let before = s.state().unwrap().doc.clone();
+    let error = s.execute("bactiontool", &json!({"node": node, "frame": [[0.0, 0.0], [1.0, 1.0]]})).unwrap_err();
+    assert!(!matches!(error, EngineError::Internal(..)));
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+/// A frame-only edit must never silently adopt whatever happens to be selected on the canvas —
+/// the saved action's own selection stays exactly as authored, matching the equivalent
+/// base-only guarantee `bactiontool_existing.rs` already covers for Rotate/Scale.
+#[test]
+fn bactiontool_frame_only_edit_preserves_the_stored_selection_even_with_an_unrelated_pick() {
+    let mut s = stretch_editor();
+    let node = stretch_node(&s);
+    let before_selection = {
+        let st = s.state().unwrap();
+        let m = dynblock::dynamic_block(&st.doc, "STRETCH").unwrap();
+        m.actions.iter().find(|a| a.node == node).unwrap().selection.clone()
+    };
+    // An unrelated live selection must not leak into a frame-only edit.
+    s.state_mut().unwrap().selection = Vec::new();
+    s.execute("bactiontool", &json!({"node": node, "frame": [[0.0, -1.0], [9.0, 9.0]]})).unwrap();
+    let st = s.state().unwrap();
+    let m = dynblock::dynamic_block(&st.doc, "STRETCH").unwrap();
+    assert_eq!(m.actions.iter().find(|a| a.node == node).unwrap().selection, before_selection);
+}

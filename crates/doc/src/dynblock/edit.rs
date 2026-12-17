@@ -4,7 +4,7 @@
 //! and dictionary byte-identical.
 use std::collections::{HashMap, HashSet};
 
-use cadcraft_geom::Vec3;
+use cadcraft_geom::{Vec2, Vec3};
 
 use crate::foreign::ForeignObject;
 use crate::{Drawing, EntityStore, Handle, RawTag};
@@ -358,22 +358,26 @@ pub fn edited_parameter_fields(
 /// selection. Parameters, connection data, action geometry and opaque subclasses stay exact.
 /// Only the common AcDbBlockAction layout written by this build is admitted.
 pub fn edited_action_selection(d: &Drawing, block: &str, node: i32, selection: &[Handle], entities: &EntityStore) -> Result<ForeignObject, String> {
-    edited_action_fields(d, block, node, Some(selection), None, entities)
+    edited_action_fields(d, block, node, Some(selection), None, None, entities)
 }
 
-/// Prepare optional selection and CURRENT fixed-pivot edits on one owned clone. Base edits
-/// admit only Rotate/Scale and touch only 1011/1021/1031 in AcDbBlockActionWithBasePt;
-/// 1012/1022/1032, 280, connections and all opaque data have no inferred semantics here.
-/// An omitted selection stays untouched, independent of the editor's current selection.
+/// Prepare optional selection, CURRENT fixed-pivot and Stretch-frame edits on one owned clone.
+/// Base edits admit only Rotate/Scale and touch only 1011/1021/1031 in
+/// `AcDbBlockActionWithBasePt`; 1012/1022/1032, 280, connections and all opaque data have no
+/// inferred semantics here. Frame edits admit only Stretch and touch only the frame's own
+/// `72,(1011,1021)*n` region in `AcDbBlockStretchAction` (see [`apply_action_frame`]'s own doc
+/// comment); the listed vertices, distance multiplier/angle offset and connections are
+/// untouched. An omitted field stays untouched, independent of the editor's current selection.
 pub fn edited_action_fields(
     d: &Drawing,
     block: &str,
     node: i32,
     selection: Option<&[Handle]>,
     base: Option<Vec3>,
+    frame: Option<&[Vec2]>,
     entities: &EntityStore,
 ) -> Result<ForeignObject, String> {
-    if selection.is_none() && base.is_none() {
+    if selection.is_none() && base.is_none() && frame.is_none() {
         return Err("Specify a field to edit.".into());
     }
     validate_graph_identity(d, block)?;
@@ -382,6 +386,9 @@ pub fn edited_action_fields(
     let mut object = d.foreign.objects.iter().find(|o| o.handle == action.handle).ok_or("Action object not found.")?.clone();
     if let Some(selection) = selection {
         apply_action_selection(action, &mut object, selection, entities)?;
+    }
+    if let Some(frame) = frame {
+        apply_action_frame(action, &mut object, frame)?;
     }
     if let Some(base) = base {
         if !matches!(action.kind, super::ActionKind::Rotate { .. } | super::ActionKind::Scale { .. }) {
@@ -451,5 +458,63 @@ fn apply_action_selection(action: &super::Action, object: &mut ForeignObject, se
     }
     let replacement = std::iter::once(count_tag).chain(selection.iter().map(|h| RawTag { code: 330, value: h.hex() }));
     object.tags.splice(start + 1..start + 2 + count, replacement);
+    Ok(())
+}
+
+/// Prepare an edit to a saved Stretch action's own frame (its stretch-frame rectangle/polygon)
+/// — the same change dragging a frame corner's grip inside a real Block Editor makes, through
+/// the stored `AcDbBlockStretchAction`'s own `72,(1011,1021)*n` region (`author::stretch_object`
+/// writes exactly this shape, group codes checked against the public DXF Reference's
+/// `AcDbBlockStretchAction`). Validated the same way BACTIONTOOL's fresh-authoring `frame`
+/// parameter already is (at least 2 points, every coordinate finite) plus this build's own
+/// structural-admission discipline (`apply_value_set`'s own doc comment explains why): the
+/// region must already match exactly `72` followed by `n` `(1011,1021)` pairs and then the
+/// vertices count (`73`), or this refuses rather than guessing where the region starts and
+/// ends. The frame's own point *count* may change (a polygon gaining or losing a corner is a
+/// structural edit, unlike every other field `edit.rs` touches) — only the frame region itself
+/// is spliced; the listed vertices, distance multiplier/angle offset, connections and every
+/// other opaque tag are left exactly as stored.
+fn apply_action_frame(action: &super::Action, object: &mut ForeignObject, frame: &[Vec2]) -> Result<(), String> {
+    if frame.len() < 2 || frame.len() > super::MAX_NODES {
+        return Err("A stretch frame needs between 2 and 10000 points.".into());
+    }
+    if frame.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+        return Err("Frame points must be finite.".into());
+    }
+    let super::ActionKind::Stretch { frame: current, .. } = &action.kind else {
+        return Err("Frame editing is available for Stretch actions only.".into());
+    };
+    let (start, end) = subclass_bounds(object, "AcDbBlockStretchAction")?;
+    let mut markers = object.tags.iter().enumerate().take(end).skip(start).filter(|(_, t)| t.code == 72);
+    let frame_start = markers.next().map(|(i, _)| i).ok_or("Missing stretch frame region.")?;
+    if markers.next().is_some() {
+        return Err("Ambiguous stretch frame region.".into());
+    }
+    let region_len =
+        1usize.checked_add(current.len().checked_mul(2).ok_or("Stretch frame region overflows.")?).ok_or("Stretch frame region overflows.")?;
+    let frame_end = frame_start.checked_add(region_len).ok_or("Stretch frame region overflows.")?;
+    if frame_end > end {
+        return Err("Stretch frame region exceeds its own subclass.".into());
+    }
+    let expected: Vec<i32> = std::iter::once(72).chain(std::iter::repeat_n([1011, 1021], current.len()).flatten()).collect();
+    let actual: Vec<i32> = object.tags.get(frame_start..frame_end).into_iter().flatten().map(|t| t.code).collect();
+    if actual != expected {
+        return Err("The stored stretch frame isn't in a form this editor can safely rewrite.".into());
+    }
+    // The tag right after the frame region must be the vertices count (73) — confirms this is
+    // really the frame region bounded correctly, not some other 72-coded data this build
+    // doesn't expect to find here.
+    if object.tags.get(frame_end).map(|t| t.code) != Some(73) {
+        return Err("The stored stretch frame isn't in a form this editor can safely rewrite.".into());
+    }
+    if current.as_slice() == frame {
+        return Ok(());
+    }
+    let mut replacement = vec![RawTag { code: 72, value: frame.len().to_string() }];
+    for p in frame {
+        replacement.push(RawTag { code: 1011, value: p.x.to_string() });
+        replacement.push(RawTag { code: 1021, value: p.y.to_string() });
+    }
+    object.tags.splice(frame_start..frame_end, replacement);
     Ok(())
 }

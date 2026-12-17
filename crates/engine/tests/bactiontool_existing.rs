@@ -458,7 +458,7 @@ fn invalid_current_base_requests_and_nonfinite_doc_inputs_are_atomic() {
         }
         for base in [Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(0.0, f64::INFINITY, 0.0), Vec3::new(0.0, 0.0, f64::NEG_INFINITY)] {
             let before = s.state().unwrap().doc.clone();
-            assert!(dynblock::edited_action_fields(s.doc().unwrap(), "EDIT", 2, Some(&[h[1]]), Some(base), &s.doc().unwrap().model).is_err());
+            assert!(dynblock::edited_action_fields(s.doc().unwrap(), "EDIT", 2, Some(&[h[1]]), Some(base), None, &s.doc().unwrap().model).is_err());
             assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
         }
     }

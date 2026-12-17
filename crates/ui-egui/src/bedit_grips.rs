@@ -23,6 +23,11 @@
 //! committed through BACTIONTOOL's existing-node `{node, base}` form,
 //! `edited_action_fields` underneath); other action fields (a Stretch frame, selection…) are
 //! not drawn or editable through this slice either, only each kind's own one point/pivot grip.
+//! A saved Stretch action's own frame corners get grips too (`GripPart::Frame`, committed
+//! through BACTIONTOOL's existing-node `{node, frame}` form, `edited_action_fields` underneath,
+//! replacing the whole frame array with one corner moved) — an action's own selection still has
+//! no canvas grip of its own; see `crate::bedit_selection` for its own, separate affordance
+//! (right-click one of these grips to start an add/remove-from-selection session).
 
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
 use serde_json::json;
@@ -52,7 +57,7 @@ pub(crate) struct Drag {
 /// The dynamic-block graph's own block name (`*Model_Space` for the drawing itself) and the
 /// editor's origin shift (the block's base point), when the Block Editor is open — `None`
 /// otherwise, or if the session has no readable state.
-fn block_and_shift(app: &CadApp) -> Option<(String, Vec2)> {
+pub(crate) fn block_and_shift(app: &CadApp) -> Option<(String, Vec2)> {
     let st = app.session.state().ok()?;
     let name = st.block_editor()?;
     if name.eq_ignore_ascii_case(CURRENT_DRAWING) {
@@ -138,10 +143,28 @@ pub(crate) fn finish(app: &mut CadApp, to: Option<Vec2>) {
     let Some(drag) = app.canvas.bedit_grip_drag.take() else { return };
     let Some(to) = to else { return };
     let point = to + drag.shift;
+    let command = if drag.is_action { "bactiontool" } else { "bparameter" };
     let mut params = serde_json::Map::new();
     params.insert("node".to_string(), json!(drag.node));
-    params.insert(drag.part.name().to_string(), json!([point.x, point.y, 0.0]));
-    let command = if drag.is_action { "bactiontool" } else { "bparameter" };
+    if let GripPart::Frame(i) = drag.part {
+        // A frame corner's own commit replaces the whole stored frame array (the only shape
+        // `edited_action_fields`'s own `frame` field supports — see its doc comment), so the
+        // other corners' own current positions are re-read here and only index `i` changes.
+        let Some((block, _)) = block_and_shift(app) else { return };
+        let frame = (|| -> Option<Vec<Vec2>> {
+            let st = app.session.state().ok()?;
+            let m = dynamic_block(&st.doc, &block)?;
+            let a = m.actions.iter().find(|a| a.node == drag.node)?;
+            let cadcraft_engine::doc::dynblock::ActionKind::Stretch { frame, .. } = &a.kind else { return None };
+            let mut frame = frame.clone();
+            *frame.get_mut(i)? = point;
+            Some(frame)
+        })();
+        let Some(frame) = frame else { return };
+        params.insert("frame".to_string(), json!(frame.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>()));
+    } else {
+        params.insert(drag.part.name().to_string(), json!([point.x, point.y, 0.0]));
+    }
     if let Err(e) = app.run(command, serde_json::Value::Object(params)) {
         app.session.echo(e);
     }
@@ -366,5 +389,63 @@ mod tests {
         // The paired Linear parameter's own base is untouched by the action's own edit.
         let param_base = of_editor(&app).into_iter().find(|g| g.part == GripPart::Base && !g.property.is_empty()).unwrap();
         assert_eq!((param_base.at.x, param_base.at.y), (0.0, 0.0));
+    }
+
+    /// Open the Block Editor on a fresh block "B" and author+save one Linear parameter paired
+    /// with a Stretch action (frame two opposite corners (0,-1)-(3,4)), mirroring
+    /// `harness_with_linear` above.
+    fn harness_with_stretch() -> CadApp {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let line = app.run("line", j!({"points": [[0.0, 0.0], [2.0, 0.0]]})).unwrap();
+        let h = line["handles"][0].as_str().unwrap().to_string();
+        app.run("block", j!({"name": "B", "base": [0.0, 0.0], "handles": line["handles"], "keep": "retain"})).unwrap();
+        app.run("bedit", j!({"name": "B"})).unwrap();
+        app.run("bparameter", j!({"type": "linear", "base": [0.0, 0.0], "end": [2.0, 0.0]})).unwrap();
+        app.run("bactiontool", j!({"type": "stretch", "handles": [h], "frame": [[0.0, -1.0], [3.0, 4.0]]})).unwrap();
+        app.run("bsave", j!({})).unwrap();
+        app.run("bclose", j!({"save": true})).unwrap();
+        app.run("bedit", j!({"name": "B"})).unwrap();
+        app
+    }
+
+    /// A saved Stretch action's own frame corners each get a draggable grip too, committed
+    /// through BACTIONTOOL (not BPARAMETER) with the whole frame array, one corner moved — the
+    /// paired Linear parameter's own base+end grips are untouched by the edit.
+    #[test]
+    fn stretch_action_frame_corners_get_draggable_grips_routed_through_bactiontool() {
+        let mut app = harness_with_stretch();
+        let grips = of_editor(&app);
+        // The Linear parameter's own base+end grips (2) plus the Stretch action's own two
+        // frame-corner grips.
+        assert_eq!(grips.len(), 4, "{grips:?}");
+        let frame_grips: Vec<_> = grips.iter().filter(|g| matches!(g.part, GripPart::Frame(_))).collect();
+        assert_eq!(frame_grips.len(), 2, "{grips:?}");
+        let corner0 = grips.iter().find(|g| g.part == GripPart::Frame(0)).cloned().unwrap();
+        assert_eq!((corner0.at.x, corner0.at.y), (0.0, -1.0));
+        start(&mut app, corner0);
+        assert!(dragging(&app));
+        finish(&mut app, Some(Vec2::new(8.0, 9.0)));
+        assert!(!dragging(&app));
+        let moved0 = of_editor(&app).into_iter().find(|g| g.part == GripPart::Frame(0)).unwrap();
+        assert_eq!((moved0.at.x, moved0.at.y), (8.0, 9.0));
+        // The other corner stays where it was.
+        let corner1 = of_editor(&app).into_iter().find(|g| g.part == GripPart::Frame(1)).unwrap();
+        assert_eq!((corner1.at.x, corner1.at.y), (3.0, 4.0));
+        // The paired Linear parameter's own base/end are untouched by the action's own edit.
+        let param_base = of_editor(&app).into_iter().find(|g| g.part == GripPart::Base && !g.property.is_empty()).unwrap();
+        assert_eq!((param_base.at.x, param_base.at.y), (0.0, 0.0));
+    }
+
+    /// A hostile or degenerate frame-corner commit (an off-screen/no-target release, or an
+    /// engine refusal) never mutates the saved frame.
+    #[test]
+    fn stretch_frame_drag_with_no_target_point_is_a_no_op() {
+        let mut app = harness_with_stretch();
+        let corner0 = of_editor(&app).into_iter().find(|g| g.part == GripPart::Frame(0)).unwrap();
+        start(&mut app, corner0);
+        finish(&mut app, None);
+        assert!(!dragging(&app));
+        let unchanged = of_editor(&app).into_iter().find(|g| g.part == GripPart::Frame(0)).unwrap();
+        assert_eq!((unchanged.at.x, unchanged.at.y), (0.0, -1.0), "unchanged");
     }
 }
