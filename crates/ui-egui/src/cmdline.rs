@@ -33,6 +33,10 @@ pub struct CmdLine {
     pub option_rows: Vec<(Rect, String)>,
     /// Where the Dynamic Input tooltip stays while the options menu is open.
     pub options_anchor: Option<Pos2>,
+    /// Last frame's on-canvas value boxes, for mouse editing without placing a point.
+    pub input_boxes: Option<[Rect; 2]>,
+    /// Box where a mouse press began, retained until release even if the tooltip moves.
+    pub input_box_press: Option<usize>,
     /// The IME's composition (pre-edit) text: shown after the buffer while composing, never saved.
     pub preedit: String,
     /// The command line's editing rectangle and caret (screen) from the last frame, for the IME's
