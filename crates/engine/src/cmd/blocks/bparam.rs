@@ -109,7 +109,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
             .params(
-                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" | \"array\" | \"lookup\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales/repeats, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"/\"array\"/\"lookup\"), columnSpacing? (number > 0, default 1; \"array\" only: the repeat distance along the paired Xy parameter's own X displacement), rowSpacing? (number >= 0, default 0 meaning no row axis; \"array\" only: the repeat distance along the Y displacement, independent of columnSpacing — a real 2D grid, tiled on both axes at once when both displacements move), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\"/\"Array1\")}; saved-action edit: {node: integer, base?: [x,y,z?], handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, frames or vertex restrictions; native base-point modes are not modeled) → {node}",
+                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" | \"array\" | \"lookup\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales/repeats, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"/\"array\"/\"lookup\"), columnSpacing? (number > 0, default 1; \"array\" only: the repeat distance along the paired Xy parameter's own X displacement), rowSpacing? (number >= 0, default 0 meaning no row axis; \"array\" only: the repeat distance along the Y displacement, independent of columnSpacing — a real 2D grid, tiled on both axes at once when both displacements move), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\"/\"Array1\")}; saved-action edit: {node: integer, base?: [x,y,z?], frame?: [[x,y],…] (at least 2 points; Stretch only, replaces the frame wholesale through the stored `72,(1011,1021)*n` region), handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base/frame-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, vertex restrictions or (besides frame) the frame's own point count; native base-point modes are not modeled) → {node}",
             )
             .enabled(has_parameter)
             .interactive(|s| {
@@ -1096,8 +1096,8 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit_existing_action(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "bactiontool";
     let fields = p.as_object().ok_or_else(|| bad(cmd, "Requires an object."))?;
-    if fields.keys().any(|key| !matches!(key.as_str(), "node" | "handles" | "handle" | "base")) {
-        return Err(bad(cmd, "Saved-action edits support only node, handles/handle and base; other structural edits are not available yet."));
+    if fields.keys().any(|key| !matches!(key.as_str(), "node" | "handles" | "handle" | "base" | "frame")) {
+        return Err(bad(cmd, "Saved-action edits support only node, handles/handle, base and frame; other structural edits are not available yet."));
     }
     let node = p.get("node").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad(cmd, "`node` must be an i32 integer."))?;
     let base = p
@@ -1109,8 +1109,19 @@ fn edit_existing_action(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(cadcraft_geom::Vec3::new(number(0)?, number(1)?, if coordinates.len() == 3 { number(2)? } else { 0.0 }))
         })
         .transpose()?;
-    // A base-only request must never adopt the UI selection, including an empty one.
-    let selection = if base.is_none() || p.get("handles").is_some() || p.get("handle").is_some() {
+    let frame: Option<Vec<Vec2>> = p
+        .get("frame")
+        .map(|_| points_param(p, "frame").ok_or_else(|| bad(cmd, "`frame` must be an array of at least 2 [x,y] points.")))
+        .transpose()?;
+    if frame.as_ref().is_some_and(|f| f.len() < 2) {
+        return Err(bad(cmd, "`frame` needs at least 2 points."));
+    }
+    // A base-only or frame-only request must never adopt the UI selection, including an empty
+    // one; only an explicit `handles`/`handle`, or a request naming none of the structural
+    // fields at all (the pre-existing bare-selection-edit shape), asks for the current one.
+    let explicit_selection = p.get("handles").is_some() || p.get("handle").is_some();
+    let touches_other_fields = base.is_some() || frame.is_some();
+    let selection = if explicit_selection || !touches_other_fields {
         if p.get("handles").and_then(Value::as_array).is_some_and(|a| a.len() > 10_000) {
             return Err(bad(cmd, "Select between 1 and 10000 block entities."));
         }
@@ -1124,8 +1135,8 @@ fn edit_existing_action(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "Close and reopen the Block Editor before editing a saved graph with pending authoring."));
     }
     let block = if be.current { "*Model_Space" } else { &be.name };
-    let edited =
-        cadcraft_doc::dynblock::edited_action_fields(&st.doc, block, node, selection.as_deref(), base, &st.doc.model).map_err(|e| bad(cmd, e))?;
+    let edited = cadcraft_doc::dynblock::edited_action_fields(&st.doc, block, node, selection.as_deref(), base, frame.as_deref(), &st.doc.model)
+        .map_err(|e| bad(cmd, e))?;
     let index = st.doc.foreign.objects.iter().position(|o| o.handle == edited.handle).ok_or_else(|| bad(cmd, "Action object not found."))?;
     if st.doc.foreign.objects.get(index) != Some(&edited) {
         let foreign = std::sync::Arc::make_mut(&mut s.doc_mut()?.foreign);

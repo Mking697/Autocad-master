@@ -148,6 +148,12 @@ pub struct CanvasState {
     /// A Block Editor authored-parameter grip being dragged on the editor's own canvas (see
     /// `crate::bedit_grips`).
     pub(crate) bedit_grip_drag: Option<crate::bedit_grips::Drag>,
+    /// An "edit this saved action's selection" session started from one of its own grips (see
+    /// `crate::bedit_selection`): the action's own graph node, while it is open. The editor's
+    /// ordinary selection mechanism is reused as the picking UI; this just remembers which
+    /// action the final selection commits to and that a commit (not an ordinary pick) is
+    /// under way.
+    pub(crate) bedit_select_edit: Option<i32>,
     /// Zoom to extents once the canvas size is known (after opening a drawing).
     pub zoom_pending: bool,
     pub build_ms: f64,
@@ -1893,6 +1899,26 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     }
     if crate::bedit_grips::dragging(app) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         crate::bedit_grips::cancel(app);
+    }
+    // Right-click on a Block Editor action grip (a Stretch frame corner, a Rotate/Scale base
+    // point) starts an "edit this action's selection" session instead of the usual shortcut
+    // menu (see `crate::bedit_selection`'s own module doc comment): the editor's ordinary
+    // click-to-select mechanism picks entities to add/remove from there on; Enter commits,
+    // Escape cancels.
+    if inside
+        && pressed_secondary
+        && !crate::bedit_selection::active(app)
+        && let Some(origin) = hover_pos
+        && let Some(g) = crate::bedit_grips::at(app, &xf, Some(origin))
+        && crate::bedit_selection::editable(app, g.node)
+    {
+        crate::bedit_selection::start(app, g.node);
+    }
+    if crate::bedit_selection::active(app) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        crate::bedit_selection::finish(app);
+    }
+    if crate::bedit_selection::active(app) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        crate::bedit_selection::cancel(app);
     }
     // Press-and-drag selection window (PICKDRAG = 2; click-click still works): a drag
     // that starts while objects are being selected opens a window where the button went down,

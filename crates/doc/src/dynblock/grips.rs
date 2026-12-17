@@ -26,6 +26,10 @@ pub enum GripPart {
     End,
     /// A one-point parameter's point (a position, a visibility or lookup grip).
     At,
+    /// A saved Stretch action's own frame corner, by its index into `ActionKind::Stretch`'s
+    /// own `frame` list (authoring-canvas only, see `authoring_action_grips`'s own doc
+    /// comment — no real reference-side grip to mirror either, same as `GripPart::Base` there).
+    Frame(usize),
 }
 
 impl GripPart {
@@ -34,6 +38,7 @@ impl GripPart {
             GripPart::Base => "base",
             GripPart::End => "end",
             GripPart::At => "at",
+            GripPart::Frame(_) => "frame",
         }
     }
     pub fn from_name(s: &str) -> Option<GripPart> {
@@ -264,33 +269,52 @@ pub fn authoring_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
     out
 }
 
-/// A saved Rotate/Scale action's own fixed base/pivot point, as a draggable grip on the Block
-/// Editor canvas — the same existing-node edit `edited_action_fields` already supports via
-/// BACTIONTOOL's `{node, base}` form (Properties-palette "Base point" editing in a real Block
-/// Editor), just not yet reachable from the canvas before this. No real AutoCAD reference-side
-/// grip exists for an action's own base point to mirror (actions aren't shown as a reference's
-/// own grips at all — only parameters are; see `grips()`'s own module doc comment) — this
-/// shape is original UI, not a DXF/DWG-derived one, so no clean-room citation applies here.
-/// PolarStretch also carries a `base` but `edited_action_fields` deliberately excludes it (its
-/// own doc comment: "Base edits admit only Rotate and Scale actions"), so this mirrors that
-/// scope exactly rather than drawing a grip the backend would then refuse to move.
+/// A saved Rotate/Scale action's own fixed base/pivot point, and a saved Stretch action's own
+/// frame corners, as draggable grips on the Block Editor canvas — the same existing-node edits
+/// `edited_action_fields` already supports via BACTIONTOOL's `{node, base}`/`{node, frame}`
+/// forms (Properties-palette "Base point" editing, and a frame corner's own grip, in a real
+/// Block Editor), just not yet reachable from the canvas before this. No real AutoCAD
+/// reference-side grip exists for either an action's own base point or its own frame corner to
+/// mirror (actions aren't shown as a reference's own grips at all — only parameters are; see
+/// `grips()`'s own module doc comment) — this shape is original UI, not a DXF/DWG-derived one,
+/// so no clean-room citation applies here. PolarStretch also carries a `base` and a `frame` but
+/// `edited_action_fields` deliberately excludes both from it (its own doc comment: base edits
+/// "admit only Rotate and Scale", frame edits only Stretch), so this mirrors that scope exactly
+/// rather than drawing a grip the backend would then refuse to move.
 pub fn authoring_action_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
     let Some(m) = dynamic_block(d, block) else { return Vec::new() };
     let mut out = Vec::new();
-    for a in &m.actions {
-        let base = match &a.kind {
-            super::ActionKind::Rotate { base } | super::ActionKind::Scale { base } => *base,
+    'actions: for a in &m.actions {
+        match &a.kind {
+            super::ActionKind::Rotate { base } | super::ActionKind::Scale { base } => {
+                out.push(DynGrip {
+                    node: a.node,
+                    part: GripPart::Base,
+                    shape: GripShape::Point,
+                    at: base.xy() - shift,
+                    dir: Vec2::ZERO,
+                    property: String::new(),
+                    choices: Vec::new(),
+                });
+            }
+            super::ActionKind::Stretch { frame, .. } => {
+                for (i, p) in frame.iter().enumerate() {
+                    out.push(DynGrip {
+                        node: a.node,
+                        part: GripPart::Frame(i),
+                        shape: GripShape::Point,
+                        at: *p - shift,
+                        dir: Vec2::ZERO,
+                        property: String::new(),
+                        choices: Vec::new(),
+                    });
+                    if out.len() >= MAX_GRIPS {
+                        break 'actions;
+                    }
+                }
+            }
             _ => continue,
-        };
-        out.push(DynGrip {
-            node: a.node,
-            part: GripPart::Base,
-            shape: GripShape::Point,
-            at: base.xy() - shift,
-            dir: Vec2::ZERO,
-            property: String::new(),
-            choices: Vec::new(),
-        });
+        }
         if out.len() >= MAX_GRIPS {
             break;
         }
