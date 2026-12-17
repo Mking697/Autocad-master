@@ -1031,3 +1031,183 @@ fn dwg_rejects_unsupported_custom_objects_without_mutating_drawing() {
     assert!(error.contains("compatible raw DWG data is required"), "{error}");
     assert_eq!(write_dxf(&d), before, "DXF fallback remains lossless after rejection");
 }
+
+/// #528/FF1 limitation 1, re-verified against current source (not just docs prose): a save at a
+/// DWG version other than the one a preserved native payload was captured for must never
+/// silently produce a DWG missing those bytes. `cadcraft_dwg::native::apply_native`
+/// (`crates/dwg/src/lib.rs`) only reattaches a payload whose `version` matches the save's
+/// target, and `acadrust`'s own writer (`dwg_writer.rs`'s `validate`) then refuses to encode an
+/// `Unknown` entity/object that still has no raw DWG data for that version at all — so a save at
+/// another version is a loud, reported failure (`write_with` returns `Err`), never a silent drop.
+///
+/// Note on scope: this does not (and, without a real third-party DWG fixture, cannot honestly)
+/// prove byte-for-byte preservation with a *synthetic* payload, because `Unknown`'s raw bytes are
+/// the entity's entire merged DWG bitstream (type, common data and handle stream all in one,
+/// `dwg_stream_writers/object_writer/entities.rs`'s `EntityType::Unknown` arm skips the normal
+/// per-field encoder entirely) — a hand-written byte string is not a valid one. What this proves
+/// instead, with real `write_with`/`read` calls rather than assumptions: (1) attaching *some*
+/// native payload at the matching version never blocks the save (unlike a missing/mismatched one,
+/// `dwg_rejects_unsupported_custom_entities_without_mutating_drawing` above); (2) a payload that
+/// can't actually be decoded back (ours is arbitrary bytes, not a captured real record) is still
+/// never silently dropped on the next open — it surfaces through the same `read_notes`/skipped-
+/// records mechanism already proven non-silent for the #528/FF1 limitation 2 truncation case
+/// (`crates/dwg/src/lib.rs::native::tests::native_capture_past_the_cap_is_reported_not_silent`);
+/// (3) a version change is rejected outright rather than silently writing without the bytes, and
+/// the rejection never mutates the live, still-attached drawing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dwg_native_payload_at_the_matching_version_never_blocks_a_save_and_a_mismatch_is_rejected_not_dropped() {
+    use cadcraft_doc::NativeDwg;
+    use cadcraft_io::{SaveOptions, Version};
+
+    // A minimal drawing with exactly one unmodelled entity (no block/layout widgets to keep
+    // compatible-raw-data for too, unlike `dwg_fixture`): simpler to reason about for this test.
+    let src = dxf("0 SECTION
+         2 HEADER
+         9 $ACADVER
+         1 AC1018
+         0 ENDSEC
+         0 SECTION
+         2 CLASSES
+         0 CLASS
+         1 ACME_WIDGET
+         2 AcmeWidget
+         3 AcmeApp
+         90 1025
+         280 0
+         281 1
+         0 ENDSEC
+         0 SECTION
+         2 ENTITIES
+         0 ACME_WIDGET
+         5 50
+         330 1F
+         100 AcDbEntity
+         8 0
+         100 AcDbAcmeWidget
+         10 1
+         20 2
+         30 0
+         1 solo-widget
+         0 ENDSEC
+         0 EOF");
+    let d = read_dxf(src.as_bytes()).expect("read fixture");
+    let handle = d.model.iter().find(|e| e.kind.dxf_name() == "ACME_WIDGET").map(|e| e.handle).expect("ACME_WIDGET in model space");
+
+    let attach = |mut d: Drawing, version: &str| -> Drawing {
+        let native = NativeDwg { type_code: 500, handle_bits: 0, version: version.into(), data: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01] };
+        assert!(
+            d.model.modify(handle, |e| {
+                if let EntityKind::Unknown(u) = &mut e.kind {
+                    u.native_dwg = Some(native.clone());
+                }
+            }),
+            "the entity must exist to attach the fixture's native payload to"
+        );
+        d
+    };
+
+    // Matching version: the save is not rejected (the write-time check in `dwg_writer.rs` only
+    // requires raw data to exist and its version to match -- it does not validate the bytes'
+    // internal content, so an arbitrary payload is accepted here exactly as a real one would be).
+    let matching = attach(d.clone(), Version::R2004.code());
+    let same = SaveOptions { version: Some(Version::R2004), binary: false };
+    let bytes = cadcraft_io::write_with(&matching, "x.dwg", &same).expect("a native payload at the matching version must not block the save");
+
+    // Reopening never silently drops the attempt either way: either the payload decodes back (a
+    // real captured record would), or the reader's own failsafe path reports exactly one skipped
+    // record via `read_notes`, the same non-silent mechanism already proven for limitation 2.
+    let reopened = cadcraft_io::read(&bytes, "x.dwg").expect("reopen");
+    let kept = reopened
+        .model
+        .iter()
+        .find(|e| e.kind.dxf_name() == "ACME_WIDGET")
+        .is_some_and(|e| matches!(&e.kind, EntityKind::Unknown(u) if u.native_dwg.is_some()));
+    assert!(kept || reopened.read_notes.iter().any(|n| n.starts_with("DWG:") && n.contains("left out")), "{:?}", reopened.read_notes);
+
+    // Mismatched version: `apply_native` only reattaches a payload whose version matches the
+    // target, so the entity reaches the writer with no raw data at all, and the writer's own
+    // `validate` (`dwg_writer.rs`) then rejects the whole save -- never a silently incomplete one.
+    let mismatched = attach(d.clone(), Version::R2013.code());
+    let other = SaveOptions { version: Some(Version::R2004), binary: false };
+    let error = cadcraft_io::write_with(&mismatched, "x.dwg", &other)
+        .expect_err("a version mismatch must reject, not silently drop, the native payload")
+        .to_string();
+    assert!(error.contains("compatible raw DWG data is required"), "{error}");
+
+    // The rejection must not mutate the live drawing: the mismatched payload is still attached,
+    // so correcting the target version (or falling back to DXF) still works afterwards.
+    let still_native = mismatched
+        .model
+        .iter()
+        .find(|e| e.kind.dxf_name() == "ACME_WIDGET")
+        .is_some_and(|e| matches!(&e.kind, EntityKind::Unknown(u) if u.native_dwg.is_some()));
+    assert!(still_native, "a rejected save at another version must leave the native payload intact");
+    let retry = SaveOptions { version: Some(Version::R2013), binary: false };
+    assert!(cadcraft_io::write_with(&mismatched, "x.dwg", &retry).is_ok(), "retrying at the matching version after a rejection must still work");
+    assert!(!write_dxf(&mismatched).is_empty(), "DXF fallback remains available after a rejected DWG save");
+}
+
+/// A hostile native payload (huge handle-bit count, a negative/out-of-range type code, an empty
+/// buffer) reaching the full `cadcraft_io::write_with`/`read` path — not just the lower-level
+/// `cadcraft_dwg` API `malformed_native_payload_does_not_panic` already covers — must only ever
+/// end as an `Err` or a clean (possibly warned) success, never a panic (#528/FF1).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hostile_native_payload_through_the_full_io_path_never_panics() {
+    use cadcraft_doc::NativeDwg;
+    use cadcraft_io::{SaveOptions, Version};
+
+    let src = dxf("0 SECTION
+         2 HEADER
+         9 $ACADVER
+         1 AC1018
+         0 ENDSEC
+         0 SECTION
+         2 CLASSES
+         0 CLASS
+         1 ACME_WIDGET
+         2 AcmeWidget
+         3 AcmeApp
+         90 1025
+         280 0
+         281 1
+         0 ENDSEC
+         0 SECTION
+         2 ENTITIES
+         0 ACME_WIDGET
+         5 50
+         330 1F
+         100 AcDbEntity
+         8 0
+         100 AcDbAcmeWidget
+         10 1
+         20 2
+         30 0
+         1 solo-widget
+         0 ENDSEC
+         0 EOF");
+    let d = read_dxf(src.as_bytes()).expect("read fixture");
+    let handle = d.model.iter().find(|e| e.kind.dxf_name() == "ACME_WIDGET").map(|e| e.handle).expect("ACME_WIDGET in model space");
+    let opts = SaveOptions { version: Some(Version::R2004), binary: false };
+
+    let hostile = [
+        NativeDwg { type_code: -1, handle_bits: i64::MAX, version: Version::R2004.code().into(), data: vec![0xFF; 64] },
+        NativeDwg { type_code: i16::MIN, handle_bits: i64::MIN, version: Version::R2004.code().into(), data: Vec::new() },
+        NativeDwg { type_code: 0, handle_bits: 0, version: String::new(), data: vec![0; 4096] },
+    ];
+    for native in hostile {
+        let mut d = d.clone();
+        assert!(d.model.modify(handle, |e| {
+            if let EntityKind::Unknown(u) = &mut e.kind {
+                u.native_dwg = Some(native.clone());
+            }
+        }));
+        // Whether this ends up as a clean error or a successful (possibly reopen-warned) write
+        // is secondary; reaching this line at all, for every hostile shape, proves none escaped
+        // as a panic rather than a reported `Err`.
+        if let Ok(bytes) = cadcraft_io::write_with(&d, "x.dwg", &opts) {
+            let _ = cadcraft_io::read(&bytes, "x.dwg");
+        }
+    }
+}
