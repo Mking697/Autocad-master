@@ -1097,3 +1097,366 @@ fn polar_programmatic_json_defaults_type_and_round_trips() {
     s.execute("bclose", &json!({})).unwrap();
     assert_polar_saved(s.doc().unwrap());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Point canvas placement (`bparameter.point`, `PointParameterM`), paired with BACTIONTOOL's
+// already-interactive Move selection (`SelectOnlyActionM::new("move")`). A single click, unlike
+// every two-point parameter above — closes the "no toolbar/menu entry, JSON-only" gap for
+// `docs/gaps.md`'s F3 row: `bparameter` only ever defaulted to Linear, so Point/Flip/BasePoint had
+// no command (and so no menu item, no interactive canvas placement) of their own until this slice.
+// ---------------------------------------------------------------------------------------------
+
+/// Two lines: an unselected leaf (0,0)-(2,0) and a mover line (2,0)-(2,1) that a Move action will
+/// later pick, inside a fresh block whose reference sits away from the origin. Mirrors
+/// `xy_editor`'s own fixture.
+fn point_editor() -> Session {
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    let b = s.execute("line", &json!({"points": [[2, 0], [2, 1]]})).unwrap();
+    s.execute("block", &json!({"name": "POINTMOVE", "base": [0, 0], "handles": [a["handles"][0], b["handles"][0]], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "POINTMOVE", "at": [100, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "POINTMOVE"})).unwrap();
+    s
+}
+
+fn point_mover(s: &Session) -> Handle {
+    s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).unwrap().handle
+}
+
+fn assert_point_saved(d: &Drawing) {
+    let block = dynblock::dynamic_block(d, "POINTMOVE").expect("saved dynamic parameter");
+    assert_eq!(block.parameters.len(), 1);
+    assert_eq!(block.actions.len(), 1);
+    let ParameterKind::Point { at, label, description } = &block.parameters[0].kind else {
+        panic!("expected Point");
+    };
+    assert_eq!((at.x, at.y), (3.0, 4.0));
+    assert_eq!(label, "Position1");
+    assert_eq!(description, "");
+    assert!(matches!(block.actions[0].kind, dynblock::ActionKind::Move { .. }));
+    assert_eq!(block.actions[0].selection.len(), 1);
+}
+
+#[test]
+fn point_menu_start_single_point_and_saved_parameter_use_json_defaults() {
+    let mut s = point_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.point").unwrap();
+    let first = s.current_prompt().expect("point prompt");
+    assert!(first.accept.point && first.accept.enter);
+    assert_eq!(first.base, None);
+    assert_eq!(first.message, "Specify parameter location");
+    assert!(s.preview(Vec2::new(1.0, 1.0)).is_empty());
+    assert_unchanged(&s, &before, &authoring);
+    s.input(Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "placement is pending until BSAVE");
+    let be = s.state().unwrap().block_edit.as_ref().unwrap().clone();
+    assert!(matches!(be.pending_param, Some(cadcraft_engine::blockedit::PendingParam::Point(_))));
+}
+
+/// The full arc: canvas-placed Point parameter paired with BACTIONTOOL's already-interactive Move
+/// selection, a real BSAVE/BCLOSE, a real `cadcraft_io::write_dxf`/`read_dxf` byte round trip, and
+/// a real grip drag on the reopened reference proving the selected mover line actually moves
+/// while the leaf line does not.
+#[test]
+fn point_canvas_placement_pairs_with_interactive_move_round_trips_and_drags_real_geometry() {
+    let mut s = point_editor();
+    s.start("bparameter.point").unwrap();
+    s.input(Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.running.is_none());
+
+    s.set_selection(Vec::new());
+    s.cmdline("BACTIONTOOL").expect("interactive select-only Move action tool starts");
+    assert!(s.current_prompt().unwrap().accept.select);
+    let mover = point_mover(&s);
+    s.cmdline("W 1.5,-0.5 2.5,1.5").unwrap();
+    assert_eq!(s.selection(), vec![mover]);
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none(), "Enter after a nonempty pick finishes at once (no frame stage)");
+    let be = s.state().unwrap().block_edit.clone().unwrap();
+    assert!(matches!(be.pending_action, Some(cadcraft_engine::blockedit::PendingAction::Move(_))));
+
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_point_saved(s.doc().unwrap());
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert_point_saved(&reopened);
+
+    // The Point parameter's own position grip (at (3,4)) dragged to local (5,9): the selected
+    // mover line (2,0)-(2,1) shifts by the resulting (2,5) delta; the leaf line stays put.
+    let reference = reopened.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    let grips = dynblock::grips(&reopened, reference);
+    let end_grip = grips.iter().find(|g| g.part == GripPart::At).expect("the position grip is shown");
+    dynblock::drag_grip(&mut reopened, reference, end_grip.node, end_grip.part, Vec2::new(105.0, 9.0)).unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("reference") };
+    let lines: Vec<_> = reopened
+        .block(&ins.block)
+        .unwrap()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some((l.a.x, l.a.y, l.b.x, l.b.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.contains(&(0.0, 0.0, 2.0, 0.0)), "unselected leaf line stays still: {lines:?}");
+    assert!(lines.contains(&(4.0, 5.0, 4.0, 6.0)), "selected mover line moves by the grip's drag delta: {lines:?}");
+}
+
+#[test]
+fn point_escape_and_enter_preserve_existing_parameter_and_action() {
+    for escape in [false, true] {
+        let mut s = point_editor();
+        s.execute("bparameter", &json!({"type": "point", "at": [3, 4], "label": "Kept"})).unwrap();
+        let handle = point_mover(&s).hex();
+        s.execute("bactiontool", &json!({"handles": [handle]})).unwrap();
+        let before = s.state().unwrap().doc.clone();
+        let authoring = pending(&s);
+        s.start("bparameter.point").unwrap();
+        assert_unchanged(&s, &before, &authoring);
+        if escape {
+            s.cancel();
+        } else {
+            s.cmdline("").unwrap();
+        }
+        assert!(s.running.is_none());
+        assert_unchanged(&s, &before, &authoring);
+    }
+}
+
+#[test]
+fn point_outside_bedit_refuses_interactive_and_json_without_mutation() {
+    let mut s = Session::new();
+    let before = s.state().unwrap().doc.clone();
+    for result in [s.start("bparameter.point"), s.cmdline("BPARAMETER.POINT")] {
+        assert!(matches!(result, Err(EngineError::Disabled(..))), "{result:?}");
+    }
+    assert!(matches!(s.execute("bparameter.point", &json!({"at": [3, 4]})), Err(EngineError::Disabled(..))));
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+#[test]
+fn point_programmatic_json_defaults_type_and_round_trips() {
+    let mut s = point_editor();
+    assert_eq!(s.execute("bparameter.point", &json!({"at": [3, 4]})).unwrap(), json!({"node": 1}));
+    assert!(s.running.is_none());
+    let handle = point_mover(&s).hex();
+    s.execute("bactiontool", &json!({"handles": [handle]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_point_saved(s.doc().unwrap());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flip canvas placement (`bparameter.flip`, `FlipParameterM`), paired with BACTIONTOOL's
+// already-interactive Flip selection (`SelectOnlyActionM::new("flip")`).
+// ---------------------------------------------------------------------------------------------
+
+/// Two lines: an unselected leaf (0,0)-(2,0) and a mirror-candidate line (2,0)-(2,1), inside a
+/// fresh block whose reference sits away from the origin. Mirrors `xy_editor`'s own fixture.
+fn flip_editor() -> Session {
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    let b = s.execute("line", &json!({"points": [[2, 0], [2, 1]]})).unwrap();
+    s.execute("block", &json!({"name": "FLIPIT", "base": [0, 0], "handles": [a["handles"][0], b["handles"][0]], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "FLIPIT", "at": [100, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "FLIPIT"})).unwrap();
+    s
+}
+
+fn flip_mover(s: &Session) -> Handle {
+    s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).unwrap().handle
+}
+
+fn assert_flip_saved(d: &Drawing) {
+    let block = dynblock::dynamic_block(d, "FLIPIT").expect("saved dynamic parameter");
+    assert_eq!(block.parameters.len(), 1);
+    assert_eq!(block.actions.len(), 1);
+    let ParameterKind::Flip { base, end, label, base_state_label, flipped_state_label, .. } = &block.parameters[0].kind else {
+        panic!("expected Flip");
+    };
+    assert_eq!((base.x, base.y, end.x, end.y), (0.0, 0.0, 0.0, 1.0));
+    assert_eq!(label, "Flip1");
+    assert_eq!(base_state_label, "Not flipped");
+    assert_eq!(flipped_state_label, "Flipped");
+    assert!(matches!(block.actions[0].kind, dynblock::ActionKind::Flip));
+    assert_eq!(block.actions[0].selection.len(), 1);
+}
+
+#[test]
+fn flip_menu_start_two_points_preview_and_saved_parameter_use_json_defaults() {
+    let mut s = flip_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.flip").unwrap();
+    let first = s.current_prompt().expect("first point prompt");
+    assert!(first.accept.point && first.accept.enter);
+    assert_eq!(first.base, None);
+    assert_eq!(first.message, "Specify base point of Flip parameter");
+    assert!(s.preview(Vec2::new(3.0, 4.0)).is_empty());
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    let second = s.current_prompt().expect("second point prompt");
+    assert!(second.accept.point && second.accept.enter);
+    assert_eq!(second.base, Some(Vec2::ZERO));
+    assert_eq!(second.message, "Specify endpoint of Flip parameter");
+    for cursor in [Vec2::new(0.0, 1.0), Vec2::new(0.0, 2.0)] {
+        let preview = s.preview(cursor);
+        assert_eq!(preview.len(), 1);
+        let EntityKind::Line(line) = &preview[0].kind else { panic!("expected rubber band") };
+        assert_eq!(line.a.xy(), Vec2::ZERO);
+        assert_eq!(line.b.xy(), cursor);
+        assert_unchanged(&s, &before, &authoring);
+    }
+    s.input(Input::Point(Vec2::new(0.0, 1.0))).unwrap();
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "placement is pending until BSAVE");
+    let be = s.state().unwrap().block_edit.as_ref().unwrap().clone();
+    assert!(matches!(be.pending_param, Some(cadcraft_engine::blockedit::PendingParam::Flip(_))));
+}
+
+/// The full arc: canvas-placed Flip parameter paired with BACTIONTOOL's already-interactive Flip
+/// selection, a real BSAVE/BCLOSE, a real DXF byte round trip, and a real grip-driven state flip
+/// on the reopened reference proving the selected line actually mirrors about the reflection
+/// line while the leaf line does not.
+#[test]
+fn flip_canvas_placement_pairs_with_interactive_flip_round_trips_and_mirrors_real_geometry() {
+    let mut s = flip_editor();
+    s.start("bparameter.flip").unwrap();
+    s.input(Input::Point(Vec2::ZERO)).unwrap();
+    s.input(Input::Point(Vec2::new(0.0, 1.0))).unwrap();
+    assert!(s.running.is_none());
+
+    s.set_selection(Vec::new());
+    s.cmdline("BACTIONTOOL").expect("interactive select-only Flip action tool starts");
+    assert!(s.current_prompt().unwrap().accept.select);
+    let mover = flip_mover(&s);
+    s.cmdline("W 1.5,-0.5 2.5,1.5").unwrap();
+    assert_eq!(s.selection(), vec![mover]);
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none(), "Enter after a nonempty pick finishes at once (no frame stage)");
+    let be = s.state().unwrap().block_edit.clone().unwrap();
+    assert!(matches!(be.pending_action, Some(cadcraft_engine::blockedit::PendingAction::Flip(_))));
+
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_flip_saved(s.doc().unwrap());
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert_flip_saved(&reopened);
+
+    // Setting the Flip1 property to "Flipped" mirrors the selected line about the x axis
+    // (reflection line (0,0)-(0,1)): (2,0)-(2,1) becomes (-2,0)-(-2,1); the leaf line stays put.
+    let reference = reopened.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    dynblock::set_property(&mut reopened, reference, "Flip1", "Flipped").unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("reference") };
+    let lines: Vec<_> = reopened
+        .block(&ins.block)
+        .unwrap()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Line(l) => Some((l.a.x, l.a.y, l.b.x, l.b.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.contains(&(0.0, 0.0, 2.0, 0.0)), "unselected leaf line stays still: {lines:?}");
+    assert!(
+        lines.iter().any(|&(ax, ay, bx, by)| (ax + 2.0).abs() < 1e-9 && ay.abs() < 1e-9 && (bx + 2.0).abs() < 1e-9 && (by - 1.0).abs() < 1e-9),
+        "selected line mirrors about the reflection line: {lines:?}"
+    );
+}
+
+#[test]
+fn flip_outside_bedit_refuses_interactive_and_json_without_mutation() {
+    let mut s = Session::new();
+    let before = s.state().unwrap().doc.clone();
+    for result in [s.start("bparameter.flip"), s.cmdline("BPARAMETER.FLIP")] {
+        assert!(matches!(result, Err(EngineError::Disabled(..))), "{result:?}");
+    }
+    assert!(matches!(s.execute("bparameter.flip", &json!({"base": [0, 0], "end": [0, 1]})), Err(EngineError::Disabled(..))));
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+#[test]
+fn flip_programmatic_json_defaults_type_and_round_trips() {
+    let mut s = flip_editor();
+    assert_eq!(s.execute("bparameter.flip", &json!({"base": [0, 0], "end": [0, 1]})).unwrap(), json!({"node": 1}));
+    assert!(s.running.is_none());
+    let handle = flip_mover(&s).hex();
+    s.execute("bactiontool", &json!({"handles": [handle]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_flip_saved(s.doc().unwrap());
+}
+
+// ---------------------------------------------------------------------------------------------
+// BasePoint canvas placement (`bparameter.basepoint`, `BasePointParameterM`): pairs with no
+// action, mirroring Alignment/Visibility's own "parameter alone, no BACTIONTOOL" pattern.
+// ---------------------------------------------------------------------------------------------
+
+fn basepoint_editor() -> Session {
+    let mut s = Session::new();
+    let line = s.execute("line", &json!({"points": [[0, 0], [8, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "BASEIT", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("bedit", &json!({"name": "BASEIT"})).unwrap();
+    s
+}
+
+fn assert_basepoint_saved(d: &Drawing) {
+    let block = dynblock::dynamic_block(d, "BASEIT").expect("saved dynamic parameter");
+    assert_eq!(block.parameters.len(), 1);
+    assert!(block.actions.is_empty());
+    let ParameterKind::BasePoint { at } = &block.parameters[0].kind else {
+        panic!("expected BasePoint");
+    };
+    assert_eq!((at.x, at.y), (3.0, 4.0));
+}
+
+#[test]
+fn basepoint_menu_start_single_point_and_saved_parameter() {
+    let mut s = basepoint_editor();
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.basepoint").unwrap();
+    let first = s.current_prompt().expect("point prompt");
+    assert!(first.accept.point && first.accept.enter);
+    assert_eq!(first.message, "Specify parameter location");
+    assert_unchanged(&s, &before, &authoring);
+    s.input(Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "placement is pending until BSAVE");
+    let be = s.state().unwrap().block_edit.as_ref().unwrap().clone();
+    assert!(matches!(be.pending_param, Some(cadcraft_engine::blockedit::PendingParam::BasePoint(_))));
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_basepoint_saved(s.doc().unwrap());
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    assert_basepoint_saved(&cadcraft_io::read_dxf(bytes.as_bytes()).unwrap());
+}
+
+#[test]
+fn basepoint_outside_bedit_refuses_interactive_and_json_without_mutation() {
+    let mut s = Session::new();
+    let before = s.state().unwrap().doc.clone();
+    for result in [s.start("bparameter.basepoint"), s.cmdline("BPARAMETER.BASEPOINT")] {
+        assert!(matches!(result, Err(EngineError::Disabled(..))), "{result:?}");
+    }
+    assert!(matches!(s.execute("bparameter.basepoint", &json!({"at": [3, 4]})), Err(EngineError::Disabled(..))));
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+#[test]
+fn basepoint_programmatic_json_defaults_type_and_round_trips() {
+    let mut s = basepoint_editor();
+    assert_eq!(s.execute("bparameter.basepoint", &json!({"at": [3, 4]})).unwrap(), json!({"node": 1}));
+    assert!(s.running.is_none());
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_basepoint_saved(s.doc().unwrap());
+}

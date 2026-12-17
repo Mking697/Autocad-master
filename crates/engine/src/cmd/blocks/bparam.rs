@@ -73,6 +73,27 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(AlignmentParameterM::default()))),
+        CommandSpec::new("bparameter.point", "Point", run_bparameter_point)
+            .menu(&["Tools", "Block Editor", "Parameter", "Point"])
+            .params(
+                "{at: [x,y], label? (default \"Position1\"), description?} — same shape as BPARAMETER's type:\"point\" (`type` defaults to \"point\" here); existing-node edits: see BPARAMETER",
+            )
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(PointParameterM))),
+        CommandSpec::new("bparameter.flip", "Flip", run_bparameter_flip)
+            .menu(&["Tools", "Block Editor", "Parameter", "Flip"])
+            .params(
+                "{base: [x,y], end: [x,y] (the reflection line), label? (default \"Flip1\"), description?, baseStateLabel? (default \"Not flipped\"), flippedStateLabel? (default \"Flipped\")} — same shape as BPARAMETER's type:\"flip\" (`type` defaults to \"flip\" here); existing-node edits: see BPARAMETER",
+            )
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(FlipParameterM::default()))),
+        CommandSpec::new("bparameter.basepoint", "Base Point", run_bparameter_basepoint)
+            .menu(&["Tools", "Block Editor", "Parameter", "Base Point"])
+            .params(
+                "{at: [x,y]} — same shape as BPARAMETER's type:\"basepoint\" (`type` defaults to \"basepoint\" here); moves the block's own base point; pairs with no action",
+            )
+            .enabled(editing)
+            .interactive(|_| Ok(Box::new(BasePointParameterM))),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -359,6 +380,118 @@ impl Interactive for AlignmentParameterM {
         match self.base {
             Some(base) if cursor.is_finite() => vec![crate::cmd::helpers::line(base, cursor)],
             _ => Vec::new(),
+        }
+    }
+}
+
+/// Pick state stays local: neither pending authoring nor drawing changes before completion.
+/// A single click places the point — unlike the two-point parameters above, Point has no
+/// direction/extent of its own (see [`cadcraft_doc::dynblock::PointParam`]'s own doc comment).
+#[derive(Default)]
+struct PointParameterM;
+
+impl Interactive for PointParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        Prompt::new("Specify parameter location", Accept::POINT)
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                run_bparameter(s, &json!({"type": "point", "at": [point.x, point.y]}))?;
+                Ok(Step::Done)
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+}
+
+/// Pick state stays local: neither pending authoring nor drawing changes before completion.
+/// Base and end point define the reflection line, mirroring [`AlignmentParameterM`]'s own
+/// two-point shape exactly.
+#[derive(Default)]
+struct FlipParameterM {
+    base: Option<Vec2>,
+}
+
+impl Interactive for FlipParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        match self.base {
+            None => Prompt::new("Specify base point of Flip parameter", Accept::POINT),
+            Some(base) => Prompt::new("Specify endpoint of Flip parameter", Accept::POINT).base(base),
+        }
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                match self.base {
+                    None => {
+                        self.base = Some(point);
+                        Ok(Step::Continue)
+                    }
+                    Some(base) => {
+                        // Use the JSON run's validation and defaults, including same-point
+                        // rejection. An error keeps the endpoint prompt available for retry.
+                        run_bparameter(s, &json!({"type": "flip", "base": [base.x, base.y], "end": [point.x, point.y]}))?;
+                        Ok(Step::Done)
+                    }
+                }
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+
+    fn preview(&self, _s: &Session, cursor: Vec2) -> Vec<EntityKind> {
+        match self.base {
+            Some(base) if cursor.is_finite() => vec![crate::cmd::helpers::line(base, cursor)],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Pick state stays local: neither pending authoring nor drawing changes before completion. A
+/// single click places the block's own base point, mirroring [`PointParameterM`]'s single-click
+/// shape (see [`cadcraft_doc::dynblock::BasePointParam`]'s own doc comment).
+#[derive(Default)]
+struct BasePointParameterM;
+
+impl Interactive for BasePointParameterM {
+    fn name(&self) -> &'static str {
+        "BPARAMETER"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        Prompt::new("Specify parameter location", Accept::POINT)
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bparameter", "Requires a finite point."));
+                }
+                run_bparameter(s, &json!({"type": "basepoint", "at": [point.x, point.y]}))?;
+                Ok(Step::Done)
+            }
+            _ => Err(bad("bparameter", "Requires a point.")),
         }
     }
 }
@@ -706,6 +839,49 @@ fn run_bparameter_alignment(s: &mut Session, p: &Value) -> Result<Value> {
     let mut merged = p.clone();
     if let Value::Object(map) = &mut merged {
         map.insert("type".to_string(), Value::String("alignment".to_string()));
+    }
+    run_bparameter(s, &merged)
+}
+
+/// BPARAMETER's Point menu/toolbar entry: shares BPARAMETER's own JSON form and node-edit path,
+/// defaulting `type` to "point" when a bare JSON call to this id omits it (the dedicated
+/// interactive factory above always supplies it explicitly).
+fn run_bparameter_point(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("type").is_some() || p.get("node").is_some() {
+        return run_bparameter(s, p);
+    }
+    let mut merged = p.clone();
+    if let Value::Object(map) = &mut merged {
+        map.insert("type".to_string(), Value::String("point".to_string()));
+    }
+    run_bparameter(s, &merged)
+}
+
+/// BPARAMETER's Flip menu/toolbar entry: shares BPARAMETER's own JSON form and node-edit path,
+/// defaulting `type` to "flip" when a bare JSON call to this id omits it (the dedicated
+/// interactive factory above always supplies it explicitly).
+fn run_bparameter_flip(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("type").is_some() || p.get("node").is_some() {
+        return run_bparameter(s, p);
+    }
+    let mut merged = p.clone();
+    if let Value::Object(map) = &mut merged {
+        map.insert("type".to_string(), Value::String("flip".to_string()));
+    }
+    run_bparameter(s, &merged)
+}
+
+/// BPARAMETER's Base Point menu/toolbar entry: shares BPARAMETER's own JSON form, defaulting
+/// `type` to "basepoint" when a bare JSON call to this id omits it (the dedicated interactive
+/// factory above always supplies it explicitly). BasePoint has no `node`-edit path of its own
+/// yet, matching Alignment's own node-edit note above.
+fn run_bparameter_basepoint(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("type").is_some() || p.get("node").is_some() {
+        return run_bparameter(s, p);
+    }
+    let mut merged = p.clone();
+    if let Value::Object(map) = &mut merged {
+        map.insert("type".to_string(), Value::String("basepoint".to_string()));
     }
     run_bparameter(s, &merged)
 }
