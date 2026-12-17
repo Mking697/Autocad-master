@@ -1064,7 +1064,13 @@ fn page_setup(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action 
             let rows = PageRows { areas: &["layout"], scale: true, center: true };
             egui::Grid::new("pagesetup_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(right, |ui| {
                 if let Some((k, v)) = page_rows(ui, egui::Id::unique(("pagesetup", name)), page, &rows, &choices, None) {
-                    action = Some(("pagesetup", json!({ "layout": name, k: v })));
+                    let mut params = json!({ "layout": name });
+                    if let Some(obj) = params.as_object_mut() {
+                        for (pk, pv) in page_change_entries(k, &v) {
+                            obj.insert(pk.to_string(), pv);
+                        }
+                    }
+                    action = Some(("pagesetup", params));
                 }
             });
             let (w, h) = if page.landscape { (page.height_mm, page.width_mm) } else { (page.width_mm, page.height_mm) };
@@ -1216,9 +1222,26 @@ fn page_rows(
                     change = Some(("paper", json!(p.name)));
                 }
             }
+            let is_custom = cadcraft_render::paper_size(&page.paper).is_none();
+            if ui.selectable_label(is_custom, "Custom").on_hover_text("Type a width and height below").clicked() && !is_custom {
+                change = Some(("customSize", json!({ "width": page.width_mm, "height": page.height_mm })));
+            }
         }
     });
     ui.end_row();
+    // A custom size (no device) types its own width/height; PAGESETUP's `width`/`height` already
+    // took this directly, but no dialog offered it (same gap class as Display plot styles).
+    if device.is_none() && cadcraft_render::paper_size(&page.paper).is_none() {
+        for (i, label) in [(0, "Custom width (mm)"), (1, "Custom height (mm)")] {
+            let field_label = ui.label(label);
+            let current = if i == 0 { page.width_mm } else { page.height_mm };
+            if let Some(v) = num_field(ui, salt.with(("custom_size", i)), current, Some(field_label.id)).filter(|v| v.is_finite() && *v > 0.0) {
+                let (w, h) = if i == 0 { (v, page.height_mm) } else { (page.width_mm, v) };
+                change = Some(("customSize", json!({ "width": w, "height": h })));
+            }
+            ui.end_row();
+        }
+    }
     ui.label("Orientation");
     ui.horizontal(|ui| {
         if ui.radio(!page.landscape, "Portrait").clicked() && page.landscape {
@@ -1343,6 +1366,18 @@ fn page_rows(
     change
 }
 
+/// A [`page_rows`] change as the real `pagesetup` parameter(s) it sets: a custom-size change
+/// (`"customSize"`, a dialog-only key) becomes the two parameters PAGESETUP actually takes,
+/// `width` and `height`, together; every other change is already a real parameter name.
+fn page_change_entries(key: &'static str, v: &Value) -> Vec<(&'static str, Value)> {
+    match key {
+        "customSize" => {
+            vec![("width", v.get("width").cloned().unwrap_or(json!(210.0))), ("height", v.get("height").cloned().unwrap_or(json!(297.0)))]
+        }
+        _ => vec![(key, v.clone())],
+    }
+}
+
 /// Apply a [`page_rows`] change to a page setup held by a dialog.
 /// Device and paper changes follow PAGESETUP's rules (`plotters::page_device`): a device brings
 /// its papers, orientation and printable areas.
@@ -1365,6 +1400,15 @@ fn apply_page_change(page: &mut cadcraft_doc::PageSetup, key: &str, v: &Value) {
         "plotStyleTable" => page.plot_style_table = v.as_str().unwrap_or_default().chars().take(260).collect(),
         "plotArea" => page.plot_area = v.as_str().unwrap_or("extents").into(),
         "scale" => page.scale = v.as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(page.scale),
+        "customSize" => {
+            // Mirrors PAGESETUP's own custom-size normalization (`cmd/layout.rs::run_pagesetup`):
+            // width/height are kept portrait (width <= height); `landscape` rotates it for display.
+            let w = v.get("width").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(page.width_mm);
+            let h = v.get("height").and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).unwrap_or(page.height_mm);
+            page.paper = format!("User ({:.2} x {:.2} MM)", w.min(h), w.max(h));
+            page.width_mm = w.min(h);
+            page.height_mm = w.max(h);
+        }
         _ => {
             let b = v.as_bool().unwrap_or_default();
             match key {
@@ -1596,18 +1640,25 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         ui.horizontal(|ui| {
             if !model && ui.button("Apply to Layout").on_hover_text("Save these settings in the layout's page setup").clicked() {
                 let page = &st.page;
-                action = Some((
-                    "pagesetup",
-                    json!({
-                        "layout": st.target,
-                        "paper": page.paper,
-                        "landscape": page.landscape,
-                        "scaleToFit": page.scale_to_fit,
-                        "lineweights": page.lineweights,
-                        "plotTransparency": page.plot_transparency,
-                        "displayPlotStyles": page.show_plot_styles,
-                    }),
-                ));
+                let mut fields = json!({
+                    "layout": st.target,
+                    "landscape": page.landscape,
+                    "scaleToFit": page.scale_to_fit,
+                    "lineweights": page.lineweights,
+                    "plotTransparency": page.plot_transparency,
+                    "displayPlotStyles": page.show_plot_styles,
+                });
+                if let Some(obj) = fields.as_object_mut() {
+                    // A custom (device-less) size isn't a known paper name PAGESETUP can look
+                    // up; send the width/height it actually took instead (`run_pagesetup`).
+                    if cadcraft_render::paper_size(&page.paper).is_some() {
+                        obj.insert("paper".into(), json!(page.paper));
+                    } else {
+                        obj.insert("width".into(), json!(page.width_mm));
+                        obj.insert("height".into(), json!(page.height_mm));
+                    }
+                }
+                action = Some(("pagesetup", fields));
             }
             preview = ui.button("Preview").on_hover_text("The sheet as these settings plot it").clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2082,6 +2133,42 @@ mod plot_dialog_tests {
         // Turning it off again through the dialog's own state also round-trips.
         apply_page_change(&mut st.page, "displayPlotStyles", &json!(false));
         assert!(!st.page.show_plot_styles);
+    }
+
+    #[test]
+    fn custom_paper_size_reaches_page_setup_and_the_shared_page_rows() {
+        // F14 (2026-12-17 audit): PAGESETUP's own `width`/`height` (mm, device-less custom size)
+        // were never reachable from either dialog sharing `page_rows` — only the standard paper
+        // list and a device's own papers were offered, so a non-standard sheet size had no UI at
+        // all. Prove the dialog's "Custom" size plumbing (the `customSize` dialog-only key) reaches
+        // a real `pagesetup` call with `width`/`height`, and that `plot`'s own params follow it.
+        let mut st = state("Model");
+        apply_page_change(&mut st.page, "device", &json!("None"));
+        apply_page_change(&mut st.page, "customSize", &json!({ "width": 500.0, "height": 300.0 }));
+        assert_eq!((st.page.width_mm, st.page.height_mm), (300.0, 500.0), "kept portrait: width <= height, like PAGESETUP itself");
+        assert_eq!(st.page.paper, "User (300.00 x 500.00 MM)");
+
+        // page_change_entries turns the dialog-only key into PAGESETUP's real parameters.
+        assert_eq!(
+            page_change_entries("customSize", &json!({ "width": 500.0, "height": 300.0 })),
+            vec![("width", json!(500.0)), ("height", json!(300.0))]
+        );
+        assert_eq!(page_change_entries("landscape", &json!(true)), vec![("landscape", json!(true))], "other keys pass through unchanged");
+
+        let mut s = Session::new();
+        s.execute("pagesetup", &json!({ "layout": "Layout1", "width": 500.0, "height": 300.0 })).unwrap();
+        let page = plot_page(s.doc().unwrap(), "Layout1");
+        assert_eq!((page.width_mm, page.height_mm), (300.0, 500.0), "PAGESETUP's own width/height round-trip into the layout");
+        assert!(page.paper.starts_with("User ("));
+
+        // A custom size isn't a standard paper name PLOT can look up: `plot_params` sends
+        // width/height instead of `paper` for it (same rule `plot_params`'s no-device branch
+        // already used for a standard size vs. a custom one).
+        st.target = "Layout1".into();
+        st.page = page;
+        let params = plot_params(&st, None);
+        assert_eq!(params.get("paper"), None, "a custom size has no standard paper name to send");
+        assert_eq!((params["width"].as_f64(), params["height"].as_f64()), (Some(300.0), Some(500.0)));
     }
 
     #[test]

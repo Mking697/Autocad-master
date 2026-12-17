@@ -117,7 +117,12 @@ Reading fixes hostile values:
 - A named table gets unique style names (at most 1024), with `Normal` first.
 - Files over 4 MB are refused.
 
-Binary `.ctb`/`.stb` files are not read. We haven't found a public specification of that format.
+Binary `.ctb`/`.stb` files can now be read AND written (`crates/doc/src/ctb.rs`, a thin adapter
+over the vendored `acadrust` crate's own CTB/STB codec, MPL-2.0, used unmodified; never the GPL'd
+`ctbtool`), landed 2026-11-28 — this row was stale, re-checked 2026-12-17. One real limitation:
+`acadrust`'s own writer can't serialize a named (`.stb`) table (it always writes the
+colour-dependent shape regardless of `is_stb`), so writing one is refused with a clear error
+rather than silently producing a wrong file; reading an existing `.stb` still works.
 
 ## In DXF files
 
