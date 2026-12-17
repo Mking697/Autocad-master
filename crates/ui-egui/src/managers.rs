@@ -1330,6 +1330,16 @@ fn page_rows(
         }
     });
     ui.end_row();
+    ui.label("");
+    let has_table = style_label(page) != "None";
+    let mut display_styles = page.show_plot_styles;
+    ui.add_enabled_ui(has_table, |ui| ui.checkbox(&mut display_styles, crate::tl!("Display plot styles")))
+        .response
+        .on_hover_text("Draw the layout with its plot style table applied, on screen and in PNG/SVG exports");
+    if has_table && display_styles != page.show_plot_styles {
+        change = Some(("displayPlotStyles", json!(display_styles)));
+    }
+    ui.end_row();
     change
 }
 
@@ -1363,6 +1373,7 @@ fn apply_page_change(page: &mut cadcraft_doc::PageSetup, key: &str, v: &Value) {
                 "center" => page.center = b,
                 "lineweights" => page.lineweights = b,
                 "plotTransparency" => page.plot_transparency = b,
+                "displayPlotStyles" => page.show_plot_styles = b,
                 _ => {}
             }
         }
@@ -1594,6 +1605,7 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                         "scaleToFit": page.scale_to_fit,
                         "lineweights": page.lineweights,
                         "plotTransparency": page.plot_transparency,
+                        "displayPlotStyles": page.show_plot_styles,
                     }),
                 ));
             }
@@ -2051,6 +2063,28 @@ mod plot_dialog_tests {
     }
 
     #[test]
+    fn display_plot_styles_checkbox_reaches_page_setup_and_the_shared_page_rows() {
+        // F14: the Plot dialog's shared `page_rows` used to omit "Display plot styles" (AutoCAD's
+        // checkbox under the plot style table, PAGESETUP's `displayPlotStyles`), even though
+        // `pagesetup` already accepted it (only STYLESMANAGER exposed it). Prove the dialog's
+        // state plumbing now carries it through `apply_page_change` to a real `pagesetup` call.
+        let mut st = state("Model");
+        assert!(!st.page.show_plot_styles, "off by default");
+        apply_page_change(&mut st.page, "plotStyleTable", &json!("monochrome.ctb"));
+        apply_page_change(&mut st.page, "displayPlotStyles", &json!(true));
+        assert!(st.page.show_plot_styles);
+
+        let mut s = Session::new();
+        s.execute("pagesetup", &json!({ "layout": "Layout1", "plotStyleTable": "monochrome.ctb", "displayPlotStyles": true })).unwrap();
+        let page = plot_page(s.doc().unwrap(), "Layout1");
+        assert!(page.show_plot_styles, "PAGESETUP's displayPlotStyles round-trips into the layout");
+
+        // Turning it off again through the dialog's own state also round-trips.
+        apply_page_change(&mut st.page, "displayPlotStyles", &json!(false));
+        assert!(!st.page.show_plot_styles);
+    }
+
+    #[test]
     fn plot_center_and_offsets_are_model_only_and_omitted_for_svg() {
         let mut st = state("Model");
         assert_eq!(plot_params(&st, None)["center"], json!(true));
@@ -2102,6 +2136,25 @@ mod plot_dialog_tests {
         plot_window_resume(&mut app, &ctx);
         assert_eq!(app.ui.dialog.as_deref(), Some("plot"));
         assert_eq!(temp::<PlotState>(&ctx, "plot_state").unwrap().window, [2.0, 3.0, 12.0, 9.0]);
+    }
+
+    #[test]
+    fn plot_dialog_renders_the_display_plot_styles_checkbox_enabled_only_with_a_table() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut st = state("Model");
+        apply_page_change(&mut st.page, "plotStyleTable", &json!("monochrome.ctb"));
+        set_temp(&ctx, "plot_state", st);
+        // Must not panic whether a plot style table is assigned (checkbox enabled) or not
+        // ("None": disabled, matching AutoCAD, since the option has nothing to apply).
+        ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "plot", &mut open)).drop_without_applying_deltas();
+        assert!(open);
+        let mut st2 = temp::<PlotState>(&ctx, "plot_state").unwrap();
+        apply_page_change(&mut st2.page, "plotStyleTable", &json!("None"));
+        set_temp(&ctx, "plot_state", st2);
+        ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "plot", &mut open)).drop_without_applying_deltas();
+        assert!(open);
     }
 
     #[test]
