@@ -1619,3 +1619,181 @@ fn lookup_programmatic_json_defaults_type_and_round_trips() {
     s.execute("bclose", &json!({})).unwrap();
     assert_lookup_saved(s.doc().unwrap());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Visibility canvas placement (`bparameter.visibility`, `VisibilityParameterM`): a single click
+// places the `at` point, mirroring Lookup's/BasePoint's own "parameter alone, no interactive
+// action" pattern — `controlled` defaults to the current selection (like BACTIONTOOL's own
+// selection default) and the click authors a minimal, immediately usable pair of states
+// ("Visible1" showing every controlled handle, "Visible2" showing none) so a real Visibility
+// parameter exists at once. Renaming states, adding more of them, or editing which handles a
+// state shows beyond this starting pair still needs the JSON `bparameter` (type "visibility")
+// call's own explicit `states` array — see `VisibilityParameterM`'s own doc comment and
+// `docs/gaps.md`'s F3 row. This closes the last "no command/menu entry/interactive placement"
+// gap among the parameter types `run_bparameter` already supports.
+// ---------------------------------------------------------------------------------------------
+
+/// Two lines: an unselected leaf (0,0)-(2,0) and a controlled line (2,0)-(2,1), inside a fresh
+/// block whose reference sits away from the origin. Mirrors `flip_editor`'s own fixture.
+fn visibility_editor() -> Session {
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    let b = s.execute("line", &json!({"points": [[2, 0], [2, 1]]})).unwrap();
+    s.execute("block", &json!({"name": "VISIT", "base": [0, 0], "handles": [a["handles"][0], b["handles"][0]], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "VISIT", "at": [100, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "VISIT"})).unwrap();
+    s
+}
+
+fn visibility_controlled(s: &Session) -> Handle {
+    s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).unwrap().handle
+}
+
+/// Both the Visibility parameter's own fields and the real behaviour its two authored states
+/// drive, once the `controlled` handle `controlled` names is found inside `d`'s own "VISIT"
+/// block (handles are free to be remapped by a DXF round trip, so the caller re-finds it there
+/// rather than relying on the pre-round-trip value staying equal).
+fn assert_visibility_saved(d: &Drawing) {
+    let block = dynblock::dynamic_block(d, "VISIT").expect("saved dynamic parameter");
+    assert_eq!(block.parameters.len(), 1);
+    assert!(block.actions.is_empty(), "a Visibility parameter pairs with no action");
+    let ParameterKind::Visibility { at, label, description, controlled, states } = &block.parameters[0].kind else {
+        panic!("expected Visibility");
+    };
+    assert_eq!((at.x, at.y), (3.0, 4.0));
+    assert_eq!(label, "Visibility1");
+    assert_eq!(description, "");
+    assert_eq!(controlled.len(), 1, "controlled defaults to the current selection");
+    assert_eq!(states.len(), 2, "a minimal usable pair of states is authored automatically");
+    assert_eq!(states[0].name, "Visible1");
+    assert_eq!(states[1].name, "Visible2");
+    assert_eq!(&states[0].visible, controlled, "Visible1 shows every controlled handle");
+    assert!(states[1].visible.is_empty(), "Visible2 shows none");
+}
+
+/// Interactive placement: the click puts `at` into pending authoring without touching the
+/// drawing until BSAVE, `controlled` already set to the pre-existing selection, same guarantee
+/// as every other parameter type's own menu-start test.
+#[test]
+fn visibility_menu_start_single_point_and_preview() {
+    let mut s = visibility_editor();
+    let controlled = visibility_controlled(&s);
+    s.set_selection(vec![controlled]);
+    let before = s.state().unwrap().doc.clone();
+    let authoring = pending(&s);
+    s.start("bparameter.visibility").unwrap();
+    let first = s.current_prompt().expect("point prompt");
+    assert!(first.accept.point && first.accept.enter);
+    assert_eq!(first.base, None);
+    assert_eq!(first.message, "Specify parameter location");
+    assert!(s.preview(Vec2::new(1.0, 1.0)).is_empty(), "a single-click parameter has no rubber-band preview");
+    assert_unchanged(&s, &before, &authoring);
+    s.input(Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc), "placement is pending until BSAVE");
+    let be = s.state().unwrap().block_edit.as_ref().unwrap().clone();
+    let Some(cadcraft_engine::blockedit::PendingParam::Visibility(p)) = &be.pending_param else { panic!("expected a pending Visibility parameter") };
+    assert_eq!(p.controlled, vec![controlled]);
+    assert_eq!(p.states.len(), 2);
+    assert_eq!((p.states[0].name.as_str(), p.states[0].visible.as_slice()), ("Visible1", [controlled].as_slice()));
+    assert_eq!((p.states[1].name.as_str(), p.states[1].visible.as_slice()), ("Visible2", [].as_slice()));
+}
+
+/// The full arc: canvas-placed Visibility parameter with `controlled` defaulted from the current
+/// selection, a real BSAVE/BCLOSE, a real `cadcraft_io::write_dxf`/`read_dxf` byte round trip,
+/// and a real `dynblock::set_property` state switch on the reopened reference proving the
+/// controlled line actually disappears in "Visible2" while the uncontrolled leaf line stays
+/// visible throughout.
+#[test]
+fn visibility_canvas_placement_defaults_controlled_to_selection_and_round_trips_through_dxf() {
+    let mut s = visibility_editor();
+    let controlled = visibility_controlled(&s);
+    s.set_selection(vec![controlled]);
+    s.start("bparameter.visibility").unwrap();
+    s.input(Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.running.is_none());
+
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_visibility_saved(s.doc().unwrap());
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert_visibility_saved(&reopened);
+
+    let reference = reopened.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    let (_, props) = dynblock::custom_properties(&reopened, reference).expect("custom properties");
+    let prop = props.iter().find(|p| p.name == "Visibility1").expect("Visibility1 is shown");
+    assert_eq!(prop.value, "Visible1", "the first state is active by default");
+    assert_eq!(prop.choices, ["Visible1", "Visible2"]);
+
+    dynblock::set_property(&mut reopened, reference, "Visibility1", "Visible2").unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("reference") };
+    let block = reopened.block(&ins.block).unwrap();
+    let leaf = block.entities.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y == l.b.y)).expect("leaf line");
+    let controlled_copy = block.entities.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).expect("controlled line");
+    assert!(leaf.common.visible, "the uncontrolled leaf line stays visible in every state");
+    assert!(!controlled_copy.common.visible, "the controlled line is hidden in the Visible2 state");
+}
+
+#[test]
+fn visibility_escape_and_enter_preserve_existing_parameter() {
+    for escape in [false, true] {
+        let mut s = visibility_editor();
+        let controlled = visibility_controlled(&s);
+        s.execute(
+            "bparameter",
+            &json!({
+                "type": "visibility",
+                "at": [3, 4],
+                "handles": [controlled.hex()],
+                "states": [{"name": "Visible1", "visible": [controlled.hex()]}, {"name": "Visible2", "visible": []}],
+            }),
+        )
+        .unwrap();
+        let before = s.state().unwrap().doc.clone();
+        let authoring = pending(&s);
+        s.start("bparameter.visibility").unwrap();
+        assert_unchanged(&s, &before, &authoring);
+        if escape {
+            s.cancel();
+        } else {
+            s.cmdline("").unwrap();
+        }
+        assert!(s.running.is_none());
+        assert_unchanged(&s, &before, &authoring);
+    }
+}
+
+#[test]
+fn visibility_outside_bedit_refuses_interactive_and_json_without_mutation() {
+    let mut s = Session::new();
+    let before = s.state().unwrap().doc.clone();
+    for result in [s.start("bparameter.visibility"), s.cmdline("BPARAMETER.VISIBILITY")] {
+        assert!(matches!(result, Err(EngineError::Disabled(..))), "{result:?}");
+    }
+    assert!(matches!(s.execute("bparameter.visibility", &json!({"at": [3, 4]})), Err(EngineError::Disabled(..))));
+    assert!(s.running.is_none());
+    assert!(Arc::ptr_eq(&before, &s.state().unwrap().doc));
+}
+
+#[test]
+fn visibility_programmatic_json_defaults_type_and_round_trips() {
+    let mut s = visibility_editor();
+    let controlled = visibility_controlled(&s);
+    assert_eq!(
+        s.execute(
+            "bparameter.visibility",
+            &json!({
+                "at": [3, 4],
+                "handles": [controlled.hex()],
+                "states": [{"name": "Visible1", "visible": [controlled.hex()]}, {"name": "Visible2", "visible": []}],
+            }),
+        )
+        .unwrap(),
+        json!({"node": 1})
+    );
+    assert!(s.running.is_none());
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    assert_visibility_saved(s.doc().unwrap());
+}
