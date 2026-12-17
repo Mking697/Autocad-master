@@ -168,6 +168,13 @@ fn builtins() -> Vec<PlotterConfig> {
 }
 
 fn is_builtin(name: &str) -> bool {
+    builtin_name(name)
+}
+
+/// Whether `name` is one of the built-in devices (`CADCraft PDF`/`PNG`/`SVG`), which the
+/// PLOTTERMANAGER dialog shows read-only (editing or deleting one is rejected by the command
+/// itself, same message either way).
+pub fn builtin_name(name: &str) -> bool {
     BUILTIN.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(name.trim()))
 }
 

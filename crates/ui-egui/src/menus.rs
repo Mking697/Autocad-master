@@ -131,6 +131,9 @@ fn run_ui_command_inner(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
     if let Some(r) = crate::plotstyles::route(app, id, params) {
         return Some(r);
     }
+    if let Some(r) = crate::plottermanager::route(app, id, params) {
+        return Some(r);
+    }
     if let Some(r) = crate::options::route(app, id, params) {
         return Some(r);
     }
