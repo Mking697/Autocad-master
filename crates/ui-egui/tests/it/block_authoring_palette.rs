@@ -181,6 +181,30 @@ fn lookup_action_row_editor_add_remove_edit_and_save_table_update_the_pending_ac
     assert!(!h.state().session.state().unwrap().block_unsaved());
 }
 
+#[test]
+fn saved_lookup_table_button_edits_reopened_graph_without_new_nodes() {
+    let mut h = harness();
+    h.state_mut().run("bparameter.lookup", json!({"at":[1,2]})).unwrap();
+    h.state_mut().run("bactiontool", json!({"type":"lookup", "input":{"base":[0,0],"end":[4,0]},"rows":[["0","Small"],["4","Large"]]})).unwrap();
+    h.state_mut().run("bsave", json!({})).unwrap();
+    h.state_mut().run("bclose", json!({"save":true})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("bedit", json!({"name":"PaletteBlock"})).unwrap();
+    h.run_steps(5);
+    h.get_by_label("Actions").click();
+    h.run_steps(3);
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "Row 2 output value").accesskit_node().value().as_deref(), Some("Large"));
+    h.get_by_role_and_label(Role::TextInput, "Row 2 output value").set_text_value_accesskit("Huge");
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Save Table").click_accesskit();
+    h.run_steps(3);
+    let state = h.state().session.state().unwrap();
+    let graph = cadcraft_doc::dynblock::dynamic_block(&state.doc, "PaletteBlock").unwrap();
+    assert_eq!(graph.actions.len(), 1);
+    assert_eq!(graph.parameters.len(), 2);
+    assert!(matches!(&graph.actions[0].kind, cadcraft_doc::dynblock::ActionKind::Lookup { rows, .. } if rows[1][1] == "Huge"));
+}
+
 /// The states-list editor (Parameters tab, shown only while a Visibility parameter is pending
 /// and unsaved) through its own real add/remove/rename/toggle buttons — not just the engine
 /// command it calls. A single controlled line, placed with the JSON form's default two-state

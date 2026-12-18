@@ -353,6 +353,103 @@ pub fn edited_parameter_fields(
     Ok(object)
 }
 
+/// Edit only this build's canonical two-column Lookup table. The reader tolerates broken
+/// counts and misplaced cells, so require the exact ordered layout before rewriting its cell
+/// region; never infer an imported table's intended structure. No native DWG payload is
+/// rewritten (an opaque binary representation could disagree with the edited raw tags).
+pub fn edited_lookup_table(
+    d: &Drawing,
+    block: &str,
+    node: i32,
+    rows: Option<&[(String, String)]>,
+    unmatched: Option<&str>,
+    name: Option<&str>,
+) -> Result<ForeignObject, String> {
+    if rows.is_none() && unmatched.is_none() && name.is_none() {
+        return Err("Specify a table field to edit.".into());
+    }
+    let valid_text = |s: &str| s.len() <= 4096 && !s.contains(['\r', '\n', '\0']);
+    if rows.is_some_and(|rows| rows.iter().any(|(a, b)| !valid_text(a) || !valid_text(b)))
+        || unmatched.is_some_and(|s| !valid_text(s))
+        || name.is_some_and(|s| !valid_text(s))
+    {
+        return Err("Lookup text must be at most 4096 bytes without control-line breaks.".into());
+    }
+    validate_graph_identity(d, block)?;
+    let graph = super::dynamic_block(d, block).ok_or("No readable dynamic-block graph in this block.")?;
+    let mut actions = graph.actions.iter().filter(|a| a.node == node);
+    let action = actions.next().ok_or("Lookup action node not found.")?;
+    if actions.next().is_some() || graph.parameters.iter().any(|p| p.node == node) {
+        return Err("Ambiguous Lookup action node.".into());
+    }
+    let super::ActionKind::Lookup { columns, rows: existing } = &action.kind else {
+        return Err("This action is not a Lookup table.".into());
+    };
+    let mut objects = d.foreign.objects.iter().filter(|o| o.handle == action.handle);
+    let mut object = objects.next().ok_or("Lookup action object not found.")?.clone();
+    if objects.next().is_some() || object.native_dwg.is_some() {
+        return Err("Ambiguous or opaque native Lookup action; refusing edit.".into());
+    }
+    let (start, end) = subclass_bounds(&object, "AcDbBlockLookupAction")?;
+    let tags = object.tags.get(start..end).ok_or("Missing Lookup table.")?;
+    let count = tags.first().filter(|t| t.code == 92).and_then(|t| t.value.trim().parse::<usize>().ok()).ok_or("Invalid Lookup row count.")?;
+    if count == 0
+        || count > super::MAX_LOOKUP_ROWS
+        || tags.get(1).map(|t| (t.code, t.value.trim())) != Some((93, "2"))
+        || tags.get(2).is_none_or(|t| t.code != 301)
+    {
+        return Err("Unsupported Lookup table layout.".into());
+    }
+    let cells_end = count.checked_mul(2).and_then(|n| n.checked_add(3)).ok_or("Invalid Lookup table size.")?;
+    let expected = [303, 94, 282, 305, 304, 303, 94, 282, 305, 304];
+    if tags.len() != cells_end + expected.len()
+        || tags.get(3..cells_end).is_none_or(|cells| cells.iter().any(|t| t.code != 302))
+        || tags.get(cells_end..).is_none_or(|headers| !headers.iter().map(|t| t.code).eq(expected))
+        || columns.len() != 2
+        || existing.len() != count
+        || columns[0].lookup
+        || !columns[1].lookup
+        || columns[0].property != "UpdatedDistance"
+        || columns[1].property != "LookupString"
+        || !graph.parameters.iter().any(|p| p.node == columns[0].node && matches!(p.kind, super::ParameterKind::Linear { .. }))
+        || !graph.parameters.iter().any(|p| p.node == columns[1].node && matches!(p.kind, super::ParameterKind::Lookup { .. }))
+    {
+        return Err("Unsupported or ambiguous Lookup table layout.".into());
+    }
+    if let Some(rows) = rows {
+        if rows.is_empty() || rows.len() > super::MAX_LOOKUP_ROWS || rows.iter().any(|(a, b)| a.trim().is_empty() || b.trim().is_empty()) {
+            return Err("Lookup needs 1..2000 nonempty rows.".into());
+        }
+        if existing.len() != rows.len() || existing.iter().zip(rows).any(|(old, (a, b))| old.first() != Some(a) || old.get(1) != Some(b)) {
+            let from = start.checked_add(3).ok_or("Invalid Lookup table offset.")?;
+            let to = start.checked_add(cells_end).ok_or("Invalid Lookup table offset.")?;
+            object
+                .tags
+                .splice(from..to, rows.iter().flat_map(|(a, b)| [RawTag { code: 302, value: a.clone() }, RawTag { code: 302, value: b.clone() }]));
+            if count != rows.len() {
+                overwrite_one(&mut object, start, end, 92, rows.len().to_string())?;
+            }
+        }
+    }
+    // Bounds after a changed row count must be recomputed before editing the column header.
+    let (start, _) = subclass_bounds(&object, "AcDbBlockLookupAction")?;
+    if let Some(unmatched) = unmatched {
+        let row_count = rows.map_or(count, |r| r.len());
+        let output =
+            row_count.checked_mul(2).and_then(|n| n.checked_add(11)).and_then(|n| start.checked_add(n)).ok_or("Invalid Lookup header offset.")?;
+        let tag = object.tags.get_mut(output).ok_or("Missing Lookup unmatched field.")?;
+        if tag.code != 305 {
+            return Err("Invalid Lookup unmatched field.".into());
+        }
+        tag.value = unmatched.to_string();
+    }
+    if let Some(name) = name {
+        let (first, last) = subclass_bounds(&object, "AcDbBlockElement")?;
+        overwrite_one(&mut object, first, last, 300, name.to_string())?;
+    }
+    Ok(object)
+}
+
 /// Replace only a saved action's count-prefixed selection. `entities` is the owning block's
 /// live entity store (the Block Editor's model while editing), never the host drawing's
 /// selection. Parameters, connection data, action geometry and opaque subclasses stay exact.

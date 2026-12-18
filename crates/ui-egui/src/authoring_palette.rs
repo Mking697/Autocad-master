@@ -4,7 +4,11 @@
 //! The Lookup action is the one exception that needs more than a button: its table (`rows`,
 //! `unmatched`, `name`) is edited here with real add/remove-row controls and per-cell text
 //! fields, staged in [`LookupTableForm`] (`CadApp::lookup_table`) and committed to the engine's
-//! pending Lookup action only by "Save Table" — `bactiontool` (type "lookup") with no `input`,
+//! pending Lookup action or one unambiguous previously-saved Lookup action by "Save Table".
+//! Saved tables require BCLOSE/BEDIT reopen; multiple saved Lookup actions require an explicit
+//! node via BACTIONTOOL's JSON form. The saved path admits only the canonical two-column layout
+//! and refuses opaque native DWG action payloads rather than guessing how to rewrite them.
+//! The pending path calls `bactiontool` (type "lookup") with no `input`,
 //! the in-place edit path `cmd::blocks::bparam`'s own doc comment documents. **Scope disclosed
 //! explicitly** (matches the already-disclosed Lookup action scope that module documents):
 //! exactly one input-value column and one output-value column per row, each a plain text field
@@ -15,7 +19,7 @@
 //! engine itself rejects.
 
 use cadcraft_doc::Handle;
-use cadcraft_doc::dynblock::{LookupAction, MAX_LOOKUP_ROWS};
+use cadcraft_doc::dynblock::{ActionKind, LookupAction, MAX_LOOKUP_ROWS, dynamic_block};
 use cadcraft_engine::blockedit::{PendingAction, PendingParam};
 use egui::{RichText, vec2};
 use serde::{Deserialize, Serialize};
@@ -57,11 +61,12 @@ pub struct LookupTableForm {
     pub rows: Vec<(String, String)>,
     pub unmatched: String,
     pub name: String,
+    source: Option<(String, i32)>,
 }
 
 impl LookupTableForm {
     fn from_action(a: &LookupAction) -> Self {
-        LookupTableForm { rows: a.rows.clone(), unmatched: a.unmatched.clone(), name: a.name.clone() }
+        LookupTableForm { rows: a.rows.clone(), unmatched: a.unmatched.clone(), name: a.name.clone(), source: None }
     }
 }
 
@@ -265,13 +270,35 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         Some(PendingAction::Lookup(a)) => Some(a.clone()),
         _ => None,
     };
-    if pending_lookup.is_none() {
-        // A newly placed parameter/action starts a new table; never reuse a prior pair's form.
+    let saved_lookups = if !has_pending && !has_action {
+        let block = if be.current { "*Model_Space" } else { &be.name };
+        app.session
+            .state()
+            .ok()
+            .and_then(|s| dynamic_block(&s.doc, block))
+            .map(|graph| {
+                graph
+                    .actions
+                    .into_iter()
+                    .filter_map(|a| match a.kind {
+                        ActionKind::Lookup { rows, columns } if columns.len() == 2 && rows.iter().all(|r| r.len() == 2) => {
+                            Some((a.node, a.name, rows, columns[1].unmatched.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let saved_lookup = if saved_lookups.len() == 1 { saved_lookups.first() } else { None };
+    if pending_lookup.is_none() && saved_lookup.is_none() {
         app.lookup_table = None;
     }
 
     ui.add_space(6.0);
-    ui.label(RichText::new(name).color(t.text).strong());
+    ui.label(RichText::new(name.clone()).color(t.text).strong());
     ui.horizontal(|ui| {
         for (tab, label) in [(Tab::Parameters, "Parameters"), (Tab::Actions, "Actions")] {
             if ui.selectable_label(app.ui.authoring_tab == tab, crate::i18n::t(label)).clicked() {
@@ -302,11 +329,31 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
                 clicked = Some("bactiontool");
             }
             if let Some(action) = &pending_lookup {
+                if app.lookup_table.as_ref().is_some_and(|form| form.source.is_some()) {
+                    app.lookup_table = None;
+                }
                 sync_lookup_form(&mut app.lookup_table, action);
                 ui.separator();
                 if let Some(form) = app.lookup_table.as_mut() {
                     run_table_edit = lookup_table_editor(ui, &t, form);
                 }
+            } else if let Some((node, action_name, rows, unmatched)) = saved_lookup {
+                let source = (name.clone(), *node);
+                if app.lookup_table.as_ref().is_none_or(|form| form.source.as_ref() != Some(&source)) {
+                    app.lookup_table = Some(LookupTableForm {
+                        rows: rows.iter().filter_map(|r| Some((r.first()?.clone(), r.get(1)?.clone()))).collect(),
+                        unmatched: unmatched.clone(),
+                        name: action_name.clone(),
+                        source: Some(source),
+                    });
+                }
+                ui.separator();
+                ui.label(crate::tl!("Saved Lookup table (reopened block)"));
+                if let Some(form) = app.lookup_table.as_mut() {
+                    run_table_edit = lookup_table_editor(ui, &t, form);
+                }
+            } else if saved_lookups.len() > 1 {
+                ui.label(crate::tl!("Multiple saved Lookup tables: edit by node through BACTIONTOOL."));
             } else if has_action {
                 ui.label(crate::tl!("Action added. Save the block, then place another parameter to author the next pair."));
             } else if !has_pending {
@@ -322,12 +369,22 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         app.cmd.buffer.clear();
         app.start(id);
     }
-    if let Some(params) = run_table_edit {
+    if let Some(mut params) = run_table_edit {
         if params.is_null() {
             // Discard Changes: drop the staged form, resynced from the engine on the next frame.
             app.lookup_table = None;
-        } else if let Err(e) = app.run("bactiontool", params) {
-            app.set_status(e);
+        } else {
+            if let Some((_, node)) = app.lookup_table.as_ref().and_then(|form| form.source.as_ref())
+                && let Some(map) = params.as_object_mut()
+            {
+                map.remove("type");
+                map.insert("node".into(), json!(node));
+            }
+            if let Err(e) = app.run("bactiontool", params) {
+                app.set_status(e);
+            } else {
+                app.lookup_table = None;
+            }
         }
     }
 }

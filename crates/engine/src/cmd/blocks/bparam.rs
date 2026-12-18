@@ -132,7 +132,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
             .params(
-                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" | \"array\" | \"lookup\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales/repeats, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"/\"array\"/\"lookup\"), columnSpacing? (number > 0, default 1; \"array\" only: the repeat distance along the paired Xy parameter's own X displacement), rowSpacing? (number >= 0, default 0 meaning no row axis; \"array\" only: the repeat distance along the Y displacement, independent of columnSpacing — a real 2D grid, tiled on both axes at once when both displacements move), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\"/\"Array1\"/\"Lookup1\"); \"lookup\" only: input: {base: [x,y], end: [x,y], label?, description?, fromMidpoint?} (the paired input Linear parameter, authored alongside the table), rows: [[inputValue, outputValue], …] (at least 1, at most 2000; each cell a string or number), unmatched? (default \"Custom\") — no selection/frame; a Lookup action sets another parameter's value rather than moving geometry; the interactive click-to-place version authors a minimal 2-row default table from two picked points, full customization needs this JSON form; once a Lookup action is already pending (this same BEDIT session, not yet closed), a follow-up \"lookup\" call may omit `input` to edit that pending action's `rows`/`unmatched`/`name` in place (reusing its already-authored input parameter) — any of those three fields left out then keeps its current value instead of resetting to the create-path default, which is how the Block Authoring Palette's row editor saves table edits before BSAVE}; saved-action edit: {node: integer, base?: [x,y,z?], frame?: [[x,y],…] (at least 2 points; Stretch only, replaces the frame wholesale through the stored `72,(1011,1021)*n` region), handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base/frame-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, vertex restrictions or (besides frame) the frame's own point count; native base-point modes are not modeled) → {node}",
+                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" | \"array\" | \"lookup\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales/repeats, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"/\"array\"/\"lookup\"), columnSpacing? (number > 0, default 1; \"array\" only: the repeat distance along the paired Xy parameter's own X displacement), rowSpacing? (number >= 0, default 0 meaning no row axis; \"array\" only: the repeat distance along the Y displacement, independent of columnSpacing — a real 2D grid, tiled on both axes at once when both displacements move), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\"/\"Array1\"/\"Lookup1\"); \"lookup\" only: input: {base: [x,y], end: [x,y], label?, description?, fromMidpoint?} (the paired input Linear parameter, authored alongside the table), rows: [[inputValue, outputValue], …] (at least 1, at most 2000; each cell a string or number), unmatched? (default \"Custom\") — no selection/frame; a Lookup action sets another parameter's value rather than moving geometry; the interactive click-to-place version authors a minimal 2-row default table from two picked points, full customization needs this JSON form; once a Lookup action is already pending (this same BEDIT session, not yet closed), a follow-up \"lookup\" call may omit `input` to edit that pending action's `rows`/`unmatched`/`name` in place (reusing its already-authored input parameter) — any of those three fields left out then keeps its current value instead of resetting to the create-path default, which is how the Block Authoring Palette's row editor saves table edits before BSAVE}; saved-action edit: {node: integer, base?: [x,y,z?], frame?: [[x,y],…] (at least 2 points; Stretch only, replaces the frame wholesale through the stored `72,(1011,1021)*n` region), handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base/frame-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, vertex restrictions or (besides frame) the frame's own point count; native base-point modes are not modeled) → {node}; saved Lookup table edit: {node: integer, rows?: [[inputValue, outputValue],…], unmatched?: string, name?: string} (only canonical two-column tables, no input/column rewiring; 1..2000 nonempty rows) → {node}",
             )
             .enabled(has_parameter)
             .interactive(|s| {
@@ -1334,7 +1334,69 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "node": next_graph_node(s) }))
 }
 
+fn edit_saved_lookup(s: &mut Session, p: &Value, node: i32) -> Result<Value> {
+    let cmd = "bactiontool";
+    let fields = p.as_object().ok_or_else(|| bad(cmd, "Requires an object."))?;
+    if fields.keys().any(|key| !matches!(key.as_str(), "node" | "rows" | "unmatched" | "name")) {
+        return Err(bad(cmd, "Saved Lookup edits accept only node, rows, unmatched and name; input/columns cannot be rewritten."));
+    }
+    let rows = p
+        .get("rows")
+        .map(|value| -> Result<Vec<(String, String)>> {
+            let values = value
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= cadcraft_doc::dynblock::MAX_LOOKUP_ROWS)
+                .ok_or_else(|| bad(cmd, "`rows` needs 1..2000 [input, output] pairs."))?;
+            let mut rows = Vec::with_capacity(values.len());
+            for value in values {
+                let pair = value.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "Each row needs an input and output."))?;
+                let cell = |index| -> Result<String> {
+                    let v = pair.get(index).ok_or_else(|| bad(cmd, "Missing Lookup cell."))?;
+                    let text = match v {
+                        Value::String(s) if s.len() <= 4096 => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        Value::String(_) => return Err(bad(cmd, "Lookup cells must be at most 4096 bytes.")),
+                        _ => return Err(bad(cmd, "Lookup cells must be strings or numbers.")),
+                    };
+                    if text.trim().is_empty() {
+                        return Err(bad(cmd, "Lookup cells cannot be empty."));
+                    }
+                    Ok(text)
+                };
+                rows.push((cell(0)?, cell(1)?));
+            }
+            Ok(rows)
+        })
+        .transpose()?;
+    let text =
+        |key| -> Result<Option<&str>> { p.get(key).map(|v| v.as_str().ok_or_else(|| bad(cmd, format!("`{key}` must be a string.")))).transpose() };
+    let unmatched = text("unmatched")?;
+    let name = text("name")?;
+    let st = s.state()?;
+    let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    if be.pending_param.is_some() || be.pending_action.is_some() {
+        return Err(bad(cmd, "Close and reopen the Block Editor before editing a saved graph with pending authoring."));
+    }
+    let block = if be.current { "*Model_Space" } else { &be.name };
+    let edited = cadcraft_doc::dynblock::edited_lookup_table(&st.doc, block, node, rows.as_deref(), unmatched, name).map_err(|e| bad(cmd, e))?;
+    let index = st.doc.foreign.objects.iter().position(|o| o.handle == edited.handle).ok_or_else(|| bad(cmd, "Lookup action object not found."))?;
+    if st.doc.foreign.objects.get(index) != Some(&edited) {
+        let foreign = std::sync::Arc::make_mut(&mut s.doc_mut()?.foreign);
+        let destination = foreign.objects.get_mut(index).ok_or_else(|| bad(cmd, "Lookup action object not found."))?;
+        *destination = edited;
+    }
+    Ok(json!({"node":node}))
+}
+
 fn edit_existing_action(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("rows").is_some() || p.get("unmatched").is_some() || p.get("name").is_some() {
+        let node = p
+            .get("node")
+            .and_then(Value::as_i64)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| bad("bactiontool", "`node` must be an i32 integer."))?;
+        return edit_saved_lookup(s, p, node);
+    }
     let cmd = "bactiontool";
     let fields = p.as_object().ok_or_else(|| bad(cmd, "Requires an object."))?;
     if fields.keys().any(|key| !matches!(key.as_str(), "node" | "handles" | "handle" | "base" | "baseConnection" | "frame")) {
