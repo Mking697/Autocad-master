@@ -790,6 +790,21 @@ a phase is fine.
       selection at all now — `fromDrawing`'s own per-room proximity auto-detect already finds
       the right doors for every room independently, which is simpler and more robust than
       requiring door blocks in the selection too.
+- [x] Room Meta Template insert command (2026-12-18): the owner still had to hand-author the
+      `meta` block's 8 ATTDEFs (`NAME, H, WALLTH, CEILTH, MODULE, CORNERLEG, MINPANELWIDTH,
+      MAXSPLITPIECES`) one at a time before a room could override the shop defaults. New command
+      `boqpuf.inserttemplate` (`crates/engine/src/cmd/boqpuf.rs`, Tools ▸ PUF Panel BOQ ▸ Insert
+      Meta Template...) defines the block (first use only — later calls just place another
+      instance of the same definition) and inserts one reference with every ATTRIB already
+      carrying the exact shop default (`crate::boq::default_meta_attribs()`, one source of truth
+      shared with `from_drawing`'s own fallback values, so a newly authored block is never out of
+      step with what an absent block already means); an optional `attribs` override works the
+      same as the plain `insert` command's own. JSON form `{"at": [x,y]}` (immediate, no dialog)
+      and a one-click interactive placement factory for menu/toolbar use, mirroring `draw::PointM`.
+      Out of scope: only the `meta` block is covered — door blocks (`CLEARW`/`CLEARH`/`MODULEW`,
+      etc.) still have no equivalent one-click template and are still hand-authored per the
+      drawing convention in `from_drawing.rs`'s own doc comment; a future slice could add a
+      `boqpuf.insertdoortemplate` the same way.
 
 ### Phase 1 — small alpha-adjacent stubs (≈1–5h each, no new subsystem)
 - [x] F1 (colour books only): -LAYER/-ATTEDIT Colorbook keyword (`48cea109`)

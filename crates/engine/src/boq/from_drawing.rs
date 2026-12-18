@@ -73,6 +73,25 @@ struct DefaultMeta {
 const DEFAULT_META: DefaultMeta =
     DefaultMeta { h: 2590.0, wall_th: 120.0, ceil_th: 120.0, module: 1180.0, corner_leg: 300.0, min_panel_width: 150.0, max_split_pieces: 2 };
 
+/// The 8 required `meta` ATTRIB tags (this module's own doc comment, same order), each paired
+/// with the value `room_from_drawing` would use anyway if that tag were simply absent — i.e.
+/// [`DEFAULT_META`]'s own shop default, formatted as the plain decimal string an ATTRIB value
+/// holds. `NAME` has no shop default (it is the room's own name), so it defaults to the empty
+/// string. Used by `boqpuf.inserttemplate` so a newly authored meta block is never out of step
+/// with what an absent block already means to this module — one source of truth for both.
+pub fn default_meta_attribs() -> [(&'static str, String); 8] {
+    [
+        ("NAME", String::new()),
+        ("H", format!("{:.0}", DEFAULT_META.h)),
+        ("WALLTH", format!("{:.0}", DEFAULT_META.wall_th)),
+        ("CEILTH", format!("{:.0}", DEFAULT_META.ceil_th)),
+        ("MODULE", format!("{:.0}", DEFAULT_META.module)),
+        ("CORNERLEG", format!("{:.0}", DEFAULT_META.corner_leg)),
+        ("MINPANELWIDTH", format!("{:.0}", DEFAULT_META.min_panel_width)),
+        ("MAXSPLITPIECES", DEFAULT_META.max_split_pieces.to_string()),
+    ]
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FromDrawingError {
     #[error("no such entity {0:?}")]
