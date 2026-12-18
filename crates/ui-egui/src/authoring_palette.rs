@@ -1,6 +1,7 @@
 //! Dock content for BEDIT authoring. The buttons start the engine's existing interactive
 //! commands; geometry, selection and persistence remain entirely in the engine.
 
+use cadcraft_doc::Handle;
 use cadcraft_engine::blockedit::PendingParam;
 use egui::{RichText, vec2};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,100 @@ fn tool(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> bool {
     .inner
 }
 
+/// Matches `bparameter.visibility.states`'s own cap (`MAX_VISIBILITY_STATES` in
+/// `crates/engine/src/cmd/blocks/bparam.rs`) so the Add button simply stops working, rather than
+/// firing requests the engine will reject anyway, once the sane ceiling is reached.
+const MAX_VISIBILITY_STATES: usize = 64;
+
+/// A states-list editor for a pending, unsaved Visibility parameter (shown only while
+/// `be.pending_param` is `Some(PendingParam::Visibility(_))`, i.e. after BPARAMETER (type
+/// "visibility") placed it but before BSAVE writes it): add a state, remove a state, rename a
+/// state, and toggle which of the parameter's own already-controlled handles show in each one.
+///
+/// Scope, disclosed explicitly: this only edits which of the parameter's ALREADY-controlled
+/// handles each state shows. It cannot add newly-controlled objects after the parameter was
+/// placed (that needs a fresh BPARAMETER (type "visibility") placement with a different
+/// selection); and it never touches an already-SAVED parameter — that is a separate,
+/// already-shipped feature reached through the BPARAMETER node-based editor (see
+/// `edit_existing_parameter` in `crates/engine/src/cmd/blocks/bparam.rs`).
+///
+/// Every edit sends the FULL updated `states` array to the engine through
+/// `bparameter.visibility.states`, which re-validates it from scratch (at least 2 states, at
+/// most `MAX_VISIBILITY_STATES`, no empty/duplicate names, `visible` handles already in
+/// `controlled`) and never panics on a hostile result; a rejected edit is echoed to the command
+/// line and the on-screen state simply doesn't change until a valid edit is made.
+fn visibility_states_editor(app: &mut CadApp, ui: &mut egui::Ui, controlled: &[Handle], states: &[(String, Vec<Handle>)]) {
+    let t = Tokens::get();
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(RichText::new(crate::tl!("Visibility states")).color(t.text).strong());
+    if controlled.is_empty() {
+        ui.label(crate::tl!("No controlled objects; place Visibility with a selection first."));
+        return;
+    }
+    let mut edited: Option<Vec<(String, Vec<Handle>)>> = None;
+    for (i, (name, visible)) in states.iter().enumerate() {
+        ui.push_id(i, |ui| {
+            ui.horizontal(|ui| {
+                let mut text = name.clone();
+                if ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0)).changed() && !text.trim().is_empty() {
+                    let mut next = states.to_vec();
+                    if let Some(entry) = next.get_mut(i) {
+                        entry.0 = text;
+                    }
+                    edited = Some(next);
+                }
+                if states.len() > 2 && ui.button(crate::tl!("Remove")).clicked() {
+                    let mut next = states.to_vec();
+                    next.remove(i);
+                    edited = Some(next);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for h in controlled {
+                    let mut on = visible.contains(h);
+                    if ui.checkbox(&mut on, h.hex()).changed() {
+                        let mut next = states.to_vec();
+                        if let Some(entry) = next.get_mut(i) {
+                            if on {
+                                if !entry.1.contains(h) {
+                                    entry.1.push(*h);
+                                }
+                            } else {
+                                entry.1.retain(|x| x != h);
+                            }
+                        }
+                        edited = Some(next);
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+    ui.add_enabled_ui(states.len() < MAX_VISIBILITY_STATES, |ui| {
+        if ui.button(crate::tl!("Add state")).clicked() {
+            let mut next = states.to_vec();
+            let n = next.len() + 1;
+            next.push((format!("Visible{n}"), Vec::new()));
+            edited = Some(next);
+        }
+    });
+    if let Some(next) = edited {
+        let payload = serde_json::json!({
+            "states": next
+                .iter()
+                .map(|(name, visible)| serde_json::json!({
+                    "name": name,
+                    "visible": visible.iter().map(|h| h.hex()).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        if let Err(e) = app.run("bparameter.visibility.states", payload) {
+            app.session.echo(e);
+        }
+    }
+}
+
 pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let Some(be) = app.session.state().ok().and_then(|state| state.block_edit.as_ref()) else {
@@ -82,6 +177,11 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
                 if tool(ui, icon, label, true) {
                     clicked = Some(id);
                 }
+            }
+            if let Some(PendingParam::Visibility(v)) = be.pending_param.as_ref() {
+                let controlled: Vec<Handle> = v.controlled.clone();
+                let states: Vec<(String, Vec<Handle>)> = v.states.iter().map(|st| (st.name.clone(), st.visible.clone())).collect();
+                visibility_states_editor(app, ui, &controlled, &states);
             }
         }
         Tab::Actions => {

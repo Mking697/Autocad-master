@@ -4,7 +4,7 @@ use cadcraft_engine::{
     blockedit::{PendingAction, PendingParam},
 };
 use cadcraft_ui_egui::{CadApp, Services, UiState, docking::Panel};
-use egui::{accesskit::Role, vec2};
+use egui::{Event, Modifiers, PointerButton, accesskit::Role, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -14,7 +14,7 @@ fn harness() -> Harness<'static, CadApp> {
     app.ui.in_window_menu = false;
     app.integrated_titlebar = true;
     app.run("bedit", json!({"name":"PaletteBlock", "create":true})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1280.0, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_size(vec2(1280.0, 2200.0)).build_ui_state(
         |ui, app: &mut CadApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -115,4 +115,98 @@ fn parameter_and_action_tabs_start_existing_prompt_machines() {
     h.get_by_label("Actions").click();
     h.run_steps(3);
     assert!(h.get_by_role_and_label(Role::Button, "Action Tool").accesskit_node().is_disabled());
+}
+
+/// The states-list editor (Parameters tab, shown only while a Visibility parameter is pending
+/// and unsaved) through its own real add/remove/rename/toggle buttons — not just the engine
+/// command it calls. A single controlled line, placed with the JSON form's default two-state
+/// pair, so a fresh harness has both a rename target and a visibility checkbox to click.
+fn pending_visibility(h: &mut Harness<'static, CadApp>) -> String {
+    let line = h.state_mut().run("line", json!({"points": [[0.0, 0.0], [10.0, 0.0]]})).unwrap();
+    let handle = line["handles"][0].as_str().unwrap().to_string();
+    h.state_mut()
+        .run(
+            "bparameter.visibility",
+            json!({
+                "at": [1.0, 1.0],
+                "handles": [handle.clone()],
+                "states": [{"name": "Visible1", "visible": [handle.clone()]}, {"name": "Visible2", "visible": []}],
+            }),
+        )
+        .unwrap();
+    h.run_steps(3);
+    handle
+}
+
+fn visibility_states(h: &Harness<'static, CadApp>) -> Vec<(String, Vec<String>)> {
+    let be = h.state().session.state().unwrap().block_edit.as_ref().unwrap().clone();
+    let Some(PendingParam::Visibility(p)) = &be.pending_param else { panic!("expected a pending Visibility parameter") };
+    p.states.iter().map(|s| (s.name.clone(), s.visible.iter().map(|h| h.hex()).collect())).collect()
+}
+
+/// Select-all (Ctrl/Cmd+A) then type, replacing a TextEdit's whole contents — the same two-step
+/// kittest can drive a real egui text field with, since `type_text` alone only appends at the
+/// existing cursor position.
+fn retype(h: &mut Harness<'static, CadApp>, node_index: usize, text: &str) {
+    let pos = h.get_all_by_role(Role::TextInput).nth(node_index).expect("state name field").rect().center();
+    h.event(Event::PointerMoved(pos));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.key_press_modifiers(Modifiers::CTRL | Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.event(Event::Text(text.into()));
+    h.run_steps(3);
+}
+
+#[test]
+fn visibility_states_editor_add_remove_rename_and_toggle_through_real_buttons() {
+    let mut h = harness();
+    let handle = pending_visibility(&mut h);
+
+    // The default pair starts exactly as the JSON form authored it.
+    assert_eq!(visibility_states(&h), vec![("Visible1".to_string(), vec![handle.clone()]), ("Visible2".to_string(), vec![])]);
+
+    // Toggle: check the second state's checkbox for the controlled handle on.
+    let checkbox = h.get_all_by_label(&handle).nth(1).expect("Visible2's own checkbox");
+    assert_eq!(checkbox.accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    checkbox.click();
+    h.run_steps(3);
+    assert_eq!(visibility_states(&h), vec![("Visible1".to_string(), vec![handle.clone()]), ("Visible2".to_string(), vec![handle.clone()])]);
+
+    // Add: a third state appears, empty, past the sane-cap button staying enabled.
+    h.get_by_label("Add state").click();
+    h.run_steps(3);
+    assert_eq!(
+        visibility_states(&h),
+        vec![("Visible1".to_string(), vec![handle.clone()]), ("Visible2".to_string(), vec![handle.clone()]), ("Visible3".to_string(), vec![]),]
+    );
+
+    // Rename: retype the first state's own name field.
+    retype(&mut h, 0, "Shown");
+    assert_eq!(visibility_states(&h)[0].0, "Shown");
+
+    // Remove: the newly added third state goes away; the remaining pair is left untouched.
+    let remove_buttons: Vec<_> = h.get_all_by_label("Remove").collect();
+    assert_eq!(remove_buttons.len(), 3, "Remove is offered on every row while more than 2 states remain");
+    remove_buttons.into_iter().next_back().unwrap().click();
+    h.run_steps(3);
+    assert_eq!(visibility_states(&h), vec![("Shown".to_string(), vec![handle.clone()]), ("Visible2".to_string(), vec![handle.clone()])]);
+
+    // Down to 2 states: Remove disappears everywhere (the engine's own >= 2 floor), and the
+    // Add button never fired an invalid request along the way.
+    assert!(h.query_all_by_label("Remove").next().is_none());
+}
+
+/// A hostile rename (typing an empty name) is rejected by the engine and never panics; the
+/// on-screen state list simply keeps its last valid value, matching the `bparameter.visibility.
+/// states` command's own validation.
+#[test]
+fn visibility_states_editor_rejects_an_empty_rename_without_changing_the_saved_state() {
+    let mut h = harness();
+    let handle = pending_visibility(&mut h);
+    retype(&mut h, 0, "");
+    assert_eq!(visibility_states(&h), vec![("Visible1".to_string(), vec![handle.clone()]), ("Visible2".to_string(), vec![])]);
 }
