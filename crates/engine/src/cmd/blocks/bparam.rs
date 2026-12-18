@@ -9,19 +9,21 @@
 //! Palette's row editor (`cadcraft_ui_egui::authoring_palette`) uses for add/remove/edit-row,
 //! Save Table before BSAVE. Visibility's own click also places only its
 //! `at` point, defaulting `controlled` to the current selection and authoring a minimal usable
-//! pair of states ("Visible1" showing every controlled handle, "Visible2" showing none);
-//! renaming states, adding more of them, or editing which handles each one shows beyond that
-//! starting point still needs the JSON `bparameter` (type "visibility") call's own explicit
-//! `states` array — see `VisibilityParameterM`'s own doc comment. Saved-graph parameter and
-//! action fields are edited in place without graph regeneration. Fresh pending authoring is
-//! written on BSAVE/BSAVEAS (`cadcraft_doc::dynblock::author_*`). No draggable graph editor is
-//! provided.
+//! pair of states ("Visible1" showing every controlled handle, "Visible2" showing none); editing
+//! that pair further — renaming a state, adding or removing one, or changing which of
+//! `controlled`'s own handles a state shows — is `bparameter.visibility.states`'s own job while
+//! the parameter remains pending in BEDIT (BSAVE can be repeated to update that pair; BCLOSE
+//! ends this edit). The Block Authoring Palette's states-list editor uses that command; it never
+//! adds newly-controlled objects. Editing states on an older, non-pending saved graph remains
+//! unavailable here — see `run_bparameter_visibility_states`'s scope. Saved-graph parameter and
+//! action fields are edited in place without graph regeneration. Fresh pending authoring is written on
+//! BSAVE/BSAVEAS (`cadcraft_doc::dynblock::author_*`). No draggable graph editor is provided.
 
-use cadcraft_doc::EntityKind;
 use cadcraft_doc::dynblock::{
     AlignmentParam, ArrayAction, BasePointParam, FlipAction, FlipParam, LinearParam, LookupAction, LookupParam, MoveAction, PointParam, PolarParam,
     RotateAction, RotationParam, ScaleAction, StretchAction, ValueSet, VisibilityParam, VisibilityStateDef, XyParam,
 };
+use cadcraft_doc::{EntityKind, Handle};
 use cadcraft_geom::Vec2;
 use serde_json::{Value, json};
 
@@ -117,10 +119,15 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("bparameter.visibility", "Visibility", run_bparameter_visibility)
             .menu(&["Tools", "Block Editor", "Parameter", "Visibility"])
             .params(
-                "{at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (at least 2)} — same shape as BPARAMETER's type:\"visibility\" (`type` defaults to \"visibility\" here, `states` is still required for this JSON form); the interactive click-to-place version defaults `controlled` to the current selection and authors a minimal two-state pair automatically (\"Visible1\" showing every controlled handle, \"Visible2\" showing none) — renaming states, adding more of them, or editing which handles each one shows beyond that starting point still needs this JSON form's own explicit `states` array; existing-node edits: see BPARAMETER",
+                "{at: [x,y], label? (default \"Visibility1\"), description?, controlled?: [handle,…] (default the current selection), states: [{name, visible: [handle,…]}, …] (2–64)} — same shape as BPARAMETER type:\"visibility\" (`type` defaults to \"visibility\" here; `states` required for this JSON form); the interactive click-to-place version starts with two states (\"Visible1\" showing all controlled handles, \"Visible2\" showing none). Edit their names, count and per-state visibility in the Block Authoring Palette or through bparameter.visibility.states while the parameter remains pending in BEDIT; existing-node edits: see BPARAMETER",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(VisibilityParameterM))),
+        CommandSpec::new("bparameter.visibility.states", "Visibility States", run_bparameter_visibility_states)
+            .params(
+                "{states: [{name, visible: [handle,…]}, …]} (2–64 states) — replaces the current pending Visibility parameter's states within the open BEDIT session; after BSAVE, another edit followed by BSAVE updates the same pair. Each state's visible handles must already be in `controlled`. An older saved graph with no pending Visibility parameter cannot be edited here; this command does not add controlled objects.",
+            )
+            .enabled(has_pending_visibility),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -628,9 +635,11 @@ impl Interactive for LookupParameterM {
 /// showing every controlled handle, "Visible2" showing none — a real, working Visibility
 /// parameter exists the moment the click lands, rather than leaving the drawing in a half-typed
 /// state. Renaming either state, adding more states, or changing which handles a state shows
-/// beyond this starting pair still needs the JSON `bparameter` (type "visibility") call's own
-/// explicit `states` array — this "first real slice, more detail still JSON-only" scope matches
-/// Lookup's own disclosed gap above (see `docs/gaps.md`'s F3 row for the convention).
+/// beyond this starting pair goes through `bparameter.visibility.states` instead — the Block
+/// Authoring Palette's states-list editor calls it directly while this parameter remains pending
+/// in BEDIT; saving and editing again within the same session is supported (BSAVE replaces the
+/// same pair). The editor only toggles already-controlled handles; an older non-pending graph's
+/// states still require a separate editing feature.
 #[derive(Default)]
 struct VisibilityParameterM;
 
@@ -824,6 +833,101 @@ fn has_parameter(s: &Session) -> std::result::Result<(), String> {
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// `bparameter.visibility.states` needs a pending Visibility parameter in this BEDIT session.
+/// It can be called before or after BSAVE (then BSAVE again to persist the update). It cannot
+/// edit an older saved graph's non-pending states; the node-based path does not support them yet.
+fn has_pending_visibility(s: &Session) -> std::result::Result<(), String> {
+    editing(s)?;
+    match s.state() {
+        Ok(st) => {
+            let be = st.block_edit.as_ref().ok_or("The Block Editor is not open.")?;
+            if matches!(be.pending_param, Some(PendingParam::Visibility(_))) {
+                Ok(())
+            } else {
+                Err("Place a Visibility parameter first (BPARAMETER type \"visibility\").".into())
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Sane cap on a Visibility parameter's own state count: generous for real authoring, small
+/// enough to keep validation and storage bounded against a hostile request (input-derived
+/// numbers are hostile — see AGENTS.md).
+const MAX_VISIBILITY_STATES: usize = 64;
+
+/// Parses a `states` JSON array into [`VisibilityStateDef`]s, shared by fresh authoring
+/// (`run_bparameter` type "visibility") and [`run_bparameter_visibility_states`]'s own in-place
+/// edit of a still-pending parameter. Rejects fewer than 2 states, more than
+/// [`MAX_VISIBILITY_STATES`], an empty or duplicate state name, and a non-array-of-handles
+/// `visible` — never panics on any of them. `controlled`, when given, further restricts every
+/// state's `visible` entries to that already-known set: the in-place edit path's own scope (see
+/// `bparameter.visibility.states`'s own doc comment). `None` for fresh authoring, where
+/// `visible` instead seeds the forthcoming `controlled` set and has nothing yet to be checked
+/// against.
+fn parse_visibility_states(cmd: &str, states_val: &[Value], controlled: Option<&[Handle]>) -> Result<Vec<VisibilityStateDef>> {
+    if states_val.len() < 2 {
+        return Err(bad(cmd, "`states` needs at least 2 entries"));
+    }
+    if states_val.len() > MAX_VISIBILITY_STATES {
+        return Err(bad(cmd, format!("`states` can have at most {MAX_VISIBILITY_STATES} entries")));
+    }
+    let mut states = Vec::with_capacity(states_val.len());
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for st in states_val {
+        let name = st.get("name").and_then(Value::as_str).ok_or_else(|| bad(cmd, "each state needs a `name`"))?.trim().to_string();
+        if name.is_empty() {
+            return Err(bad(cmd, "a state's `name` must not be empty"));
+        }
+        if !seen_names.insert(name.clone()) {
+            return Err(bad(cmd, format!("duplicate state name `{name}`")));
+        }
+        let visible = match st.get("visible") {
+            None => Vec::new(),
+            Some(v) => v
+                .as_array()
+                .ok_or_else(|| bad(cmd, "a state's `visible` must be an array of object handles"))?
+                .iter()
+                .map(handle_value)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| bad(cmd, "a state's `visible` must be an array of object handles"))?,
+        };
+        if let Some(controlled) = controlled
+            && let Some(h) = visible.iter().find(|h| !controlled.contains(h))
+        {
+            return Err(bad(cmd, format!("state `{name}`'s `visible` handle {} is not in the parameter's controlled set", h.hex())));
+        }
+        states.push(VisibilityStateDef { name, visible });
+    }
+    Ok(states)
+}
+
+/// `bparameter.visibility.states`'s own run: see its `CommandSpec::params` doc comment for the
+/// request shape and scope (already-controlled handles only, a pending parameter in this BEDIT session).
+fn run_bparameter_visibility_states(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "bparameter.visibility.states";
+    let object = p.as_object().ok_or_else(|| bad(cmd, "Requires an object."))?;
+    if object.keys().any(|key| key != "states") {
+        return Err(bad(cmd, "Only `states` can be edited here."));
+    }
+    let states_val = p.get("states").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`states` (at least 2, each {name, visible}) is required"))?;
+    let st = s.state()?;
+    let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    let controlled = match &be.pending_param {
+        Some(PendingParam::Visibility(v)) => v.controlled.clone(),
+        _ => return Err(bad(cmd, "Place a Visibility parameter first (BPARAMETER type \"visibility\").")),
+    };
+    let states = parse_visibility_states(cmd, states_val, Some(&controlled))?;
+    let st = s.state_mut()?;
+    let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    match &mut be.pending_param {
+        Some(PendingParam::Visibility(v)) => v.states = states,
+        _ => return Err(bad(cmd, "Place a Visibility parameter first (BPARAMETER type \"visibility\").")),
+    }
+    s.echo("Visibility states updated; BSAVE keeps them.");
+    Ok(json!({}))
 }
 
 /// A Linear parameter's optional value-set limits, overlaid onto `base` (the parameter's
@@ -1124,23 +1228,7 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
         let controlled = targets(s, p)?;
         let states_val =
             p.get("states").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`states` (at least 2, each {name, visible}) is required"))?;
-        if states_val.len() < 2 {
-            return Err(bad(cmd, "`states` needs at least 2 entries"));
-        }
-        let mut states = Vec::with_capacity(states_val.len());
-        for st in states_val {
-            let name = st.get("name").and_then(Value::as_str).ok_or_else(|| bad(cmd, "each state needs a `name`"))?.trim().to_string();
-            if name.is_empty() {
-                return Err(bad(cmd, "a state's `name` must not be empty"));
-            }
-            let visible = st
-                .get("visible")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().map(handle_value).collect::<Option<Vec<_>>>())
-                .unwrap_or(Some(Vec::new()))
-                .ok_or_else(|| bad(cmd, "a state's `visible` must be an array of object handles"))?;
-            states.push(VisibilityStateDef { name, visible });
-        }
+        let states = parse_visibility_states(cmd, states_val, None)?;
         PendingParam::Visibility(VisibilityParam {
             at: v3(at),
             label: str_param(p, "label").unwrap_or("Visibility1").trim().to_string(),
@@ -1386,6 +1474,9 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
         let rows = match p.get("rows") {
             Some(rows_val) => {
                 let rows_val = rows_val.as_array().ok_or_else(|| bad(cmd, "`rows` must be an array of [inputValue, outputValue] pairs"))?;
+                if rows_val.len() > cadcraft_doc::dynblock::MAX_LOOKUP_ROWS {
+                    return Err(bad(cmd, format!("`rows` can have at most {} rows", cadcraft_doc::dynblock::MAX_LOOKUP_ROWS)));
+                }
                 let cell = |v: &Value| -> Result<String> {
                     match v {
                         Value::String(s) => Ok(s.clone()),
@@ -1407,6 +1498,9 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if rows.len() > cadcraft_doc::dynblock::MAX_LOOKUP_ROWS {
             return Err(bad(cmd, format!("`rows` can have at most {} rows", cadcraft_doc::dynblock::MAX_LOOKUP_ROWS)));
+        }
+        if rows.iter().any(|(input, output)| input.trim().is_empty() || output.trim().is_empty()) {
+            return Err(bad(cmd, "every table row needs a non-empty input value and output value"));
         }
         let unmatched = match p.get("unmatched") {
             Some(_) => str_param(p, "unmatched").unwrap_or("Custom").trim().to_string(),

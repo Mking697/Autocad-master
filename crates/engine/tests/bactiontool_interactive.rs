@@ -533,6 +533,11 @@ fn lookup_in_place_edit_hostile_row_counts_refuse_without_panicking_or_changing_
     let too_many: Vec<[String; 2]> = (0..=dynblock::MAX_LOOKUP_ROWS).map(|i| [i.to_string(), i.to_string()]).collect();
     let err = s.execute("bactiontool", &json!({"type": "lookup", "rows": too_many})).expect_err("over-cap rows must be refused");
     assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
+    // Reject blank cells before accepting the pending action, not only at BSAVE.
+    let err = s.execute("bactiontool", &json!({"type": "lookup", "rows": [[" ", "State1"]]})).expect_err("blank input cell must be refused");
+    assert!(err.to_string().contains("non-empty"), "{err}");
+    let err = s.execute("bactiontool", &json!({"type": "lookup", "rows": [["0", ""]]})).expect_err("blank output cell must be refused");
+    assert!(err.to_string().contains("non-empty"), "{err}");
     let after = match &s.state().unwrap().block_edit.as_ref().unwrap().pending_action {
         Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.clone(),
         other => panic!("expected a pending Lookup action, got {other:?}"),

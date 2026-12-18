@@ -1936,3 +1936,163 @@ fn bactiontool_frame_only_edit_preserves_the_stored_selection_even_with_an_unrel
     let m = dynblock::dynamic_block(&st.doc, "STRETCH").unwrap();
     assert_eq!(m.actions.iter().find(|a| a.node == node).unwrap().selection, before_selection);
 }
+
+// ---------------------------------------------------------------------------------------------
+// `bparameter.visibility.states`: edits a pending, unsaved Visibility parameter's own `states`
+// array in place (the Block Authoring Palette's states-list editor goes through this). Scope:
+// it edits only which of the parameter's ALREADY-controlled handles each state shows; it never
+// adds newly-controlled objects, and it refuses once there is no pending Visibility parameter
+// (including once BSAVE has already written one).
+// ---------------------------------------------------------------------------------------------
+
+/// Two controlled lines inside a fresh block, with a pending Visibility parameter placed over
+/// both of them — ready for `bparameter.visibility.states` to edit the pair of default states.
+fn visibility_states_editor() -> (Session, Handle, Handle) {
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    let b = s.execute("line", &json!({"points": [[2, 0], [2, 1]]})).unwrap();
+    let ha = Handle::parse_hex(a["handles"][0].as_str().unwrap()).unwrap();
+    let hb = Handle::parse_hex(b["handles"][0].as_str().unwrap()).unwrap();
+    s.execute("block", &json!({"name": "STATES", "base": [0, 0], "handles": [ha.hex(), hb.hex()], "keep": "retain"})).unwrap();
+    s.execute("insert", &json!({"name": "STATES", "at": [100, 0]})).unwrap();
+    s.execute("bedit", &json!({"name": "STATES"})).unwrap();
+    let st = s.state().unwrap();
+    let doc = st.doc.clone();
+    let ea = doc.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y == l.b.y)).unwrap().handle;
+    let eb = doc.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).unwrap().handle;
+    s.execute(
+        "bparameter",
+        &json!({
+            "type": "visibility", "at": [3, 4], "handles": [ea.hex(), eb.hex()],
+            "states": [{"name": "Visible1", "visible": [ea.hex(), eb.hex()]}, {"name": "Visible2", "visible": []}],
+        }),
+    )
+    .unwrap();
+    (s, ea, eb)
+}
+
+/// A real rename and a real visibility toggle, on a pending (unsaved) Visibility parameter: the
+/// JSON `states` request lands verbatim into `block_edit.pending_param`, and the same edit then
+/// survives BSAVE, a real DXF byte round trip, and a real `dynblock::set_property` state switch
+/// — a reference switching to "Hidden" shows exactly the states-editor's own edited set.
+#[test]
+fn visibility_states_edit_changes_pending_param_and_round_trips_through_dxf() {
+    let (mut s, ea, eb) = visibility_states_editor();
+    let out = s
+        .execute(
+            "bparameter.visibility.states",
+            &json!({
+                "states": [
+                    {"name": "Shown", "visible": [ea.hex(), eb.hex()]},
+                    {"name": "Hidden", "visible": [ea.hex()]},
+                ],
+            }),
+        )
+        .unwrap();
+    assert_eq!(out, json!({}));
+    let be = s.state().unwrap().block_edit.as_ref().unwrap().clone();
+    let Some(cadcraft_engine::blockedit::PendingParam::Visibility(p)) = &be.pending_param else { panic!("expected pending Visibility") };
+    assert_eq!(p.states.len(), 2);
+    assert_eq!((p.states[0].name.as_str(), p.states[0].visible.len()), ("Shown", 2));
+    assert_eq!((p.states[1].name.as_str(), p.states[1].visible.as_slice()), ("Hidden", [ea].as_slice()));
+    // `controlled` itself must not have moved: this command only edits per-state visibility.
+    assert_eq!(p.controlled.len(), 2);
+
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let block = dynblock::dynamic_block(&reopened, "STATES").expect("saved dynamic parameter");
+    let ParameterKind::Visibility { states, .. } = &block.parameters[0].kind else { panic!("expected Visibility") };
+    assert_eq!((states[0].name.as_str(), states[1].name.as_str()), ("Shown", "Hidden"));
+
+    let reference = reopened.model.iter().find(|e| matches!(e.kind, EntityKind::Insert(_))).unwrap().handle;
+    dynblock::set_property(&mut reopened, reference, "Visibility1", "Hidden").unwrap();
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("reference") };
+    let block = reopened.block(&ins.block).unwrap();
+    let leaf = block.entities.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y == l.b.y)).expect("leaf line");
+    let other = block.entities.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).expect("other line");
+    assert!(leaf.common.visible, "the leaf stays visible in the edited-in Hidden state");
+    assert!(!other.common.visible, "the other line was edited out of the Hidden state's own visible set");
+}
+
+#[test]
+fn visibility_states_can_be_reedited_after_bsave_without_duplicating_the_pair() {
+    let (mut s, ea, eb) = visibility_states_editor();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute(
+        "bparameter.visibility.states",
+        &json!({"states": [
+            {"name": "Together", "visible": [ea.hex(), eb.hex()]},
+            {"name": "OnlyOne", "visible": [ea.hex()]},
+        ]}),
+    )
+    .unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "STATES").unwrap();
+    assert_eq!(graph.parameters.len(), 1);
+    let ParameterKind::Visibility { states, .. } = &graph.parameters[0].kind else { panic!("expected Visibility") };
+    assert_eq!(states.iter().map(|state| state.name.as_str()).collect::<Vec<_>>(), ["Together", "OnlyOne"]);
+}
+
+/// Hostile requests never panic and never mutate the pending parameter: fewer than 2 states, an
+/// empty name, a duplicate name, and a `visible` handle outside the parameter's own `controlled`
+/// set (the edit's scope: see `run_bparameter_visibility_states`'s own doc comment) are each
+/// rejected in turn.
+#[test]
+fn visibility_states_edit_rejects_hostile_requests_without_mutation() {
+    let (mut s, ea, eb) = visibility_states_editor();
+    let before = pending(&s);
+    let outside = Handle(0xDEAD_BEEF);
+    let requests = [
+        json!({"states": [{"name": "Only1", "visible": []}]}),
+        json!({"states": [{"name": "", "visible": []}, {"name": "B", "visible": []}]}),
+        json!({"states": [{"name": "Same", "visible": []}, {"name": "Same", "visible": []}]}),
+        json!({"states": [{"name": "A", "visible": [outside.hex()]}, {"name": "B", "visible": []}]}),
+        json!({"states": [{"visible": []}, {"name": "B", "visible": []}]}),
+        json!({"states": [{"name": "A", "visible": "not-an-array"}, {"name": "B", "visible": []}]}),
+        json!({"states": (0..70).map(|i| json!({"name": format!("S{i}"), "visible": []})).collect::<Vec<_>>()}),
+        json!({}),
+        json!("not an object"),
+    ];
+    for request in requests {
+        let error = s.execute("bparameter.visibility.states", &request).unwrap_err();
+        assert!(!matches!(error, EngineError::Internal(..)), "{request}: {error}");
+        assert_eq!(pending(&s), before, "{request}");
+    }
+    // A sane 2-entry request with an in-set handle still succeeds afterwards.
+    s.execute("bparameter.visibility.states", &json!({"states": [{"name": "A", "visible": [ea.hex()]}, {"name": "B", "visible": [eb.hex()]}]}))
+        .unwrap();
+}
+
+/// Refuses outside the Block Editor, with no pending parameter, and once the parameter has
+/// already been BSAVEd — the edit targets only a still-pending, unsaved Visibility parameter.
+#[test]
+fn visibility_states_edit_refuses_without_a_pending_visibility_parameter() {
+    let mut s = Session::new();
+    assert!(matches!(s.execute("bparameter.visibility.states", &json!({"states": []})), Err(EngineError::Disabled(..))));
+
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "NOPARAM", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("bedit", &json!({"name": "NOPARAM"})).unwrap();
+    assert!(matches!(s.execute("bparameter.visibility.states", &json!({"states": []})), Err(EngineError::Disabled(..))));
+
+    // BSAVE keeps `pending_param` around for further edits before BCLOSE (the same recovery
+    // guarantee every other pending parameter type already has — see
+    // `Session::save_block_editor`'s own doc comment); reopening the Block Editor on the saved
+    // block, by contrast, starts a fresh `block_edit` with no pending authoring at all, so the
+    // edit must refuse there.
+    let (mut s, ea, eb) = visibility_states_editor();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bparameter.visibility.states", &json!({"states": [{"name": "A", "visible": [ea.hex()]}, {"name": "B", "visible": [eb.hex()]}]}))
+        .expect("still pending after BSAVE, so the edit still applies");
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    s.execute("bedit", &json!({"name": "STATES"})).unwrap();
+    let error = s
+        .execute("bparameter.visibility.states", &json!({"states": [{"name": "A", "visible": [ea.hex()]}, {"name": "B", "visible": []}]}))
+        .unwrap_err();
+    assert!(!matches!(error, EngineError::Internal(..)));
+}
