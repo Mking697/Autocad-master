@@ -47,6 +47,10 @@ pub struct CmdLine {
     ime_generation: u64,
     /// Whether the command line published an IME context last frame.
     ime_on: bool,
+    /// A right-click "Paste" on the command line asked for the OS clipboard
+    /// ([`crate::shortcut_menus::choose`]); the next `Event::Paste` lands in `buffer` instead of
+    /// running `pasteclip` on the drawing ([`crate::clipboard::shortcut_commands`]).
+    pub pending_paste: bool,
 }
 
 /// The most history lines the command line shows above its bar.

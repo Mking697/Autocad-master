@@ -668,7 +668,7 @@ pub fn parameters_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool)
 
 /// The in-place name editor: focused with the old name selected when it opens, so typing goes
 /// here and not to the command line. `Some` when it closes: the new name on Enter, `""` otherwise.
-fn rename_field(ui: &mut egui::Ui, id: egui::Id, old: &str, buf: &mut String) -> Option<String> {
+pub(crate) fn rename_field(ui: &mut egui::Ui, id: egui::Id, old: &str, buf: &mut String) -> Option<String> {
     // The id must be the same on every frame; `Id::unique` hashes its source deterministically.
     // A `TextEdit` stores its state while it renders, so after requesting focus here the
     // select-all range is loaded from that state and takes effect on the next frame.

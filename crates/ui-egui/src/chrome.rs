@@ -404,6 +404,14 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
         let clip = Rect::from_min_max(r.min, pos2(limit.max(r.left()), r.bottom()));
         let tp = p.with_clip_rect(clip);
         let mut switch = None;
+        let rename_id = crate::shortcut_menus::layout_rename_id();
+        let mut renaming = ui.ctx().data_mut(|d| d.get_temp::<(String, String)>(rename_id));
+        // Only this frame's own edit, if any: the Rename menu item writes `rename_id` directly
+        // into the context during this same frame's `attach()` call for a tab already past in
+        // this loop, so a blind write-back below would clobber a freshly-opened edit with the
+        // stale value read here before the loop started.
+        let mut renaming_touched = false;
+        let mut rename_commit: Option<(String, String)> = None;
         for (i, (name, (g, cut))) in tabs.iter().zip(labels).enumerate() {
             if i > 0 && !shown.contains(&(i - 1)) {
                 continue;
@@ -411,9 +419,30 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
             let w = g.size().x + 26.0;
             let tr = Rect::from_min_size(pos2(x, r.top() + 1.0), vec2(w, r.height() - 2.0)).intersect(clip);
             let active = active_tab == Some(i);
-            let resp = ui.interact(tr, ui.scope_id().with(("lt", i)), Sense::click());
-            if active {
+            let selected = app.layout_selection.iter().any(|n| n == name);
+            // The tab being renamed in place: an editable field instead of the label, with no
+            // click-sense region underneath it (so typing never falls through to a tab switch).
+            let editing_here = renaming.as_ref().is_some_and(|(old, _)| old == name);
+            if editing_here {
+                renaming_touched = true;
+                let (old, mut buf) = renaming.take().unwrap_or_default();
                 tp.rect_filled(tr, 2.0, t.tab_active);
+                let field = tr.shrink2(vec2(4.0, 2.0));
+                let mut done = None;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
+                    done = crate::parametric::rename_field(ui, rename_id.with("te"), &old, &mut buf);
+                });
+                match done {
+                    Some(new_name) if !new_name.is_empty() && new_name != old => rename_commit = Some((old, new_name)),
+                    Some(_) => {}
+                    None => renaming = Some((old, buf)),
+                }
+                x += w + 2.0;
+                continue;
+            }
+            let resp = ui.interact(tr, ui.scope_id().with(("lt", i)), Sense::click());
+            if active || selected {
+                tp.rect_filled(tr, 2.0, if active { t.tab_active } else { t.tab_active.gamma_multiply(0.55) });
             } else if resp.hovered() {
                 tp.rect_filled(tr, 2.0, t.control.gamma_multiply(0.5));
             }
@@ -464,7 +493,21 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
             });
         }
         if let Some(n) = switch {
+            app.layout_selection.clear();
             let _ = app.run("layout.set", json!({ "name": n }));
+        }
+        if let Some((old, new_name)) = rename_commit {
+            let _ = app.run("layout.rename", json!({ "from": old, "to": new_name }));
+        }
+        if renaming_touched {
+            ui.ctx().data_mut(|d| match renaming {
+                Some(r) => {
+                    d.insert_temp(rename_id, r);
+                }
+                None => {
+                    d.remove_temp::<(String, String)>(rename_id);
+                }
+            });
         }
         // A transient message occupies the same bounded readout slot as coordinates.
         // Ellipsis and a tooltip keep either value readable without covering layout tabs.

@@ -52,6 +52,7 @@ fn command_line_menu() {
     assert_eq!(find(&g, "Recent Commands/CIRCLE").map(|f| f.0).as_deref(), Some("circle"));
     assert!(find(&g, "Recent Commands/LINE").is_some());
     assert!(find(&g, "Dynamic Input").is_some() && find(&g, "Command History").is_some());
+    assert!(find(&g, "Paste").is_some_and(|(_, e)| e), "Paste is always offered: the OS clipboard isn't known until requested");
     assert!(find(&g, "Copy History").is_some_and(|(_, e)| e));
     choose(&mut app, &g, "Lines of Command History/5");
     assert_eq!(app.ui.history_lines, 5);
@@ -91,14 +92,19 @@ fn layout_tab_menu() {
     let model = sm::layout_tab_entries(&app, "Model");
     assert!(find(&model, "New Layout").is_some() && find(&model, "From Template...").is_some());
     assert!(find(&model, "Delete Layout").is_none() && find(&model, "Rename Layout").is_none(), "the model tab stays");
+    assert!(find(&model, "Select All Layouts").is_none(), "Model has nothing to select");
 
-    // Rename asks for the new name on the command line.
+    // Rename starts an in-place edit (the text field lives in chrome.rs's status bar; the menu
+    // only arms it): it writes the rename-field state the status bar reads, not the command line.
     let first = before[0].clone();
     let g = sm::layout_tab_entries(&app, &first);
-    choose(&mut app, &g, "Rename Layout");
-    assert!(app.session.prompt_text().contains("new layout name"), "{}", app.session.prompt_text());
-    app.cmdline("Sheet A");
-    assert!(layout_names(&app).contains(&"Sheet A".to_string()), "{:?}", layout_names(&app));
+    let ctx = egui::Context::default();
+    let (id, enabled) = find(&g, "Rename Layout").unwrap();
+    assert!(enabled);
+    sm::choose(&mut app, &ctx, &id);
+    assert!(app.session.running.is_none(), "no command starts: the rename stays in the UI");
+    let state = ctx.data_mut(|d| d.get_temp::<(String, String)>(sm::layout_rename_id()));
+    assert_eq!(state, Some((first.clone(), first.clone())));
 
     let second = before[1].clone();
     let g = sm::layout_tab_entries(&app, &second);
@@ -110,8 +116,26 @@ fn layout_tab_menu() {
     assert_eq!(layout_names(&app).len(), n + 1);
     assert!(matches!(app.session.state().unwrap().space, cadcraft_doc::Space::Paper(_)), "the new layout is current");
 
-    // Page Setup acts on the right-clicked tab.
-    let g = sm::layout_tab_entries(&app, "Sheet A");
+    // Select All Layouts selects every real layout (not Model), for Move or Copy to act on.
+    let g = sm::layout_tab_entries(&app, &first);
+    choose(&mut app, &g, "Select All Layouts");
+    let mut selected = app.layout_selection.clone();
+    selected.sort();
+    let mut expect = layout_names(&app);
+    expect.sort();
+    assert_eq!(selected, expect);
+
+    // Move or Copy opens the dialog, pre-loaded with the whole selection.
+    assert!(find(&g, "Move or Copy...").is_some());
+    choose(&mut app, &g, "Move or Copy...");
+    assert_eq!(app.ui.dialog.as_deref(), Some("layoutmove"));
+    let dlg = app.layout_move_dlg.clone().unwrap();
+    let mut names = dlg.names.clone();
+    names.sort();
+    assert_eq!(names, expect, "the whole selection, not just the right-clicked tab");
+
+    // Page Setup and Print still act on the right-clicked tab.
+    let g = sm::layout_tab_entries(&app, &first);
     assert!(find(&g, "Page Setup Manager...").is_some() && find(&g, "Print...").is_some());
 }
 
