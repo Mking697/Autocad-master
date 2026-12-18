@@ -312,6 +312,10 @@ pub struct CadApp {
     pub alias_dlg: Option<aliasdlg::AliasDlgState>,
     /// The Object Grouping dialog while open ([`groupdlg`]).
     pub group_dlg: Option<groupdlg::GroupDlgState>,
+    /// The Block Authoring Palette's Lookup action row editor, staged before "Save Table"
+    /// ([`authoring_palette::lookup_table_editor`]); `None` when no pending Lookup action's
+    /// table is being edited.
+    pub lookup_table: Option<authoring_palette::LookupTableForm>,
     /// The Hatch and Gradient dialog while open or picking ([`hatchdlg`]).
     pub hatch_dlg: Option<hatchdlg::HatchDlgState>,
     /// The Edit Block Definition dialog ([`bedit`]).
@@ -373,6 +377,7 @@ impl CadApp {
             gpu_notice: None,
             alias_dlg: None,
             group_dlg: None,
+            lookup_table: None,
             hatch_dlg: None,
             bedit: bedit::State::default(),
             workspaces: workspaces::Registry::default(),

@@ -428,3 +428,127 @@ fn lookup_interactive_same_point_twice_reprompts_without_authoring() {
     assert!(s.running.is_some(), "the endpoint prompt stays up for a retry");
     assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
 }
+
+/// A pending Lookup action's table can be re-authored in place (the Block Authoring Palette's
+/// row editor's own commit path): a follow-up `bactiontool` call omitting `input` replaces
+/// `rows`/`unmatched`/`name` without re-picking the two points, and the result still writes the
+/// same three graph members (input parameter, Lookup parameter, Lookup action) BSAVE always
+/// does — round-tripped through a real DXF write and read.
+#[test]
+fn lookup_in_place_edit_replaces_rows_unmatched_and_name_and_round_trips_through_dxf() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+    s.set_selection(Vec::new());
+    s.execute(
+        "bactiontool",
+        &json!({"type": "lookup", "input": {"base": [0.0, 0.0], "end": [4.0, 0.0]}, "rows": [["0", "State1"], ["4", "State2"]], "unmatched": "Custom"}),
+    )
+    .unwrap();
+    let before_input = match &s.state().unwrap().block_edit.as_ref().unwrap().pending_action {
+        Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.input.clone(),
+        other => panic!("expected a pending Lookup action, got {other:?}"),
+    };
+    // The in-place edit omits `input` entirely: it must reuse the already-authored one rather
+    // than requiring the two points to be re-picked.
+    s.execute(
+        "bactiontool",
+        &json!({"type": "lookup", "rows": [["0", "Small"], ["4", "Medium"], ["8", "Large"]], "unmatched": "Other", "name": "SizeLookup"}),
+    )
+    .unwrap();
+    let after = match &s.state().unwrap().block_edit.as_ref().unwrap().pending_action {
+        Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.clone(),
+        other => panic!("expected a pending Lookup action, got {other:?}"),
+    };
+    assert_eq!(after.input, before_input, "the input parameter is reused, not re-authored");
+    assert_eq!(
+        after.rows,
+        vec![("0".to_string(), "Small".to_string()), ("4".to_string(), "Medium".to_string()), ("8".to_string(), "Large".to_string())]
+    );
+    assert_eq!(after.unmatched, "Other");
+    assert_eq!(after.name, "SizeLookup");
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": false})).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "STRETCH").unwrap();
+    assert_eq!(graph.parameters.len(), 2, "the Lookup parameter plus its input Linear parameter");
+    assert_eq!(graph.actions.len(), 1);
+    assert_eq!(graph.actions[0].name, "SizeLookup");
+    let dynblock::ActionKind::Lookup { rows, columns } = &graph.actions[0].kind else { panic!("Lookup action") };
+    assert_eq!(rows.len(), 3, "the updated 3-row table, not the create call's original 2 rows");
+    assert_eq!(columns.iter().find(|c| c.lookup).map(|c| c.unmatched.as_str()), Some("Other"));
+}
+
+/// Omitting a field on the in-place edit keeps its current value instead of resetting it to the
+/// create path's own hardcoded defaults ("Custom"/"Lookup1") — editing only `rows` must not
+/// silently rename an already-named table or drop a custom `unmatched` label.
+#[test]
+fn lookup_in_place_edit_omitted_fields_keep_their_current_value_not_create_defaults() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+    s.set_selection(Vec::new());
+    s.execute(
+        "bactiontool",
+        &json!({
+            "type": "lookup",
+            "input": {"base": [0.0, 0.0], "end": [4.0, 0.0]},
+            "rows": [["0", "State1"], ["4", "State2"]],
+            "unmatched": "Already Custom",
+            "name": "KeptName",
+        }),
+    )
+    .unwrap();
+    // Only `rows` is sent; `unmatched`/`name` must stay as they were, not revert to the create
+    // path's "Custom"/"Lookup1" defaults.
+    s.execute("bactiontool", &json!({"type": "lookup", "rows": [["0", "Only"]]})).unwrap();
+    let after = match &s.state().unwrap().block_edit.as_ref().unwrap().pending_action {
+        Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.clone(),
+        other => panic!("expected a pending Lookup action, got {other:?}"),
+    };
+    assert_eq!(after.rows, vec![("0".to_string(), "Only".to_string())]);
+    assert_eq!(after.unmatched, "Already Custom");
+    assert_eq!(after.name, "KeptName");
+}
+
+/// Hostile row counts never panic: an in-place edit beyond `MAX_LOOKUP_ROWS`, or down to zero
+/// rows, is refused with a normal error and leaves the previously pending table untouched.
+#[test]
+fn lookup_in_place_edit_hostile_row_counts_refuse_without_panicking_or_changing_pending_table() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+    s.set_selection(Vec::new());
+    s.execute(
+        "bactiontool",
+        &json!({"type": "lookup", "input": {"base": [0.0, 0.0], "end": [4.0, 0.0]}, "rows": [["0", "State1"], ["4", "State2"]]}),
+    )
+    .unwrap();
+    let before = match &s.state().unwrap().block_edit.as_ref().unwrap().pending_action {
+        Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.clone(),
+        other => panic!("expected a pending Lookup action, got {other:?}"),
+    };
+    // Empty rows.
+    let err = s.execute("bactiontool", &json!({"type": "lookup", "rows": []})).expect_err("empty rows must be refused");
+    assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
+    // One past the cap, built without allocating anywhere close to a hostile amount up front.
+    let too_many: Vec<[String; 2]> = (0..=dynblock::MAX_LOOKUP_ROWS).map(|i| [i.to_string(), i.to_string()]).collect();
+    let err = s.execute("bactiontool", &json!({"type": "lookup", "rows": too_many})).expect_err("over-cap rows must be refused");
+    assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
+    let after = match &s.state().unwrap().block_edit.as_ref().unwrap().pending_action {
+        Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.clone(),
+        other => panic!("expected a pending Lookup action, got {other:?}"),
+    };
+    assert_eq!(after, before, "a refused edit must not change the still-pending table");
+}
+
+/// Omitting `input` when there is no pending Lookup action at all (nothing to reuse) is refused
+/// rather than authoring a Lookup action with no input parameter.
+#[test]
+fn lookup_action_without_input_and_without_an_existing_pending_action_is_refused() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+    s.set_selection(Vec::new());
+    let err = s.execute("bactiontool", &json!({"type": "lookup", "rows": [["0", "State1"]]})).expect_err("no input and nothing pending to reuse");
+    assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
+    assert!(err.to_string().contains("input"), "{err}");
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+}
