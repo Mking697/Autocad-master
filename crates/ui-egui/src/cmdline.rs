@@ -294,6 +294,10 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
         return;
     }
     let events = ctx.input(|i| i.events.clone());
+    // Some hosts send both a Space key and its text event; others send only the key.
+    // Let the text event own the paired press so it cannot submit twice (and repeat
+    // the last command at Command: after the first command finishes).
+    let space_has_text = events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == " "));
     let selection = app.session.selection();
     app.cmd.watch_selection(&selection);
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
@@ -332,7 +336,15 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                     continue;
                 }
                 egui::Event::Key { key: Key::ArrowDown | Key::ArrowUp, pressed: true, .. } => {}
-                // Space arrives as a key and as text; the text picks.
+                // Space arrives as a key and sometimes also as text; the text picks.
+                egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. }
+                    if !space_has_text && !text_prompt && !(modifiers.alt || modifiers.ctrl || modifiers.command) =>
+                {
+                    if let Some(k) = app.cmd.options.as_ref().and_then(|m| m.current()).map(str::to_owned) {
+                        pick_option(app, k);
+                    }
+                    continue;
+                }
                 egui::Event::Key { key: Key::Space, .. } => {}
                 egui::Event::Text(_) | egui::Event::Key { pressed: true, .. } => app.cmd.options = None,
                 _ => {}
@@ -362,6 +374,13 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
             egui::Event::Ime(_) => {}
             egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => match key {
                 Key::Enter => submit(app),
+                Key::Space if !(modifiers.alt || modifiers.ctrl || modifiers.command) && !space_has_text && app.cmd.preedit.is_empty() => {
+                    if text_prompt {
+                        app.cmd.buffer.push(' ');
+                    } else {
+                        submit(app);
+                    }
+                }
                 Key::Escape => {
                     app.cmd.buffer.clear();
                     app.cmd.preedit.clear();
@@ -786,6 +805,63 @@ mod tests {
         // Back to selecting objects: the next frame lets the IME go, so it can't swallow ASCII typing.
         let out = frame(&mut app, &ctx, Vec::new());
         assert!(out.platform_output.ime.is_none());
+    }
+
+    #[test]
+    fn a_single_space_key_starts_the_typed_command() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![Event::Text("line".into())]);
+        assert_eq!(app.cmd.buffer, "line");
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        assert_eq!(app.session.running.as_ref().map(|r| r.id.as_str()), Some("line"));
+        assert!(app.cmd.buffer.is_empty());
+    }
+
+    #[test]
+    fn paired_space_key_and_text_submit_the_command_only_once() {
+        let ctx = egui::Context::default();
+        let mut expected = CadApp::new(Session::new(), crate::Services::default());
+        frame(&mut expected, &ctx, vec![Event::Text("line".into())]);
+        frame(&mut expected, &ctx, vec![Event::Text(" ".into())]);
+
+        let ctx = egui::Context::default();
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        frame(&mut app, &ctx, vec![Event::Text("line".into())]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                Event::Text(" ".into()),
+            ],
+        );
+        assert_eq!(app.session.running.as_ref().map(|r| r.id.as_str()), Some("line"));
+        assert_eq!(app.session.log, expected.session.log);
+        assert_eq!(app.session.prompt_text(), expected.session.prompt_text());
+        assert_eq!(app.cmd.history, expected.cmd.history);
+    }
+
+    #[test]
+    fn space_at_a_free_text_prompt_inserts_text_instead_of_submitting() {
+        use cadcraft_engine::geom::Vec2;
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.run("text", serde_json::json!({"at": [0, 0], "text": "HELLO", "height": 2.5})).unwrap();
+        app.start("textedit");
+        app.session.input(Input::Point(Vec2::new(1.0, 1.0))).unwrap();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![Event::Text("new".into())]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+        );
+        assert_eq!(app.cmd.buffer, "new ");
+        assert_eq!(app.session.current_prompt().map(|p| p.message).as_deref(), Some("Enter new text"));
     }
 
     #[test]
