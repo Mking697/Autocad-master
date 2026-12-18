@@ -69,6 +69,111 @@ fn editor_for(action: &str) -> Session {
     s
 }
 
+fn saved_lookup() -> Session {
+    let mut s = Session::new();
+    s.execute("bedit", &json!({"name":"EDIT", "create":true})).unwrap();
+    s.execute("bparameter", &json!({"type":"lookup", "at":[1,2]})).unwrap();
+    s.execute("bactiontool", &json!({"type":"lookup", "input":{"base":[0,0], "end":[4,0]}, "rows":[["0","Small"],["4","Large"]]})).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save":true})).unwrap();
+    let d = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc().unwrap()).as_bytes()).unwrap();
+    let mut s = Session::new();
+    s.state_mut().unwrap().doc = Arc::new(d);
+    s.execute("bedit", &json!({"name":"EDIT"})).unwrap();
+    s
+}
+
+#[test]
+fn saved_lookup_table_edits_rows_and_names_without_recreating_graph() {
+    let mut s = saved_lookup();
+    let before = s.doc().unwrap().foreign.clone();
+    let graph = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap();
+    let action = graph.actions.iter().find(|a| matches!(a.kind, dynblock::ActionKind::Lookup { .. })).unwrap();
+    let node = action.node;
+    let handle = action.handle;
+    s.execute("bactiontool", &json!({"node":node,"rows":[["0","Tiny"],["2","Medium"],["4","Large"]],"unmatched":"Other","name":"Sizes"})).unwrap();
+    let after = s.doc().unwrap().foreign.clone();
+    assert_eq!(after.records, before.records);
+    for old in &before.objects {
+        let new = after.objects.iter().find(|o| o.handle == old.handle).unwrap();
+        assert_eq!(new.kind, old.kind);
+        assert_eq!(new.native_dwg, old.native_dwg);
+        if old.handle != handle {
+            assert_eq!(new, old);
+        }
+    }
+    assert_eq!(after.objects.len(), before.objects.len());
+    let old_action = before.objects.iter().find(|o| o.handle == handle).unwrap();
+    let new_action = after.objects.iter().find(|o| o.handle == handle).unwrap();
+    // The action name is owned by AcDbBlockElement (300); every other raw group is stable.
+    assert_eq!(
+        old_action.tags.iter().filter(|t| !matches!(t.code, 92 | 302 | 305 | 300)).collect::<Vec<_>>(),
+        new_action.tags.iter().filter(|t| !matches!(t.code, 92 | 302 | 305 | 300)).collect::<Vec<_>>()
+    );
+    s.execute("bclose", &json!({"save":true})).unwrap();
+    let d = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc().unwrap()).as_bytes()).unwrap();
+    let result = dynblock::dynamic_block(&d, "EDIT").unwrap();
+    assert_eq!(result.parameters, graph.parameters);
+    let action = result.actions.iter().find(|a| a.node == node).unwrap();
+    assert_eq!(action.handle, handle);
+    assert_eq!(action.name, "Sizes");
+    assert!(
+        matches!(&action.kind, dynblock::ActionKind::Lookup { rows, columns } if rows == &vec![vec!["0".to_string(),"Tiny".to_string()],vec!["2".to_string(),"Medium".to_string()],vec!["4".to_string(),"Large".to_string()]] && columns[1].unmatched == "Other")
+    );
+}
+
+#[test]
+fn saved_lookup_rejects_hostile_and_ambiguous_layout_without_mutation() {
+    let mut s = saved_lookup();
+    let node = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap().actions[0].node;
+    for payload in [
+        json!({"node":node,"rows":[]}),
+        json!({"node":node,"rows":[["", "bad"]]}),
+        json!({"node":node,"rows":"bad"}),
+        json!({"node":node,"input":{}}),
+        json!({"node":node,"unmatched":false}),
+        json!({"node":node,"name":"bad\nDXF"}),
+        json!({"node":node,"rows":[["0", "x".repeat(4097)]]}),
+    ] {
+        let before = s.doc().unwrap().foreign.clone();
+        assert!(s.execute("bactiontool", &payload).is_err(), "{payload}");
+        assert_eq!(s.doc().unwrap().foreign, before, "{payload}");
+    }
+    let h = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap().actions[0].handle;
+    let d = s.doc_mut().unwrap();
+    let foreign = Arc::make_mut(&mut d.foreign);
+    foreign.objects.iter_mut().find(|o| o.handle == h).unwrap().tags.push(cadcraft_doc::RawTag { code: 302, value: "stray".into() });
+    let before = s.doc().unwrap().foreign.clone();
+    assert!(s.execute("bactiontool", &json!({"node":node,"rows":[["2","New"]]})).is_err());
+    assert_eq!(s.doc().unwrap().foreign, before);
+}
+
+#[test]
+fn saved_lookup_rejects_duplicate_graph_object_handle_and_preserves_foreign_state() {
+    let mut s = saved_lookup();
+    let node = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap().actions[0].node;
+    let handle = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap().actions[0].handle;
+    let foreign = Arc::make_mut(&mut s.doc_mut().unwrap().foreign);
+    foreign.objects.push(foreign.objects.iter().find(|o| o.handle == handle).unwrap().clone());
+    let before = s.doc().unwrap().foreign.clone();
+    assert!(s.execute("bactiontool", &json!({"node":node,"name":"Unsafe"})).is_err());
+    assert_eq!(s.doc().unwrap().foreign, before);
+}
+
+#[test]
+fn saved_lookup_shrinks_rows_and_noop_keeps_original_raw_tags() {
+    let mut s = saved_lookup();
+    let action = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap().actions[0].clone();
+    let original = s.doc().unwrap().foreign.clone();
+    s.execute("bactiontool", &json!({"node":action.node,"rows":[["0","Small"]]})).unwrap();
+    let changed = s.doc().unwrap().foreign.clone();
+    assert_ne!(changed, original);
+    s.execute("bactiontool", &json!({"node":action.node,"rows":[["0","Small"]]})).unwrap();
+    assert_eq!(s.doc().unwrap().foreign, changed);
+    let graph = dynblock::dynamic_block(s.doc().unwrap(), "EDIT").unwrap();
+    assert!(matches!(&graph.actions[0].kind, dynblock::ActionKind::Lookup { rows, .. } if rows == &vec![vec!["0".to_string(), "Small".to_string()]]));
+}
+
 fn handles(s: &Session) -> Vec<Handle> {
     s.doc().unwrap().model.iter().map(|e| e.handle).collect()
 }
