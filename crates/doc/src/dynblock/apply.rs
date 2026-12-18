@@ -401,11 +401,162 @@ pub fn set_property(d: &mut Drawing, insert: Handle, name: &str, value: &str) ->
     apply(d, insert, &r.definition, &r.values, &plan.set, p.node)
 }
 
+/// Bounded scan/snap scope for an Alignment grip's drag (see [`snapped_alignment_angle`]'s own
+/// doc comment for the exact algorithm): how close the drop point must be to a candidate edge.
+const ALIGNMENT_SNAP_DISTANCE: f64 = 0.5;
+/// How close the raw dragged angle must already be to a candidate edge's own direction (radians,
+/// ~10 degrees) for that edge to qualify at all.
+const ALIGNMENT_SNAP_ANGLE: f64 = 0.174_532_925_199_432_95; // 10 degrees
+
+/// The perpendicular distance from `p` to segment `a`-`b`, clamped to the segment's own extent
+/// (not its infinite extension) — `p`'s distance to the nearer endpoint once the closest point on
+/// the infinite line falls outside the segment. A zero-length segment (`a` == `b`, within
+/// floating-point tolerance) is treated as the single point `a`, never a division by zero.
+fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let len2 = ab.dot(ab);
+    if len2 <= 1e-18 {
+        return p.dist(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.dist(a + ab * t)
+}
+
+/// The angle a straight edge near `drop` snaps an Alignment grip's drag to, instead of the raw
+/// `raw_angle` the drag itself makes — `None` when no edge qualifies, the signal to fall back to
+/// `raw_angle` untouched. See [`alignment_rotation`] for how this feeds into the reference's own
+/// rotation.
+///
+/// Scope (deliberately bounded — see this crate's `AlignmentParam`/`ParameterKind::Alignment`
+/// doc comments: no existing CADCraft code already does geometry-edge snapping for a dynamic
+/// block grip, so a correctly-scoped partial match is the right target here, not a silent full
+/// claim): only Model space's own top-level entities are scanned — no recursing into block
+/// references' own contents, no Paper space layouts — and only straight edges are candidates: a
+/// LINE entity, or one segment of an LWPOLYLINE (including its closing segment when the
+/// polyline is closed). Arcs, splines, and every other curve type are not candidates. An edge
+/// qualifies only when BOTH hold: `drop` is within [`ALIGNMENT_SNAP_DISTANCE`] of it
+/// ([`point_segment_distance`], clamped to the segment's own extent), AND the edge's own
+/// direction — compared modulo a half turn, since an edge read start-to-end or end-to-start must
+/// snap the same way — is within [`ALIGNMENT_SNAP_ANGLE`] of `raw_angle`. Among every qualifying
+/// edge, the nearest one (by distance) wins. Hostile input never panics: a non-finite `drop` or
+/// `raw_angle`, non-finite segment endpoints, and zero-length segments are all skipped rather
+/// than matched.
+fn snapped_alignment_angle(d: &Drawing, drop: Vec2, raw_angle: f64) -> Option<f64> {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    if !(drop.is_finite() && raw_angle.is_finite()) {
+        return None;
+    }
+    let mut best: Option<(f64, f64)> = None; // (distance, the angle to return)
+    let mut consider = |a: Vec2, b: Vec2| {
+        if !(a.is_finite() && b.is_finite()) {
+            return;
+        }
+        let seg = b - a;
+        if seg.len() <= 1e-9 {
+            return;
+        }
+        let dist = point_segment_distance(drop, a, b);
+        if !(dist.is_finite() && dist <= ALIGNMENT_SNAP_DISTANCE) {
+            return;
+        }
+        let edge_angle = seg.y.atan2(seg.x);
+        // Compared modulo a half turn: an edge has no "forward" sense.
+        let half_turn = {
+            let mut diff = (edge_angle - raw_angle).rem_euclid(PI);
+            if diff > FRAC_PI_2 {
+                diff -= PI;
+            }
+            diff.abs()
+        };
+        if half_turn > ALIGNMENT_SNAP_ANGLE {
+            return;
+        }
+        // Snap to whichever of the edge's two directed angles (edge_angle, edge_angle + a half
+        // turn) sits on the same side as the raw drag, so snapping never flips the reference
+        // 180 degrees from what was dragged.
+        let full_turn_diff = {
+            let mut diff = (edge_angle - raw_angle).rem_euclid(2.0 * PI);
+            if diff > PI {
+                diff -= 2.0 * PI;
+            }
+            diff
+        };
+        let snapped = if full_turn_diff.abs() <= FRAC_PI_2 { edge_angle } else { edge_angle + PI };
+        if best.is_none_or(|(d, _)| dist < d) {
+            best = Some((dist, snapped));
+        }
+    };
+    for e in d.model.iter() {
+        match &e.kind {
+            EntityKind::Line(l) => consider(l.a.xy(), l.b.xy()),
+            EntityKind::LwPolyline(pl) => {
+                for w in pl.vertices.windows(2) {
+                    if let [p0, p1] = w {
+                        consider(p0.p, p1.p);
+                    }
+                }
+                if pl.closed
+                    && let (Some(first), Some(last)) = (pl.vertices.first(), pl.vertices.last())
+                {
+                    consider(last.p, first.p);
+                }
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, a)| a)
+}
+
+/// The reference's own new `rotation` (radians, [`crate::Insert::rotation`]) an Alignment grip's
+/// drag to world point `to` sets — real AutoCAD's own align-to-geometry behaviour turns the
+/// *whole reference*, not just the parameter's own stored direction, which is why this writes
+/// `Insert::rotation` directly rather than going through [`Plan`]/`apply` like every other grip
+/// here (there is nothing for an action to carry along: Alignment pairs with no action, same as
+/// `author.rs`'s own `AlignmentParam` doc comment says). `b`/`end` are the parameter's own
+/// current block-local base/end points, `xf` the reference's block-to-world transform, `sx`/`sy`
+/// its scale.
+///
+/// Scope limitation: only a uniform, unmirrored scale (`sx == sy > 0`) is supported — turning a
+/// block-local direction by "the reference's rotation" only holds exactly for that case; a
+/// non-uniform scale shears a rotated direction, so computing a rotation from it would silently
+/// give the wrong angle rather than a merely-unsnapped one. That case returns an error instead
+/// (never a panic, and never a wrong answer).
+///
+/// The angle itself: the raw drag's own angle (from the parameter's own world-space base point
+/// to `to`), snapped to a nearby qualifying edge's direction by [`snapped_alignment_angle`] when
+/// one qualifies, else left as the raw dragged angle unchanged (the required fallback — no edge
+/// found is not an error, nor a no-op).
+fn alignment_rotation(d: &Drawing, xf: Mat3, b: Vec3, end: Vec3, sx: f64, sy: f64, to: Vec2) -> Result<f64, String> {
+    let local_dir = (end - b).xy();
+    if local_dir.len() < 1e-9 {
+        return Err("The alignment parameter has no direction.".into());
+    }
+    let local_angle = local_dir.y.atan2(local_dir.x);
+    let uniform = sx.is_finite() && sy.is_finite() && sx > 0.0 && (sx - sy).abs() <= 1e-9 * sx.abs().max(1.0);
+    if !uniform {
+        return Err("CADCraft can't align a non-uniformly scaled or mirrored reference yet.".into());
+    }
+    let world_base = xf.apply(b.xy());
+    let raw_dir = to - world_base;
+    if raw_dir.len() < 1e-9 {
+        return Err("Alignment must be dragged away from its base point.".into());
+    }
+    let raw_angle = raw_dir.y.atan2(raw_dir.x);
+    let final_angle = snapped_alignment_angle(d, to, raw_angle).unwrap_or(raw_angle);
+    let new_rotation = final_angle - local_angle;
+    if !new_rotation.is_finite() {
+        return Err("Invalid point.".into());
+    }
+    Ok(new_rotation)
+}
+
 /// Drag grip `part` of parameter `node` of dynamic block reference `insert` to `to` (drawing
 /// coordinates), as AutoCAD's dynamic grips do: a distance's end grip (or base grip) changes the
 /// distance by the drag along the parameter, snapped to its value set (both ends move when the
-/// distance is measured from its midpoint); a position grip moves the position. The actions and
-/// lookups follow as for [`set_property`].
+/// distance is measured from its midpoint); a position grip moves the position. An Alignment
+/// parameter's own grip instead turns the whole reference (see [`alignment_rotation`]'s own doc
+/// comment) — a special case, not a `Plan`/`apply` change like the rest of this function. The
+/// actions and lookups of every other kind follow as for [`set_property`].
 pub fn drag_grip(d: &mut Drawing, insert: Handle, node: i32, part: super::GripPart, to: Vec2) -> Result<(), String> {
     use super::GripPart;
     if !to.is_finite() {
@@ -415,8 +566,21 @@ pub fn drag_grip(d: &mut Drawing, insert: Handle, node: i32, part: super::GripPa
     let m = dynamic_block(d, &r.definition).ok_or("Not a dynamic block reference.")?;
     let EntityKind::Insert(ins) = &d.entity(insert).ok_or("No such object.")?.kind else { return Err("Not a block reference.".into()) };
     let base = d.block(&r.definition).map(|b| b.base.xy()).unwrap_or_default();
-    let q = ins.transform(base).inverse().ok_or("The reference has a zero scale.")?.apply(to);
+    let xf = ins.transform(base);
+    let q = xf.inverse().ok_or("The reference has a zero scale.")?.apply(to);
     let p = m.parameters.iter().find(|p| p.node == node).ok_or("The reference has no such parameter.")?;
+    if let (ParameterKind::Alignment { .. }, GripPart::End) = (&p.kind, part) {
+        let Some(Val::Points(b, e)) = current(&m, &r.values, node) else { return Err("The alignment parameter has no points.".into()) };
+        let (sx, sy) = (ins.scale.x, ins.scale.y);
+        let new_rotation = alignment_rotation(d, xf, b, e, sx, sy, to)?;
+        d.modify_entity(insert, |ent| {
+            if let EntityKind::Insert(i) = &mut ent.kind {
+                i.rotation = new_rotation;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let mut plan = Plan::default();
     match (&p.kind, part) {
         (ParameterKind::Linear { values, from_midpoint, label, .. }, GripPart::Base | GripPart::End) => {
@@ -1847,5 +2011,79 @@ mod tests {
         let l = current_line(&d, r);
         assert!((l.a.x - 2.0).abs() < 1e-6 && (l.a.y - 2.0).abs() < 1e-6, "{:?}", l.a);
         assert!((l.b.x - 3.0).abs() < 1e-6 && (l.b.y - 2.0).abs() < 1e-6, "{:?}", l.b);
+    }
+
+    /// A drawing with block "B" (no entities of its own) carrying one hand-authored Alignment
+    /// parameter (graph id 1, grip id 11, same `two_point_param` shape Polar/Xy's own fixtures
+    /// use), and a reference to it with no rotation/scale of its own yet.
+    fn alignment_fixture(base: Vec3, end: Vec3) -> (Drawing, Handle) {
+        fixture_with_param("Alignment1", "BLOCKALIGNMENTPARAMETER", "AcDbBlockAlignmentParameter", base, end, "")
+    }
+
+    /// A straight LINE entity added directly to Model space — the bounded scan scope
+    /// [`snapped_alignment_angle`]'s own doc comment documents (no block-reference contents, no
+    /// Paper space).
+    fn add_model_line(d: &mut Drawing, a: Vec3, b: Vec3) {
+        d.add(&crate::Space::Model, crate::Common::default(), EntityKind::Line(crate::Line { a, b })).expect("a model-space line can be added");
+    }
+
+    #[test]
+    fn alignment_parameter_has_an_end_grip_with_no_label() {
+        let (d, r) = alignment_fixture(Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 0.0));
+        let g = super::super::grips(&d, r);
+        let end = g.iter().find(|g| g.node == 1 && g.part == super::super::GripPart::End).expect("the alignment grip is shown");
+        assert_eq!(end.shape, super::super::GripShape::Rotation);
+        assert_eq!((end.at.x, end.at.y), (6.0, 0.0));
+        assert!(end.property.is_empty(), "Alignment shows no Properties-palette entry");
+    }
+
+    /// Dragging the Alignment grip close to a qualifying edge (within both the distance and
+    /// angle tolerance) snaps the whole reference's own rotation to that edge's exact angle —
+    /// not just the parameter's own stored direction (see `alignment_rotation`'s own doc
+    /// comment for why it writes `Insert::rotation` directly).
+    #[test]
+    fn dragging_an_alignment_grip_near_a_matching_edge_snaps_the_references_rotation() {
+        let (mut d, r) = alignment_fixture(Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 0.0));
+        // A vertical edge near the drop point: angle = exactly 90 degrees.
+        add_model_line(&mut d, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 10.0, 0.0));
+        // A zero-length "edge" at the very same spot: hostile input that must be skipped, not
+        // mistaken for a (degenerate, directionless) match.
+        add_model_line(&mut d, Vec3::new(5.0, 5.0, 0.0), Vec3::new(5.0, 5.0, 0.0));
+        // Dropped within ALIGNMENT_SNAP_DISTANCE of the edge, and the raw drag itself already
+        // within ALIGNMENT_SNAP_ANGLE of the edge's own 90-degree direction (~89.4 degrees here).
+        drag_grip(&mut d, r, 1, super::super::GripPart::End, Vec2::new(5.05, 5.0)).expect("the alignment grip can be dragged");
+        let EntityKind::Insert(ins) = &d.entity(r).expect("still a reference").kind else { panic!("not an insert") };
+        assert!((ins.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{}", ins.rotation);
+    }
+
+    /// Dragging far from any edge (and from one that doesn't qualify) falls back to the raw
+    /// dragged angle — not an error, not a no-op.
+    #[test]
+    fn dragging_an_alignment_grip_far_from_any_edge_uses_the_raw_dragged_angle() {
+        let (mut d, r) = alignment_fixture(Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 0.0));
+        add_model_line(&mut d, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 10.0, 0.0));
+        // Far from the line (which sits at x=5) and at an angle nothing like its 90 degrees.
+        let to = Vec2::new(0.3, -1.7);
+        drag_grip(&mut d, r, 1, super::super::GripPart::End, to).expect("the alignment grip can be dragged");
+        let EntityKind::Insert(ins) = &d.entity(r).expect("still a reference").kind else { panic!("not an insert") };
+        // The parameter's own base is at (5,0) in world coordinates (no rotation/scale yet), and
+        // its own local direction is along +x (angle 0), so the new rotation is simply the raw
+        // drag's own angle from that base point.
+        let expected = (to.y - 0.0).atan2(to.x - 5.0);
+        assert!((ins.rotation - expected).abs() < 1e-9, "{} vs {}", ins.rotation, expected);
+    }
+
+    /// Hostile drag points (NaN, huge finite values) and hostile candidate geometry (zero-length
+    /// and non-finite segments) never panic, whether or not anything ends up qualifying to snap.
+    #[test]
+    fn dragging_an_alignment_grip_with_hostile_input_never_panics() {
+        let (mut d, r) = alignment_fixture(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        add_model_line(&mut d, Vec3::new(2.0, 2.0, 0.0), Vec3::new(2.0, 2.0, 0.0)); // zero-length
+        add_model_line(&mut d, Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)); // non-finite
+        add_model_line(&mut d, Vec3::new(f64::INFINITY, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0)); // non-finite
+        let _ = drag_grip(&mut d, r, 1, super::super::GripPart::End, Vec2::new(1e300, -1e300));
+        let _ = drag_grip(&mut d, r, 1, super::super::GripPart::End, Vec2::new(f64::NAN, 0.0));
+        let _ = drag_grip(&mut d, r, 1, super::super::GripPart::End, Vec2::new(f64::INFINITY, 0.0));
+        let _ = drag_grip(&mut d, r, 1, super::super::GripPart::End, Vec2::new(0.0, 0.0));
     }
 }

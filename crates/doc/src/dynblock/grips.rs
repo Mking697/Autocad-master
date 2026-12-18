@@ -255,10 +255,12 @@ pub fn authoring_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynGrip> {
                     choices: Vec::new(),
                 });
             }
-            // Alignment pairs with no action and shows no grip of its own on a live reference
-            // either (see `ParameterKind::Alignment`'s own doc comment: dragging it and its
-            // geometry-snap behaviour are a future increment, not just an authoring-canvas
-            // gap) — no established shape to mirror here yet, so it draws none.
+            // Alignment pairs with no action and shows no grip of its own on the Block Editor's
+            // own authoring canvas (this function): the authoring-canvas grip set is a
+            // narrower, separately-scoped slice (see this function's own doc comment, F3's
+            // gap). Its live-reference grip (shown on an actual block reference, not here) is
+            // [`grips`]'s own Alignment arm; [`super::apply::drag_grip`]'s own doc comment
+            // covers what dragging it now does.
             _ => {}
         }
         if out.len() >= MAX_GRIPS {
@@ -523,6 +525,36 @@ pub fn grips(d: &Drawing, insert: Handle) -> Vec<DynGrip> {
                         shape: GripShape::Point,
                         at,
                         dir: Vec2::ZERO,
+                        property: String::new(),
+                        choices: Vec::new(),
+                    });
+                }
+            }
+            ParameterKind::Alignment { base, end } => {
+                // Not confirmed against a real BLOCKALIGNMENTPARAMETER grip sample (none was
+                // available on this machine): no label/property either way (see
+                // `ParameterKind::Alignment`'s own doc comment), so this reuses Rotation's own
+                // established shape and placement just above (a single arrow at `end`, pointing
+                // along base->end, no base grip) rather than inventing a new icon — AutoCAD's own
+                // alignment grip is likewise an arrow that swings to the aligned direction. The
+                // real grip id is at index 1 (index 0 is always 0, same convention Rotation and
+                // Polar use: see `author.rs`'s own writer). What dragging it does is
+                // [`super::apply::drag_grip`]'s own Alignment arm (its doc comment gives the
+                // exact, deliberately bounded align-to-geometry scope and tolerances).
+                let (b, e) = match r.values.get(&p.node) {
+                    Some(Value::Points { base, end }) => (*base, *end),
+                    _ => (*base, *end),
+                };
+                if shown(p.node, grip(1)) {
+                    let u = e - b;
+                    let u = if u.len() > 1e-12 { u * (1.0 / u.len()) } else { Vec3::new(1.0, 0.0, 0.0) };
+                    let at = world(e);
+                    out.push(DynGrip {
+                        node: p.node,
+                        part: GripPart::End,
+                        shape: GripShape::Rotation,
+                        at,
+                        dir: toward(e, u),
                         property: String::new(),
                         choices: Vec::new(),
                     });

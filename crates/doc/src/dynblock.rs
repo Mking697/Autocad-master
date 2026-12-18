@@ -115,7 +115,9 @@ pub enum ParameterKind {
     /// label or description group codes at all — only the perpendicular flag (280); unlike every
     /// other two-point parameter here, an Alignment parameter exposes no property in a reference's
     /// Properties palette in real AutoCAD, so [`ParameterKind::label`] correctly returns `None` for
-    /// it, the same as [`ParameterKind::BasePoint`] below.
+    /// it, the same as [`ParameterKind::BasePoint`] below. Its own grip and the geometry-snap
+    /// behaviour of dragging it are [`super::grips::grips`] and [`super::apply::drag_grip`] (the
+    /// latter's own doc comment gives the exact, deliberately bounded snap scope and tolerances).
     Alignment { base: Vec3, end: Vec3 },
     /// Mirrors the objects about the reflection line `base`->`end`: the current state is a
     /// boolean (`base_state_label`/`flipped_state_label` name its two values, "Not flipped"/
