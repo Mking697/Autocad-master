@@ -22,7 +22,8 @@ use super::curves::{handle_param, handle_value};
 use super::table::make_table;
 use super::{CommandSpec, bad, point_param, point_req, str_param};
 use crate::boq::{
-    BoqBlock, DrawingRoomParams, JobSpec, RoomFlashing, RoomSpec, build_job, compile_walls, default_meta_attribs, room_flashing, room_from_drawing,
+    BoqBlock, DrawingRoomParams, JobSpec, RoomFlashing, RoomSpec, build_job, compile_walls, default_door_attribs, default_meta_attribs,
+    room_flashing, room_from_drawing,
 };
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
@@ -52,19 +53,35 @@ const TEMPLATE_PARAMS: &str = "{at: [x,y], attribs?: {TAG: value} (override one 
     pre-filled from the shop defaults `cadcraft_engine::boq::from_drawing` already falls back to \
     when `meta` is absent, so placing one block replaces hand-authoring 8 ATTDEFs by hand.";
 
+/// `boqpuf.insertdoortemplate`'s JSON parameters.
+const DOOR_TEMPLATE_PARAMS: &str = "{at: [x,y], attribs?: {TAG: value} (override one or more of \
+    the 14 shop defaults instead of accepting them)} -> {handle, block} — inserts one BOQPUF \
+    DOOR block reference (defining the block the first time it is used in this drawing) with \
+    every ATTRIB (CLEARW, CLEARH, MODULEW required; LABEL, TYPE, CORE, HAND, SWING, FROMLEFT, \
+    FROMRIGHT, FRAME, CHQHEIGHT, LIFTABOVEFLOOR, LIFTABOVEGROUND optional) pre-filled from the \
+    shop defaults `cadcraft_engine::boq::from_drawing`'s own `default_door_attribs()` documents, \
+    so placing one block replaces hand-authoring 14 ATTDEFs by hand. Unlike the meta template, \
+    these are still REQUIRED fields for a real BOQ (`CLEARW`/`CLEARH`/`MODULEW` must be present \
+    and numeric) — this command only pre-fills sensible starting values, it does not place the \
+    door on any particular wall; the drafter still positions the instance and reviews/edits the \
+    values (door size, hand, swing, frame, etc.) for the actual door being drawn.";
+
 /// The one block definition every `boqpuf.inserttemplate` instance shares.
 pub(super) const META_TEMPLATE_BLOCK: &str = "BOQPUF_META";
+/// The one block definition every `boqpuf.insertdoortemplate` instance shares.
+pub(super) const DOOR_TEMPLATE_BLOCK: &str = "BOQPUF_DOOR";
 /// Vertical spacing between the template's stacked ATTDEF tags, and their text height — both in
 /// the drawing's own linear units (mm, by this module's own drawing convention).
 const TEMPLATE_ROW_SPACING: f64 = 220.0;
 const TEMPLATE_TEXT_HEIGHT: f64 = 150.0;
 
-/// One ATTDEF entity per [`default_meta_attribs`] field, stacked downward from the block's own
-/// origin so the 8 tags read top to bottom once inserted.
-fn meta_template_entities(d: &mut Drawing) -> Vec<Entity> {
+/// One ATTDEF entity per tag/default pair, stacked downward from the block's own origin so the
+/// tags read top to bottom once inserted. Shared by both the meta and door templates — only the
+/// tag/default list differs.
+fn template_entities(d: &mut Drawing, attribs: &[(&'static str, String)]) -> Vec<Entity> {
     let style = d.header.str("TEXTSTYLE", "Standard");
-    default_meta_attribs()
-        .into_iter()
+    attribs
+        .iter()
         .enumerate()
         .map(|(i, (tag, default))| {
             let handle = d.new_handle();
@@ -76,7 +93,7 @@ fn meta_template_entities(d: &mut Drawing) -> Vec<Entity> {
                         insert: Vec3::new(0.0, -(i as f64) * TEMPLATE_ROW_SPACING, 0.0),
                         align_pt: None,
                         height: TEMPLATE_TEXT_HEIGHT,
-                        value: default,
+                        value: default.clone(),
                         rotation: 0.0,
                         width_factor: 1.0,
                         oblique: 0.0,
@@ -96,56 +113,96 @@ fn meta_template_entities(d: &mut Drawing) -> Vec<Entity> {
         .collect()
 }
 
-/// Define [`META_TEMPLATE_BLOCK`] (the 8 ATTDEF tags, shop defaults) if this drawing doesn't
-/// already have it. A second/third/... call is a no-op — every later `inserttemplate` just
-/// places another INSTANCE of the same definition, never a duplicate definition.
-fn ensure_meta_template_block(s: &mut Session) -> Result<()> {
-    if s.doc()?.block(META_TEMPLATE_BLOCK).is_some() {
+/// Define a block named `name` with one ATTDEF per `attribs()` pair and the given `description`,
+/// if this drawing doesn't already have it. A second/third/... call is a no-op — every later
+/// insert just places another INSTANCE of the same definition, never a duplicate definition.
+fn ensure_template_block(s: &mut Session, name: &str, description: &str, attribs: &[(&'static str, String)]) -> Result<()> {
+    if s.doc()?.block(name).is_some() {
         return Ok(());
     }
     let mut d = s.doc()?.clone();
-    let entities = meta_template_entities(&mut d);
-    let mut b = Block::new(META_TEMPLATE_BLOCK);
+    let entities = template_entities(&mut d, attribs);
+    let mut b = Block::new(name);
     b.base = Vec3::ZERO;
-    b.description = "BOQPUF room meta: NAME, H, WALLTH, CEILTH, MODULE, CORNERLEG, MINPANELWIDTH, MAXSPLITPIECES".into();
+    b.description = description.into();
     for e in entities {
         b.entities.push(e);
     }
-    d.blocks.insert(META_TEMPLATE_BLOCK.to_string(), Arc::new(b));
+    d.blocks.insert(name.to_string(), Arc::new(b));
     *s.doc_mut()? = d;
     Ok(())
 }
 
+/// Define [`META_TEMPLATE_BLOCK`] (the 8 ATTDEF tags, shop defaults) if this drawing doesn't
+/// already have it.
+fn ensure_meta_template_block(s: &mut Session) -> Result<()> {
+    ensure_template_block(
+        s,
+        META_TEMPLATE_BLOCK,
+        "BOQPUF room meta: NAME, H, WALLTH, CEILTH, MODULE, CORNERLEG, MINPANELWIDTH, MAXSPLITPIECES",
+        &default_meta_attribs(),
+    )
+}
+
+/// Define [`DOOR_TEMPLATE_BLOCK`] (the 14 ATTDEF tags, shop defaults) if this drawing doesn't
+/// already have it. Attribute-only, same visual convention as [`META_TEMPLATE_BLOCK`] (no drawn
+/// rectangle) — this block is a data carrier placed anywhere, not a door symbol; the drafter
+/// still draws/positions the real door opening on the wall separately, same as today.
+fn ensure_door_template_block(s: &mut Session) -> Result<()> {
+    ensure_template_block(
+        s,
+        DOOR_TEMPLATE_BLOCK,
+        "BOQPUF door: CLEARW, CLEARH, MODULEW required; LABEL, TYPE, CORE, HAND, SWING, FROMLEFT, FROMRIGHT, FRAME, CHQHEIGHT, \
+         LIFTABOVEFLOOR, LIFTABOVEGROUND optional",
+        &default_door_attribs(),
+    )
+}
+
 /// JSON form: `{"at": [x, y], "attribs"?: {...}}`, immediate (no dialog — "programmatic calls
-/// never open dialogs").
-fn run_inserttemplate(s: &mut Session, p: &Value) -> Result<Value> {
-    let at = point_req("boqpuf.inserttemplate", p, "at")?;
-    ensure_meta_template_block(s)?;
+/// never open dialogs"). Shared by both templates — only the command id, block, and
+/// ensure-definition function differ.
+fn run_insert_template(cmd: &str, block: &'static str, ensure: fn(&mut Session) -> Result<()>, s: &mut Session, p: &Value) -> Result<Value> {
+    let at = point_req(cmd, p, "at")?;
+    ensure(s)?;
     let vals = p.get("attribs").and_then(Value::as_object).cloned().unwrap_or_default();
-    let h = crate::cmd::blocks::insert(s, META_TEMPLATE_BLOCK, at, 1.0, 0.0, &vals)?;
-    Ok(json!({ "handle": h.hex(), "block": META_TEMPLATE_BLOCK }))
+    let h = crate::cmd::blocks::insert(s, block, at, 1.0, 0.0, &vals)?;
+    Ok(json!({ "handle": h.hex(), "block": block }))
+}
+
+fn run_inserttemplate(s: &mut Session, p: &Value) -> Result<Value> {
+    run_insert_template("boqpuf.inserttemplate", META_TEMPLATE_BLOCK, ensure_meta_template_block, s, p)
+}
+
+fn run_insertdoortemplate(s: &mut Session, p: &Value) -> Result<Value> {
+    run_insert_template("boqpuf.insertdoortemplate", DOOR_TEMPLATE_BLOCK, ensure_door_template_block, s, p)
 }
 
 /// One-click canvas placement for menu/toolbar invocation — mirrors `draw::PointM`'s single
 /// `Accept::POINT` prompt, the simplest one-point interactive factory in this engine: no
 /// attribute prompts at all, since every value is already the shop default baked into the
 /// block's own ATTDEFs (and `insert`/`insert_with` already fall back to an ATTDEF's own default
-/// value when `values` doesn't state that tag — see `blocks::insert_with`).
-#[derive(Default)]
-struct InsertTemplateM;
+/// value when `values` doesn't state that tag — see `blocks::insert_with`). Shared by both the
+/// meta and door templates — only the block name, ensure-definition function, prompt name/
+/// message differ.
+struct InsertTemplateM {
+    block: &'static str,
+    ensure: fn(&mut Session) -> Result<()>,
+    name: &'static str,
+    message: &'static str,
+}
 
 impl Interactive for InsertTemplateM {
     fn name(&self) -> &'static str {
-        "BOQPUF_INSERTTEMPLATE"
+        self.name
     }
     fn prompt(&self, _s: &Session) -> Prompt {
-        Prompt::new("Specify insertion point for the PUF room meta template", Accept::POINT)
+        Prompt::new(self.message, Accept::POINT)
     }
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         match i {
             Input::Point(p) => {
-                ensure_meta_template_block(s)?;
-                crate::cmd::blocks::insert(s, META_TEMPLATE_BLOCK, p, 1.0, 0.0, &serde_json::Map::new())?;
+                (self.ensure)(s)?;
+                crate::cmd::blocks::insert(s, self.block, p, 1.0, 0.0, &serde_json::Map::new())?;
                 Ok(Step::Done)
             }
             _ => Ok(Step::Continue),
@@ -160,7 +217,26 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "PUF Panel BOQ", "Insert Meta Template..."])
             .alias(&["boqtemplate"])
             .params(TEMPLATE_PARAMS)
-            .interactive(|_| Ok(Box::new(InsertTemplateM))),
+            .interactive(|_| {
+                Ok(Box::new(InsertTemplateM {
+                    block: META_TEMPLATE_BLOCK,
+                    ensure: ensure_meta_template_block,
+                    name: "BOQPUF_INSERTTEMPLATE",
+                    message: "Specify insertion point for the PUF room meta template",
+                }))
+            }),
+        CommandSpec::new("boqpuf.insertdoortemplate", "Insert Door Template...", run_insertdoortemplate)
+            .menu(&["Tools", "PUF Panel BOQ", "Insert Door Template..."])
+            .alias(&["boqdoortemplate"])
+            .params(DOOR_TEMPLATE_PARAMS)
+            .interactive(|_| {
+                Ok(Box::new(InsertTemplateM {
+                    block: DOOR_TEMPLATE_BLOCK,
+                    ensure: ensure_door_template_block,
+                    name: "BOQPUF_INSERTDOORTEMPLATE",
+                    message: "Specify insertion point for the PUF door template",
+                }))
+            }),
     ]
 }
 
@@ -832,7 +908,12 @@ mod tests {
     #[test]
     fn inserttemplate_interactive_single_click_placement() {
         let mut s = Session::new();
-        let mut m = InsertTemplateM;
+        let mut m = InsertTemplateM {
+            block: META_TEMPLATE_BLOCK,
+            ensure: ensure_meta_template_block,
+            name: "BOQPUF_INSERTTEMPLATE",
+            message: "Specify insertion point for the PUF room meta template",
+        };
         assert_eq!(m.prompt(&s).message, "Specify insertion point for the PUF room meta template");
         let step = m.input(&mut s, Input::Point(Vec2::new(250.0, 750.0))).expect("click");
         assert!(matches!(step, Step::Done));
@@ -865,5 +946,146 @@ mod tests {
         let mut s = Session::new();
         assert!(s.execute("boqpuf.inserttemplate", &json!({"at": "not a point"})).is_err());
         assert!(s.execute("boqpuf.inserttemplate", &json!({"at": [f64::NAN, 0.0]})).is_err());
+    }
+
+    // -------- boqpuf.insertdoortemplate --------
+
+    /// JSON round trip: `{"at": [x, y]}` defines the block (first use) and inserts one reference
+    /// whose every ATTRIB already carries the exact shop-default value, matching
+    /// `crate::boq::default_door_attribs()` field for field — not a hand-typed value, not blank.
+    #[test]
+    fn insertdoortemplate_json_round_trip_prefills_every_default() {
+        let mut s = Session::new();
+        let r = s.execute("boqpuf.insertdoortemplate", &json!({"at": [1000.0, 2000.0]})).expect("insertdoortemplate");
+        assert_eq!(r["block"], json!(DOOR_TEMPLATE_BLOCK));
+        let h = cadcraft_doc::Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+        let doc = s.doc().unwrap();
+        let EntityKind::Insert(ins) = &doc.entity(h).unwrap().kind else { panic!("not an INSERT") };
+        assert_eq!(ins.block, DOOR_TEMPLATE_BLOCK);
+        assert_eq!(ins.attribs.len(), 14, "{:?}", ins.attribs);
+        for (tag, default) in default_door_attribs() {
+            let a = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap_or_else(|| panic!("missing {tag}"));
+            assert_eq!(a.text.value, default, "tag {tag}");
+        }
+        // The 3 required tags carry the documented shop-standard numbers, not blanks.
+        let value = |tag: &str| ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap().text.value.clone();
+        assert_eq!(value("CLEARW"), "900");
+        assert_eq!(value("CLEARH"), "2100");
+        assert_eq!(value("MODULEW"), "1180");
+        assert_eq!(value("SWING"), "IN");
+    }
+
+    /// DXF reopen: the inserted instance's 14 ATTRIB tags/values survive a write+read round trip
+    /// through the real file format, not just the in-memory `Session`.
+    #[test]
+    fn insertdoortemplate_survives_a_dxf_reopen_with_every_attrib_intact() {
+        let mut s = Session::new();
+        let r = s.execute("boqpuf.insertdoortemplate", &json!({"at": [500.0, 500.0]})).expect("insertdoortemplate");
+        let h = cadcraft_doc::Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+
+        let text = cadcraft_io::write_dxf(s.doc().unwrap());
+        let reopened = cadcraft_io::read_dxf(text.as_bytes()).expect("read dxf");
+
+        let EntityKind::Insert(ins) = &reopened.entity(h).expect("the instance survives reopen").kind else { panic!("not an INSERT after reopen") };
+        assert_eq!(ins.attribs.len(), 14, "{:?}", ins.attribs);
+        for (tag, default) in default_door_attribs() {
+            let a = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap_or_else(|| panic!("missing {tag} after reopen"));
+            assert_eq!(a.text.value, default, "tag {tag} after reopen");
+        }
+        assert!(reopened.block(DOOR_TEMPLATE_BLOCK).is_some(), "the block definition survives reopen too");
+    }
+
+    /// A second call reuses the existing block definition instead of defining it twice — placing
+    /// several doors' templates never bloats the drawing with duplicate `BOQPUF_DOOR` definitions.
+    #[test]
+    fn insertdoortemplate_reuses_the_same_definition_on_repeated_calls() {
+        let mut s = Session::new();
+        s.execute("boqpuf.insertdoortemplate", &json!({"at": [0.0, 0.0]})).expect("first insert");
+        let defs_after_first = s.doc().unwrap().blocks.keys().filter(|k| k.eq_ignore_ascii_case(DOOR_TEMPLATE_BLOCK)).count();
+        s.execute("boqpuf.insertdoortemplate", &json!({"at": [5000.0, 0.0]})).expect("second insert");
+        let defs_after_second = s.doc().unwrap().blocks.keys().filter(|k| k.eq_ignore_ascii_case(DOOR_TEMPLATE_BLOCK)).count();
+        assert_eq!(defs_after_first, 1);
+        assert_eq!(defs_after_second, 1, "still exactly one definition, not duplicated");
+        let inserts = s.doc().unwrap().model.iter().filter(|e| matches!(&e.kind, EntityKind::Insert(i) if i.block == DOOR_TEMPLATE_BLOCK)).count();
+        assert_eq!(inserts, 2, "but two real instances were placed");
+    }
+
+    /// Both the meta and door templates coexist in the same drawing as two independent block
+    /// definitions — inserting one never defines or touches the other's block.
+    #[test]
+    fn meta_and_door_templates_coexist_as_independent_block_definitions() {
+        let mut s = Session::new();
+        s.execute("boqpuf.inserttemplate", &json!({"at": [0.0, 0.0]})).expect("meta insert");
+        s.execute("boqpuf.insertdoortemplate", &json!({"at": [5000.0, 0.0]})).expect("door insert");
+        let doc = s.doc().unwrap();
+        assert!(doc.block(META_TEMPLATE_BLOCK).is_some());
+        assert!(doc.block(DOOR_TEMPLATE_BLOCK).is_some());
+        assert_ne!(META_TEMPLATE_BLOCK, DOOR_TEMPLATE_BLOCK);
+    }
+
+    /// `attribs` overrides a real door's actual size on top of the shop defaults — a drafter who
+    /// already knows this particular door's real opening, same mechanism as the plain `insert`
+    /// command's own `attribs` parameter.
+    #[test]
+    fn insertdoortemplate_attribs_override_one_field_on_top_of_the_defaults() {
+        let mut s = Session::new();
+        let r = s
+            .execute("boqpuf.insertdoortemplate", &json!({"at": [0.0, 0.0], "attribs": {"CLEARW": "1200", "HAND": "LHS"}}))
+            .expect("insertdoortemplate with override");
+        let h = cadcraft_doc::Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+        let doc = s.doc().unwrap();
+        let EntityKind::Insert(ins) = &doc.entity(h).unwrap().kind else { panic!("not an INSERT") };
+        let value = |tag: &str| ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap().text.value.clone();
+        assert_eq!(value("CLEARW"), "1200");
+        assert_eq!(value("HAND"), "LHS");
+        // Every other tag keeps its shop default, unaffected by the two overrides.
+        assert_eq!(value("CLEARH"), "2100");
+        assert_eq!(value("MODULEW"), "1180");
+        assert_eq!(value("SWING"), "IN");
+    }
+
+    /// Interactive one-click placement: the same command reachable from the menu/toolbar places
+    /// the door template at the clicked point without any attribute prompts.
+    #[test]
+    fn insertdoortemplate_interactive_single_click_placement() {
+        let mut s = Session::new();
+        let mut m = InsertTemplateM {
+            block: DOOR_TEMPLATE_BLOCK,
+            ensure: ensure_door_template_block,
+            name: "BOQPUF_INSERTDOORTEMPLATE",
+            message: "Specify insertion point for the PUF door template",
+        };
+        assert_eq!(m.prompt(&s).message, "Specify insertion point for the PUF door template");
+        let step = m.input(&mut s, Input::Point(Vec2::new(250.0, 750.0))).expect("click");
+        assert!(matches!(step, Step::Done));
+        let doc = s.doc().unwrap();
+        let ins = doc
+            .model
+            .iter()
+            .find_map(|e| match &e.kind {
+                EntityKind::Insert(i) if i.block == DOOR_TEMPLATE_BLOCK => Some(i),
+                _ => None,
+            })
+            .expect("no door template instance was placed");
+        assert_eq!((ins.insert.x, ins.insert.y), (250.0, 750.0));
+        assert_eq!(ins.attribs.len(), 14);
+    }
+
+    /// Hostile/edge-case refusal: a missing `at` is a bad-params error, not a panic, and leaves
+    /// the drawing untouched (no stray block definition from a half-finished attempt).
+    #[test]
+    fn insertdoortemplate_without_at_is_a_bad_params_error_not_a_panic() {
+        let mut s = Session::new();
+        assert!(s.execute("boqpuf.insertdoortemplate", &json!({})).is_err());
+        assert!(s.doc().unwrap().block(DOOR_TEMPLATE_BLOCK).is_none(), "nothing defined on a refused call");
+    }
+
+    /// Hostile/edge-case refusal: a non-numeric point, or a NaN coordinate, is also refused, not
+    /// a panic — `point_req` already filters non-finite points before this command ever runs.
+    #[test]
+    fn insertdoortemplate_with_a_bad_at_is_a_bad_params_error_not_a_panic() {
+        let mut s = Session::new();
+        assert!(s.execute("boqpuf.insertdoortemplate", &json!({"at": "not a point"})).is_err());
+        assert!(s.execute("boqpuf.insertdoortemplate", &json!({"at": [f64::NAN, 0.0]})).is_err());
     }
 }
