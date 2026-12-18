@@ -805,6 +805,50 @@ a phase is fine.
       etc.) still have no equivalent one-click template and are still hand-authored per the
       drawing convention in `from_drawing.rs`'s own doc comment; a future slice could add a
       `boqpuf.insertdoortemplate` the same way.
+- [x] Extra/typed flashing template + a real drawing-read convention for it (2026-12-18): the
+      estimator's "extra flashing" escape hatch (`RoomSpec.extra_flashing: Vec<ExtraFlashing>` —
+      a gutter, a hanging flashing, a second U somewhere, anything the automatic inner/outer/U
+      rule in `boq::flashing::room_flashing` doesn't already cover) previously had NO drawing
+      convention at all (JSON-only) and no template command. Closed both gaps:
+      - New command `boqpuf.insertflashingtemplate` (`crates/engine/src/cmd/boqpuf.rs`, Tools ▸
+        PUF Panel BOQ ▸ Insert Flashing Template..., alias `boqflashtemplate`), same shape as
+        `boqpuf.inserttemplate` exactly: defines `BOQPUF_FLASHING` once, then every call inserts
+        one more instance with all 5 ATTRIBs (`TYPE, MATERIAL, THICKNESS, WIDTH, LENGTH`)
+        pre-filled from `crate::boq::default_flashing_attribs()`. Defaults, all cited from the
+        owner's own `Palen-Suite` repo (ground truth, not invented): `TYPE` = "U Flashing" (first/
+        most common entry of the full 7-item `FLASHING_TYPES` list now documented on
+        `boq::rules::FLASHING_TYPES`, ported from that repo's `core/rules.ts`); `MATERIAL`/
+        `THICKNESS` = PPGI/0.4mm, reusing the existing `boq::rules::default_skin()` (no new
+        hardcoded duplicate); `WIDTH` = 80mm (`boq::rules::DEFAULT_FLASHING_WIDTH`, the shop's
+        flat-strip profile's own flat face, "10x80x10"). `LENGTH` defaults to 0 **on purpose, not
+        a real default** — how much flashing to buy is job-specific, measured off the real
+        drawing/run, and `room_flashing` already skips any `extra_flashing` row with
+        `length <= 0.0`, so an unfilled template silently contributes nothing to the printed BOQ
+        instead of a bogus zero-length line; the estimator must still type in the real figure.
+      - `crates/engine/src/boq/from_drawing.rs`'s `room_from_drawing` now reads extra flashing
+        from the drawing too: an attributed block carrying all 5 tags, given explicitly
+        (`DrawingRoomParams.flashing: Option<Vec<Handle>>`, trusted as-is like `meta`) or
+        auto-detected (every 5-tag INSERT in the boundary's own space whose insertion point falls
+        *inside* the room's own boundary polygon, `cadcraft_geom::point_in_polygon`) becomes one
+        `extra_flashing` entry — several blocks in one room each become their own entry, never
+        merged/averaged. Zero flashing blocks is not an error (`extra_flashing` stays empty, same
+        philosophy as optional `meta`/doors); a present-but-malformed non-numeric THICKNESS/
+        WIDTH/LENGTH is a hard `BadNumber` error, matching the existing meta-attribute pattern.
+        `boqpuf`'s own `fromDrawing.flashing?: [handle]` JSON field exposes it end to end.
+      - The UI's multi-room selection pairing (`crates/ui-egui/src/managers/boqpuf.rs`'s
+        `classify_rooms`) was extended (small, low-risk addition, not a UI rewrite) to also
+        collect selected 5-tag flashing blocks and pair each to its own best boundary
+        (point-in-polygon + nearest-centroid fallback, the same mechanism `meta` already used) —
+        a flashing block near 2+ selected rooms now lands in the correct room's own BOQ, not just
+        whichever room happens to be first. Doors are still never collected from the UI
+        selection (per-room proximity auto-detect already covers that without needing handles).
+      Out of scope / explicitly not done: `LENGTH` still has to be measured/typed by the
+      estimator — no auto-measurement off drawn geometry (e.g. tracing a polyline's own length)
+      exists or was attempted here. `room_from_drawing`'s own single-room auto-detect has no
+      "nearest other room" fallback for a flashing block outside every boundary (by design — at
+      that single-room layer there is nothing else to fall back to; multi-room fallback pairing
+      lives in the UI's `classify_rooms` only, verified by its own
+      `flashing_blocks_near_multiple_rooms_pair_to_the_correct_room_by_geometry` test).
 
 ### Phase 1 — small alpha-adjacent stubs (≈1–5h each, no new subsystem)
 - [x] F1 (colour books only): -LAYER/-ATTEDIT Colorbook keyword (`48cea109`)

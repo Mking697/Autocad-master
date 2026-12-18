@@ -7,10 +7,17 @@
 //! closed LWPOLYLINE is a room boundary; every INSERT with a `WALLTH` attribute is a meta block,
 //! paired to whichever boundary contains its insertion point, nearest centroid as a fallback)
 //! and builds one `boqpuf` `job` with one room per boundary/meta pair — so selecting 2, 5 or 20
-//! rooms at once produces one combined BOQ across all of them, same as selecting just one. Door
-//! blocks are never read from the selection: `fromDrawing`'s own per-room auto-detect (every
+//! rooms at once produces one combined BOQ across all of them, same as selecting just one.
+//! Door blocks are never read from the selection: `fromDrawing`'s own per-room auto-detect (every
 //! `CLEARW`-attributed INSERT within `doorTol` of that room's own walls) already finds the right
-//! doors for every room without being told which handles they are.
+//! doors for every room without being told which handles they are. Extra/typed flashing blocks
+//! (`TYPE`/`MATERIAL`/`THICKNESS`/`WIDTH`/`LENGTH`-attributed INSERTs, the `boqpuf.
+//! insertflashingtemplate` block) ARE collected from the selection and paired to whichever
+//! boundary contains their insertion point (nearest centroid as a fallback, same mechanism as
+//! meta above) — needed because, unlike doors, a flashing item has no "wall" of its own to
+//! auto-detect proximity against once more than one room is in play; `room_from_drawing`'s own
+//! single-room auto-detect (point-in-polygon only, no selection) still covers the one-room case
+//! with zero flashing blocks selected at all.
 
 use cadcraft_doc::{Entity, EntityKind, Handle};
 use cadcraft_geom::{Vec2, point_in_polygon};
@@ -41,6 +48,16 @@ fn insert_point(e: &Entity) -> Option<Vec2> {
     }
 }
 
+/// The same 5 tags `cadcraft_engine::boq::from_drawing`'s own flashing auto-detect recognises
+/// (`TYPE`, `MATERIAL`, `THICKNESS`, `WIDTH`, `LENGTH`) — used here only to pick which selected
+/// extra/typed-flashing blocks pair to which room boundary; `room_from_drawing` itself still does
+/// the real reading/validation once the handle is passed through as `fromDrawing.flashing`.
+const FLASHING_TAGS: [&str; 5] = ["TYPE", "MATERIAL", "THICKNESS", "WIDTH", "LENGTH"];
+
+fn has_flashing_tags(e: &Entity) -> bool {
+    matches!(&e.kind, EntityKind::Insert(ins) if FLASHING_TAGS.iter().all(|t| ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case(t))))
+}
+
 fn centroid(poly: &[Vec2]) -> Vec2 {
     let n = poly.len().max(1) as f64;
     poly.iter().fold(Vec2::ZERO, |a, p| a + *p) / n
@@ -61,18 +78,28 @@ pub(super) struct Rooms {
     /// from shop defaults, not dropped).
     pub(super) boundaries_without_meta: usize,
     metas_without_boundary: usize,
+    /// Extra/typed flashing block handles paired to each boundary, parallel to `pairs` (same
+    /// index) — zero or more per room, unlike `meta`'s single pairing: a room may legitimately
+    /// have several hand-added flashing items. Point-in-polygon/nearest-centroid-fallback, same
+    /// geometric pairing `meta` already uses above.
+    pub(super) flashing: Vec<Vec<Handle>>,
 }
 
 pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
     let Ok(d) = app.session.doc() else {
-        return Rooms { pairs: Vec::new(), boundaries_without_meta: 0, metas_without_boundary: 0 };
+        return Rooms { pairs: Vec::new(), boundaries_without_meta: 0, metas_without_boundary: 0, flashing: Vec::new() };
     };
     let mut boundaries: Vec<(Handle, Vec<Vec2>)> = Vec::new();
     let mut metas: Vec<(Handle, Vec2)> = Vec::new();
+    let mut flashings: Vec<(Handle, Vec2)> = Vec::new();
     for h in app.session.selection() {
         let Some(e) = d.entity(h) else { continue };
         if let Some(poly) = polygon(e) {
             boundaries.push((h, poly));
+        } else if has_flashing_tags(e)
+            && let Some(pt) = insert_point(e)
+        {
+            flashings.push((h, pt));
         } else if has_attrib(e, "WALLTH")
             && let Some(pt) = insert_point(e)
         {
@@ -106,13 +133,44 @@ pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
         }
     }
     let metas_without_boundary = used_meta.iter().filter(|u| !**u).count();
-    Rooms { pairs, boundaries_without_meta, metas_without_boundary }
+
+    // Each flashing block pairs to its own best boundary (not claimed exclusively like `meta` —
+    // several flashing items can legitimately belong to the same room).
+    let mut flashing: Vec<Vec<Handle>> = vec![Vec::new(); boundaries.len()];
+    for (fh, pt) in &flashings {
+        let idx = boundaries.iter().position(|(_, poly)| point_in_polygon(poly, *pt)).or_else(|| {
+            boundaries
+                .iter()
+                .enumerate()
+                .min_by(|(_, (_, a)), (_, (_, b))| {
+                    (centroid(a) - *pt).len().partial_cmp(&(centroid(b) - *pt).len()).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+        });
+        if let Some(i) = idx {
+            flashing[i].push(*fh);
+        }
+    }
+
+    Rooms { pairs, boundaries_without_meta, metas_without_boundary, flashing }
 }
 
-fn job_params(pairs: &[(Handle, Option<Handle>)]) -> Value {
-    let rooms: Vec<Value> =
-        pairs.iter().map(|(b, m)| json!({"fromDrawing": {"boundary": b.hex(), "meta": m.map(|h| json!(h.hex())).unwrap_or(Value::Null)}})).collect();
-    json!({"job": {"jobNo": "", "density": 40.0, "rooms": rooms}})
+fn job_params(rooms: &Rooms) -> Value {
+    let list: Vec<Value> = rooms
+        .pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (b, m))| {
+            let mut room = json!({"fromDrawing": {"boundary": b.hex(), "meta": m.map(|h| json!(h.hex())).unwrap_or(Value::Null)}});
+            if let Some(f) = rooms.flashing.get(i)
+                && !f.is_empty()
+            {
+                room["fromDrawing"]["flashing"] = json!(f.iter().map(|h| h.hex()).collect::<Vec<_>>());
+            }
+            room
+        })
+        .collect();
+    json!({"job": {"jobNo": "", "density": 40.0, "rooms": list}})
 }
 
 /// Show the BOQPUF Check & Export dialog. Returns `None` always, same reasoning as the `boq`
@@ -149,7 +207,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                 .color(egui::Color32::from_rgb(200, 140, 40)),
             );
         }
-        let params = job_params(&rooms.pairs);
+        let params = job_params(&rooms);
         let result = app.run("boqpuf", params);
         match &result {
             Err(e) => {
@@ -173,7 +231,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                     ui.radio_value(&mut xlsx, true, "Excel (.xlsx)");
                     if ui.button("Export").clicked() {
                         let field = if xlsx { "exportXlsx" } else { "exportCsv" };
-                        let mut params = job_params(&rooms.pairs);
+                        let mut params = job_params(&rooms);
                         params[field] = json!(path.clone());
                         msg = Some(match app.run("boqpuf", params) {
                             Ok(_) => format!("Exported to {path}"),
@@ -332,7 +390,7 @@ mod tests {
         assert_eq!(rooms.boundaries_without_meta, 0);
         assert_eq!(rooms.metas_without_boundary, 0);
 
-        let params = job_params(&rooms.pairs);
+        let params = job_params(&rooms);
         assert_eq!(params["job"]["rooms"].as_array().unwrap().len(), 2, "one combined job, both rooms");
         let res = h.app.run("boqpuf", params);
         assert!(res.is_ok(), "{res:?}");
@@ -351,7 +409,7 @@ mod tests {
         assert_eq!(rooms.pairs, vec![(b1, Some(m1)), (b2, None)]);
         assert_eq!(rooms.boundaries_without_meta, 1);
 
-        let params = job_params(&rooms.pairs);
+        let params = job_params(&rooms);
         let res = h.app.run("boqpuf", params).expect("a meta-less boundary still builds a full job");
         assert_eq!(res["blocks"].as_array().unwrap().len(), 2, "the meta-less room still gets its own BOQ block");
     }
@@ -380,7 +438,72 @@ mod tests {
         select(&mut h, &[b]);
         let rooms = classify_rooms(&h.app);
         assert_eq!(rooms.pairs, vec![(b, None)]);
-        let res = h.app.run("boqpuf", job_params(&rooms.pairs)).expect("a bare boundary alone still builds a BOQ");
+        let res = h.app.run("boqpuf", job_params(&rooms)).expect("a bare boundary alone still builds a BOQ");
         assert_eq!(res["blocks"].as_array().unwrap().len(), 1);
+    }
+
+    /// Flashing blocks selected alongside several rooms pair to the correct room by geometry
+    /// (point-in-polygon with centroid fallback, same mechanism as meta pairing above) — mirrors
+    /// the existing multi-room meta pairing test style.
+    #[test]
+    fn flashing_blocks_near_multiple_rooms_pair_to_the_correct_room_by_geometry() {
+        let mut h = harness();
+        let (b1, m1) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
+        let (b2, m2) = draw_room(&mut h, 10_000.0, 0.0, 2000.0, 3000.0, "Chiller Room");
+
+        let flashing_attribs = |r#type: &str| {
+            vec![attrib("TYPE", r#type), attrib("MATERIAL", "PPGI"), attrib("THICKNESS", "0.4"), attrib("WIDTH", "80"), attrib("LENGTH", "2000")]
+        };
+        // One flashing block inside room 1, one inside room 2.
+        let f1 = h
+            .app
+            .session
+            .add_entity(EntityKind::Insert(Insert {
+                block: "BOQPUF_FLASHING".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: flashing_attribs("U Flashing"),
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+        let f2 = h
+            .app
+            .session
+            .add_entity(EntityKind::Insert(Insert {
+                block: "BOQPUF_FLASHING".into(),
+                insert: Vec3::new(11_000.0, 1500.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: flashing_attribs("Gutter Flashing"),
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+
+        select(&mut h, &[b1, m1, b2, m2, f1, f2]);
+        let rooms = classify_rooms(&h.app);
+        assert_eq!(rooms.pairs.len(), 2);
+        let idx1 = rooms.pairs.iter().position(|(b, _)| *b == b1).expect("room 1 present");
+        let idx2 = rooms.pairs.iter().position(|(b, _)| *b == b2).expect("room 2 present");
+        assert_eq!(rooms.flashing[idx1], vec![f1], "flashing inside room 1's boundary pairs to room 1");
+        assert_eq!(rooms.flashing[idx2], vec![f2], "flashing inside room 2's boundary pairs to room 2");
+
+        let params = job_params(&rooms);
+        let res = h.app.run("boqpuf", params).expect("builds with each room's own flashing");
+        let flashing_blocks = res["flashing"].as_array().unwrap();
+        assert_eq!(flashing_blocks.len(), 2);
+        // Each room's own flashing row total includes its extra/typed flashing's 2m run on top
+        // of the automatic inner/outer/U rows, not merged across rooms.
+        for rf in flashing_blocks {
+            assert!(rf["totalRmtr"].as_f64().unwrap() > 2.0, "{rf}");
+        }
     }
 }
