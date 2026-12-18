@@ -982,7 +982,6 @@ fn apply(
                 let raw = (dist.abs() / spacing).round() + 1.0;
                 if raw.is_finite() { (raw.clamp(1.0, MAX_ARRAY_ACTION_COPIES as f64)) as usize } else { MAX_ARRAY_ACTION_COPIES }
             };
-            eprintln!("DEBUG array dx={dx} dy={dy} col_spacing={column_spacing} row_offset={row_offset}");
             let cols = tile_count(dx, *column_spacing);
             // No row axis at all when `row_offset` is zero (the pre-2D-grid shape), even if
             // the connected parameter's own Y displacement moved — a real array action with no
