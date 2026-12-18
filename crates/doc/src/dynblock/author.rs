@@ -191,8 +191,10 @@ pub struct RotateAction {
 /// codes and shows no property in a reference's Properties palette (see
 /// [`super::ParameterKind::Alignment`]'s own doc comment) — and it pairs with no action: in
 /// real AutoCAD it aligns the whole reference with nearby geometry at insertion/drag time
-/// through its own grip, a behaviour this build does not act on yet (its reader already parses
-/// the shape; dragging that grip and the geometry-snap behaviour are a future increment).
+/// through its own grip. [`super::grips::grips`] now gives it that grip, and
+/// [`super::apply::drag_grip`] now gives dragging it a bounded, documented align-to-geometry
+/// behaviour (see that function's own doc comment for the exact scope and tolerances) — this
+/// authoring side (writing the parameter itself) is unaffected by that.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlignmentParam {
     pub base: Vec3,
