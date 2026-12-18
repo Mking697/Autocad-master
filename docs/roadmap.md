@@ -9,6 +9,14 @@ Opus 5.5 agent-hours.
 
 ## Current focus
 
+2026-12-18 bounded update (see `gaps.md` F3/F14 continuation): Lookup row editing,
+Visibility state editing, Alignment's limited edge-snap grip, repeated-evaluation Array grid,
+and multiple pairs per open BEDIT session are implemented. Plot gained a style-table Edit button
+and explicit shaded-viewport limitation. These improve the blocks/plotting gate evidence but do
+not close either gate row; independent AutoCAD file checks and full Plot/Preview fidelity remain.
+The older snapshot of the alpha checklist below is retained as historical estimates, not a
+fresh parity measurement.
+
 1. **Gate and land.** (`cargo fmt` on main is fixed.) Add a PR workflow that runs
    `cargo xtask ci`, then review and land the 47 open PRs, most of them community bug fixes
    (S1–S3). ≈ 15–25 h.

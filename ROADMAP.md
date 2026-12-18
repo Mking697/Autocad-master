@@ -6,6 +6,11 @@ Target is complex professional drafting, then full-product compatibility; P1-001
 with the observed paper-space plotting overlap. Historical percentages/ETAs below are
 not a fresh assessment or a guaranteed delivery date. No phase is accepted yet.
 
+2026-12-18 F3/F14 work landed in bounded slices (Lookup/Visibility editors, Alignment snap
+and Array grid fixes, multiple BSAVEs in one BEDIT session, Plot style-table Edit). The
+pre-alpha gate remains open; see `docs/gaps.md` for exact remaining limitations. No parity
+percentage was recalculated for this update.
+
 **Stage: pre-alpha** · next: alpha, ~1 point (44% → ~45% ready for real work composite; the gate is per-workflow, not the composite) and ~90–145 Opus 5.5 hours away (the four failing core workflows of the [alpha gate](docs/roadmap.md#alpha-gate))
 
 > **Last reviewed:** 2026-12-07 · **Last updated:** 2026-12-12 · **Change:** moderate (targeted re-audit of the rows touched by 38 commits since the 2026-12-07 baseline: Blocks/attributes/xrefs/groups 50% → 61%, Modify 53% → 55%, Hatch 39% → 41%, Layouts/plotting 44% → 48%, UI/UX fidelity 51% → 53%, File formats 34% → 35%; ready for real work 43.1% → 44.3% (≈43% → ≈44%), mainstream 35% → 36%, essentials unchanged at 48%; see [target-app-parity.md](docs/target-app-parity.md) for full evidence) · **Target:** Autodesk AutoCAD 2027
