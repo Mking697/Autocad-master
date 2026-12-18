@@ -14,12 +14,14 @@
 //! `finish`), so authoring code never predicts the file's eventual handles.
 //!
 //! This slice supports authoring any number of parameter/action pairs per block: authoring a
-//! first pair creates a fresh graph; authoring another pair (after BSAVE/BCLOSE committed the
-//! first one, then BEDIT reopened it — see [`author_target`]'s own doc comment for exactly when
-//! this applies) appends the new pair's own graph ids onto the existing, already-validated
-//! graph rather than replacing it; a block whose own xdict already holds dynamic-block-shaped
-//! data this build cannot safely read (from another program, or damaged) is refused rather than
-//! merged with or corrupted.
+//! first pair creates a fresh graph; authoring another pair — whether after BSAVE/BCLOSE
+//! committed the first one and BEDIT reopened it, or later in the SAME still-open BEDIT session
+//! (BSAVE without a BCLOSE in between; `BlockEdit::save_block_editor` in `crates/engine` keeps
+//! the editor's own live document's foreign data in step with what it just wrote, so the next
+//! `author_*` call reads the same committed graph either way) — appends the new pair's own
+//! graph ids onto the existing, already-validated graph rather than replacing it; a block whose
+//! own xdict already holds dynamic-block-shaped data this build cannot safely read (from
+//! another program, or damaged) is refused rather than merged with or corrupted.
 //!
 //! The action moves its whole selection (no per-vertex restriction): `vertices` (`731/94`) stays
 //! empty, because listing an object there with no indices would move *nothing* of it — the
@@ -468,10 +470,9 @@ pub struct VisibilityParam {
 /// Where a new parameter/action pair's objects attach into block `name`: a fresh graph
 /// (nothing authored into it yet, so every graph id in this slice's own numbering starts at 1
 /// as before) or appended into the one already there (one or more pairs already authored, and
-/// currently readable, by any BEDIT session — not necessarily this one; see the module's own
-/// doc comment for when appending actually takes effect, since this editor's own open document
-/// doesn't carry a graph forward from an earlier BSAVE within the SAME still-open session, only
-/// across a BCLOSE/BEDIT reopen), continuing after whichever node ids are already there.
+/// currently readable, by any BEDIT session — including a still-open one that already BSAVEd
+/// at least once, see `BlockEdit::save_block_editor`'s own doc comment in `crates/engine`),
+/// continuing after whichever node ids are already there.
 /// Refuses, changing nothing, when the block's own xdict already holds dynamic-block-shaped
 /// data this build cannot safely read — appending onto it could silently drop or corrupt
 /// something a foreign writer or a damaged file put there that this reader doesn't understand —

@@ -220,6 +220,149 @@ fn a_second_bedit_session_appends_a_second_parameter_action_pair() {
     assert_eq!(m2.actions.len(), 2, "{:?}", m2.actions);
 }
 
+/// The bug this regresses: authoring a second, different parameter/action pair in the SAME
+/// still-open BEDIT session (BSAVE after the first pair, but no BCLOSE before authoring the
+/// second) used to silently discard the first pair at the second BSAVE — `author_target`
+/// (`cadcraft_doc::dynblock::author`) read the editor's own live document, which never saw the
+/// first BSAVE's committed graph until a BCLOSE/BEDIT reopen round-tripped it through the host,
+/// so it took the `Target::Fresh` path again and overwrote pair #1 instead of appending pair #2
+/// onto it. Two different pairs (Point+Move, then Rotation+Rotate), BSAVE after each, no BCLOSE
+/// in between; only after everything is saved does BCLOSE run once, then a DXF round trip. Both
+/// node ids keep incrementing across the two pairs (1, 2 then 3, 4 — not restarting at 1, 2 for
+/// the second pair) and both pairs must be present afterwards with independently working grips.
+#[test]
+fn two_pairs_in_one_continuous_bedit_session_both_survive_bsave_without_bclose_between() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    let leaf_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 0.0 && l.b.x == 2.0 && l.a.y == 0.0)).unwrap();
+        l.handle
+    };
+
+    // Pair #1: Point + Move, authored and BSAVEd first.
+    let r = s.execute("bparameter", &json!({ "type": "point", "at": [2.0, 0.0], "label": "Position1" })).unwrap();
+    assert_eq!(r["node"], 1);
+    let r = s.execute("bactiontool", &json!({ "type": "move", "handles": [swing_in_editor.hex()], "name": "Move1" })).unwrap();
+    assert_eq!(r["node"], 2);
+    s.execute("bsave", &json!({})).unwrap();
+
+    // The Block Editor is still open (no BCLOSE): author pair #2, Rotation + Rotate, on the
+    // other line. The node ids must continue after pair #1's (3, 4), not restart at 1, 2 — the
+    // same proof `next_graph_node` already gives for the BCLOSE+reopen workaround, now required
+    // to hold within one still-open session too.
+    let r = s.execute("bparameter", &json!({ "type": "rotation", "base": [0.0, 0.0], "end": [0.0, 1.0], "label": "Angle1" })).unwrap();
+    assert_eq!(r["node"], 3, "the second pair must continue after the first's node ids, not restart at 1, within the SAME open session");
+    let r = s.execute("bactiontool", &json!({ "type": "rotate", "handles": [leaf_in_editor.hex()], "name": "Rotate1" })).unwrap();
+    assert_eq!(r["node"], 4);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // Both pairs are present, not just the second one.
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is a dynamic block");
+    assert_eq!(m.parameters.len(), 2, "{:?}", m.parameters);
+    assert_eq!(m.actions.len(), 2, "{:?}", m.actions);
+
+    // Both pairs still drive independent, working grips on the same reference.
+    let g = dynblock::grips(s.doc().unwrap(), reference);
+    let at = g.iter().find(|g| g.part == GripPart::At).expect("the Point parameter's own grip is shown");
+    assert_eq!((at.at.x, at.at.y), (102.0, 0.0));
+    let end = g.iter().find(|g| g.part == GripPart::End).expect("the Rotation parameter's end grip is shown");
+    assert_eq!((end.at.x, end.at.y), (100.0, 1.0));
+
+    // Dragging the Point parameter's grip moves only the swing line (pair #1's own selection);
+    // the leaf's own width line, pair #2's selection, is untouched by it.
+    let mut doc = s.doc().unwrap().clone();
+    dynblock::drag_grip(&mut doc, reference, at.node, GripPart::At, cadcraft_geom::Vec2::new(105.0, 3.0)).unwrap();
+    let EntityKind::Insert(ins) = &doc.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let moved_swing = swing(&doc, &ins.block);
+    assert_eq!((moved_swing.a.x, moved_swing.a.y, moved_swing.b.x, moved_swing.b.y), (5.0, 3.0, 5.0, 4.0));
+    let unmoved_leaf =
+        doc.block(&ins.block).unwrap().entities.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y == 0.0 && l.b.y == 0.0));
+    assert!(unmoved_leaf.is_some_and(|e| matches!(&e.kind, EntityKind::Line(l) if (l.a.x, l.b.x) == (0.0, 2.0))));
+
+    // The real proof: both pairs survive a DXF byte round trip, not just the in-memory graph.
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("both pairs survive the DXF round trip");
+    assert_eq!(m2.parameters.len(), 2, "{:?}", m2.parameters);
+    assert_eq!(m2.actions.len(), 2, "{:?}", m2.actions);
+}
+
+/// The same regression, extended to three different pairs (Linear+Stretch, Point+Move,
+/// Rotation+Rotate), each BSAVEd before the next is authored, with no BCLOSE until the very
+/// end: every one of the three must survive, not just the last.
+#[test]
+fn three_pairs_in_one_continuous_bedit_session_all_survive_bsave_without_bclose_between() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    let leaf_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 0.0 && l.b.x == 2.0 && l.a.y == 0.0)).unwrap();
+        l.handle
+    };
+
+    // Pair #1: Linear + Stretch (nodes 1, 2).
+    let r = s.execute("bparameter", &json!({ "type": "linear", "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Width" })).unwrap();
+    assert_eq!(r["node"], 1);
+    let r = s
+        .execute(
+            "bactiontool",
+            &json!({ "type": "stretch", "handles": [swing_in_editor.hex()], "frame": [[1.0, -1.0], [3.0, 2.0]], "name": "Stretch1" }),
+        )
+        .unwrap();
+    assert_eq!(r["node"], 2);
+    s.execute("bsave", &json!({})).unwrap();
+
+    // Pair #2: Point + Move (nodes 3, 4) — still the same open session.
+    let r = s.execute("bparameter", &json!({ "type": "point", "at": [0.0, 0.0], "label": "Position1" })).unwrap();
+    assert_eq!(r["node"], 3);
+    let r = s.execute("bactiontool", &json!({ "type": "move", "handles": [leaf_in_editor.hex()], "name": "Move1" })).unwrap();
+    assert_eq!(r["node"], 4);
+    s.execute("bsave", &json!({})).unwrap();
+
+    // Pair #3: Rotation + Rotate (nodes 5, 6) — still the same open session, no BCLOSE yet.
+    let r = s.execute("bparameter", &json!({ "type": "rotation", "base": [0.0, 0.0], "end": [0.0, 1.0], "label": "Angle1" })).unwrap();
+    assert_eq!(r["node"], 5, "the third pair continues after the first two's node ids");
+    let r = s.execute("bactiontool", &json!({ "type": "rotate", "handles": [leaf_in_editor.hex()], "name": "Rotate1" })).unwrap();
+    assert_eq!(r["node"], 6);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // All three pairs are present.
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is a dynamic block");
+    assert_eq!(m.parameters.len(), 3, "{:?}", m.parameters);
+    assert_eq!(m.actions.len(), 3, "{:?}", m.actions);
+
+    // All three still drive independent, working grips on the same reference.
+    let g = dynblock::grips(s.doc().unwrap(), reference);
+    let stretch_end = g.iter().find(|g| g.part == GripPart::End && g.property == "Width").expect("the Linear parameter's end grip is shown");
+    assert_eq!((stretch_end.at.x, stretch_end.at.y), (102.0, 0.0));
+    let move_at = g.iter().find(|g| g.part == GripPart::At).expect("the Point parameter's own grip is shown");
+    assert_eq!((move_at.at.x, move_at.at.y), (100.0, 0.0));
+    let rotate_end = g.iter().find(|g| g.part == GripPart::End && g.property == "Angle1").expect("the Rotation parameter's end grip is shown");
+    assert_eq!((rotate_end.at.x, rotate_end.at.y), (100.0, 1.0));
+
+    // All three survive a DXF byte round trip too.
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("all three pairs survive the DXF round trip");
+    assert_eq!(m2.parameters.len(), 3, "{:?}", m2.parameters);
+    assert_eq!(m2.actions.len(), 3, "{:?}", m2.actions);
+}
+
 #[test]
 fn bparameter_xy_move_round_trip_moves_only_selected_geometry_on_both_axes() {
     let (mut s, reference, _) = door_block();

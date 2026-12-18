@@ -109,6 +109,17 @@ pub struct BlockEdit {
     /// Authoring at the last successful BSAVE; pending options survive graph regeneration.
     saved_param: Option<PendingParam>,
     saved_action: Option<PendingAction>,
+    /// The editor's own live document's foreign data and handle counter, from just before the
+    /// CURRENT pending parameter/action pair was first committed to the graph (BSAVE, BSAVEAS,
+    /// or a recovery/autosave snapshot) in this still-open session; `None` when the pending
+    /// pair has never been committed yet. [`BlockEdit::compose_base`] rolls the editor's doc
+    /// back to this before composing, so re-authoring the SAME still-pending pair (its content
+    /// possibly having changed, e.g. a Linear parameter later paired with a Stretch action)
+    /// replaces its own prior graph entries in place rather than appending a duplicate of
+    /// itself every time it's resaved unchanged. A fresh BPARAMETER call clears it (`bparam.rs`
+    /// resets it whenever it starts a genuinely new pending pair), so the pair it replaces — now
+    /// finalized — stays in the graph permanently instead of being rolled back too.
+    pub(crate) pending_committed: Option<(Arc<cadcraft_doc::foreign::Foreign>, u64)>,
 }
 
 /// Why a block can't be opened in the Block Editor, if it can't.
@@ -176,6 +187,24 @@ impl BlockEdit {
             }
         }
         out
+    }
+
+    /// `live` (the editor's own current document) with its foreign data and handle counter
+    /// rolled back to before the CURRENT pending pair's own last commit, when it has had one
+    /// (see `pending_committed`'s own doc comment) — so `compose` re-authors the pending pair
+    /// in place instead of appending a duplicate of its own prior version. Only `foreign`/
+    /// `handseed` are rolled back: everything else (the model, any ordinary geometry edits made
+    /// since) stays `live`'s own current state.
+    fn compose_base(&self, live: &Arc<Drawing>) -> Arc<Drawing> {
+        match &self.pending_committed {
+            Some((foreign, handseed)) => {
+                let mut d = (**live).clone();
+                d.foreign = foreign.clone();
+                d.handseed = *handseed;
+                Arc::new(d)
+            }
+            None => live.clone(),
+        }
     }
 
     /// The drawing with the editor's objects saved into block `name` (the edited block, or a new
@@ -337,7 +366,7 @@ impl DocState {
     /// block (it would contain itself): the host drawing alone would lose them.
     pub fn recovery_drawing(&self) -> Result<Arc<Drawing>> {
         match &self.block_edit {
-            Some(be) if self.block_unsaved() => be.compose(&self.doc, &be.name).map(Arc::new),
+            Some(be) if self.block_unsaved() => be.compose(&be.compose_base(&self.doc), &be.name).map(Arc::new),
             Some(be) => Ok(be.host.doc.clone()),
             None => Ok(self.doc.clone()),
         }
@@ -363,6 +392,7 @@ impl DocState {
                 pending_action: None,
                 saved_param: None,
                 saved_action: None,
+                pending_committed: None,
             });
             return Ok(());
         }
@@ -396,6 +426,7 @@ impl DocState {
             pending_action: None,
             saved_param: None,
             saved_action: None,
+            pending_committed: None,
         });
         Ok(())
     }
@@ -422,10 +453,34 @@ impl DocState {
     pub fn save_block_editor(&mut self, as_name: Option<&str>) -> Result<()> {
         let Some(be) = &self.block_edit else { return Err(EngineError::Other("The Block Editor is not open.".into())) };
         let name = as_name.unwrap_or(&be.name).to_string();
-        let d = be.compose(&self.doc, &name)?;
+        // Roll back to before the pending pair's own last commit (if it has had one) before
+        // composing: see `pending_committed`'s and `compose_base`'s own doc comments for why —
+        // in short, so resaving the SAME still-pending pair replaces its prior graph entries
+        // rather than appending a duplicate of itself every time.
+        let base = be.compose_base(&self.doc);
+        let pre_commit = (base.foreign.clone(), base.handseed);
+        let d = be.compose(&base, &name)?;
         let original = d.block(&name).map(|b| b.entities.clone()).unwrap_or_default();
         let name = d.block(&name).map(|b| b.name.clone()).unwrap_or(name);
-        let editor = self.doc.clone();
+        // Carry the composed block's foreign data (the xdict/evaluation-graph tags `author_*`
+        // just wrote or appended to) back into the editor's own live document, not only into
+        // the host's: otherwise the editor keeps reading the pre-save foreign data for the rest
+        // of this still-open BEDIT session, so the NEXT `bparameter`/`bactiontool` pair sees no
+        // graph at all (`dynblock::author_target` takes its `Target::Fresh` path again) and
+        // BSAVE silently overwrites the first pair instead of appending the second one to it.
+        // Closing and reopening the Block Editor happened to dodge this because reopening
+        // re-clones the drawing from the host, which *did* get the composed foreign data.
+        let mut editor = (*self.doc).clone();
+        editor.foreign = d.foreign.clone();
+        // `author_*` mints fresh handles from `d`'s own counter (`Drawing::new_handle`, a plain
+        // field, not part of `foreign`); carrying only `foreign` forward left the editor's own
+        // counter stale, so the NEXT pair's fresh handles collided with this pair's already-
+        // written objects (overwriting one of them, which is what actually broke appending: the
+        // foreign-data fix alone wasn't sufficient — confirmed by instrumenting `compose` and
+        // seeing the second pair's own composed `d` already unreadable before this was added).
+        editor.bump_handseed(cadcraft_doc::Handle(d.handseed));
+        let editor = Arc::new(editor);
+        self.doc = editor.clone();
         let Some(be) = &mut self.block_edit else { return Ok(()) };
         let before = be.host.doc.clone();
         let selection = be.host.selection.clone();
@@ -436,6 +491,9 @@ impl DocState {
         be.saved = editor;
         be.saved_param = be.pending_param.clone();
         be.saved_action = be.pending_action.clone();
+        if be.pending_committed.is_none() {
+            be.pending_committed = Some(pre_commit);
+        }
         be.name = name;
         self.revision += 1;
         Ok(())

@@ -1229,6 +1229,11 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     // A redefined parameter invalidates a previously authored action's connections (graph id 1
     // stays the same here, but the pairing is re-made explicitly by a fresh BACTIONTOOL call).
     be.pending_action = None;
+    // This is a genuinely new pending pair: any earlier pair this replaces has already been
+    // committed by its own prior BSAVE (or never existed), and must stay in the graph
+    // permanently rather than being rolled back the next time something is saved (see
+    // `BlockEdit::pending_committed`'s own doc comment).
+    be.pending_committed = None;
     if is_lookup {
         s.echo("Lookup parameter added; BACTIONTOOL (type \"lookup\") supplies its input parameter and table, BSAVE keeps all three.");
         return Ok(json!({ "node": next_graph_node(s) + 1 }));
