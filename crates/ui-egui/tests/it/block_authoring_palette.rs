@@ -95,7 +95,7 @@ fn parameter_and_action_tabs_start_existing_prompt_machines() {
     let line = h.state().session.doc().unwrap().model.last().unwrap().handle;
     h.get_by_label("Actions").click();
     h.run_steps(3);
-    let button = h.get_by_role_and_label(Role::Button, "Action Tool");
+    let button = h.get_by_role_and_label(Role::Button, "Move Action");
     assert!(!button.accesskit_node().is_disabled());
     button.click();
     h.run_steps(3);
@@ -104,7 +104,7 @@ fn parameter_and_action_tabs_start_existing_prompt_machines() {
     h.state_mut().session.input(Input::Enter).unwrap();
     assert!(matches!(h.state().session.state().unwrap().block_edit.as_ref().unwrap().pending_action, Some(PendingAction::Move(_))));
     h.run_steps(3);
-    assert!(h.get_by_role_and_label(Role::Button, "Action Tool").accesskit_node().is_disabled());
+    assert!(h.get_by_role_and_label(Role::Button, "Move Action").accesskit_node().is_disabled());
     // A fresh editor is needed for another parameter; the pending Point belongs to
     // this editing session until it is saved/closed.
     let mut h = harness();

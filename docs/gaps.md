@@ -37,7 +37,9 @@ Summary:
 6. **AI features** (≈40–80 h): Assistant/Smart Blocks/Markup Assist equivalents on openly
    licensed local models.
 7. **File-format and stability 100%, then owner-dependent verification**: custom-class DWG
-   entities, R12 binary, remaining exchange formats; full stability gate; then the real licensed
+   entities *without same-version native bytes* (readable DWG-origin unknown classes already
+   retain bytes; new DXF-origin classes and cross-version conversion still need an encoder),
+   R12 binary, remaining exchange formats; full stability gate; then the real licensed
    DWG/DXF corpus + AutoCAD black-box check (FF5) and real target-hardware acceptance — these two
    need the owner, not just agent hours, and can't be marked done without the owner's evidence.
 8. **1.0 polish and release**: preferences/workspaces, accessibility, signed packages per
@@ -88,10 +90,15 @@ Breakdown by what's left, cheapest/most-blocking first:
    see F13); ARRAYEDIT item deletion/key-point editing landed 2026-12-14
    (array grip editing itself landed 2026-12-12), and MPOLYGON creation/edit (a real
    `mpolygon`/`mpolygonedit` command pair, not just DXF-import-as-Hatch) landed the same day.
-5. **File-exchange depth for 2D files specifically** (≈100–160 h + owner): whole custom-class DWG
-   entities (acadrust gap), a real licensed DWG/DXF corpus and an actual AutoCAD black-box
-   comparison (needs the owner's files + AutoCAD access — can't be scheduled in agent-hours
-   alone), SHX font metrics wired into real text rendering (the reader already exists, unwired),
+5. **File-exchange depth for 2D files specifically** (≈100–160 h + owner): newly-authored
+   DXF custom-class entities and DWG version conversion when no matching native bytes exist
+   (the unmodified acadrust writer requires same-version raw bytes; readable DWG-origin unknown
+   classes already keep them through `crates/dwg/src/lib.rs::capture_native`/`apply_native` and
+   `crates/io/src/dwg_native.rs`; `dwg_rejects_unsupported_custom_entities_without_mutating_drawing`
+   proves a DXF-origin class fails safely instead of disappearing). A real licensed DWG/DXF
+   corpus and AutoCAD black-box comparison still need the owner's files/acceptance; without a
+   valid custom-class DWG fixture, byte-identical round-tripping is not independently proven.
+   Also SHX font metrics wired into real text rendering (the reader already exists, unwired),
    multileader DWG overrides, pre-R13/PDF import exchange paths.
 6. **UI/UX and stability polish for daily 2D use** (≈45–70 h): `.dxf`-from-Finder open (#158),
    named profile import/export, a full command smoke-test sweep (S5), remaining precision-input
@@ -196,11 +203,31 @@ Remaining in each row (none fully closed by this update): F3 — Lookup paramete
 match arms, no draggable Block Editor canvas UI, Alignment's own real align-to-geometry grip
 behaviour. FF1 — the two limitations disclosed just above were re-verified 2026-12-17 and found
 already not silent (see the FF1 row and its 2026-12-17 changelog entry below); real, still-open
-work is reconstructing a payload's bytes across a version change rather than refusing. U1/U3/U4/F1
-— object snap tracking/extension/parallel snaps, FROM/
-M2P/TK keywords, editable dynamic input, TRIM/EXTEND standard mode. F14 — Plot dialog full
-depth, Plot Preview polish, plotter-device depth. (OFFSET Erase/Layer/Multiple and ROTATE
-Reference landed 2026-12-15.)
+work is reconstructing a payload's bytes across a version change rather than refusing. A second
+2026-12-17 audit corrected the separate "whole custom-class entities are dropped" claim:
+`acadrust` 0.6.6's `io/dwg/dwg_document_builder.rs:5581-5599` constructs `UnknownEntity` with
+`raw_dwg_data` and source version; `crates/dwg/src/lib.rs:207-247,273-299` and
+`crates/io/src/dwg_native.rs:28-100` already capture and carry those bytes through the DXF bridge.
+What the dependency actually cannot write is a *new DXF-origin* unknown class without source raw
+bytes or a class at a different DWG version (`acadrust`'s `io/dwg/dwg_writer.rs:231-263` rejects
+both). The existing `dwg_rejects_unsupported_custom_entities_without_mutating_drawing` and
+`dwg_native_payload_at_the_matching_version_never_blocks_a_save_and_a_mismatch_is_rejected_not_dropped`
+tests both passed on 2026-12-17. A third-party licensed custom-class DWG fixture is still required
+to verify real byte-for-byte preservation; no such production-fidelity claim is made. U1/U3/U4/F1
+— object snap tracking/extension/parallel snaps and FROM/M2P/TK point modifiers were already
+implemented (the previous "not touched" claim was wrong); `pointmod.rs` now adds command-level
+regressions proving FROM/M2P geometry, nested prompts, cancel, non-point rejection, and TK. The
+on-canvas dynamic input was already keyboard-editable through the command-line buffer; its value
+boxes can now be clicked without placing a point (`dyninput.rs`, `canvas.rs` tests). TRIM/EXTEND
+standard mode remains open. F14 — Plot dialog full depth, Plot Preview polish, plotter-device depth
+remain open even though a new engine-backed PLOTTERMANAGER dialog provides device/paper editing.
+The F3 Block Authoring Palette now docks with Layers/Properties while BEDIT is open
+(`authoring_palette.rs`, `docking.rs`, `block_authoring_palette` UI tests), exposes Parameters
+and Actions tabs, and starts existing BPARAMETER/BACTIONTOOL interactive commands. The action
+button reflects the pending parameter (Move, Rotate, Flip, or Stretch/Scale); Array and Lookup
+still need their existing JSON flows and are not misrepresented as canvas-interactive. This
+closes the missing *dockable panel* gap, not all dynamic-block-authoring parity. (OFFSET
+Erase/Layer/Multiple and ROTATE Reference landed 2026-12-15.)
 
 ## FF1 active update — 2026-12-17 (both disclosed limitations re-verified, found already non-silent)
 

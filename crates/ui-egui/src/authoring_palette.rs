@@ -51,9 +51,16 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     };
     let name = be.name.clone();
     let has_pending = be.pending_param.is_some();
-    let supported = be.pending_param.as_ref().is_some_and(|param| {
-        !matches!(param, PendingParam::Visibility(_) | PendingParam::Alignment(_) | PendingParam::BasePoint(_) | PendingParam::Lookup(_))
+    // BACTIONTOOL selects its existing prompt machine from the pending parameter. Show
+    // that action's actual name instead of an ambiguous generic button.
+    let action_label = be.pending_param.as_ref().and_then(|param| match param {
+        PendingParam::Linear(_) => Some("Stretch / Scale Action"),
+        PendingParam::Point(_) | PendingParam::Xy(_) | PendingParam::Polar(_) => Some("Move Action"),
+        PendingParam::Rotation(_) => Some("Rotate Action"),
+        PendingParam::Flip(_) => Some("Flip Action"),
+        PendingParam::Visibility(_) | PendingParam::Alignment(_) | PendingParam::BasePoint(_) | PendingParam::Lookup(_) => None,
     });
+    let supported = action_label.is_some();
     let has_action = be.pending_action.is_some();
 
     ui.add_space(6.0);
@@ -78,7 +85,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         }
         Tab::Actions => {
             ui.label(RichText::new(crate::tl!("Pair an action with the current parameter")).color(t.text_dim));
-            if tool(ui, Icon::Stretch, "Action Tool", supported && !has_action) {
+            if tool(ui, Icon::Stretch, action_label.unwrap_or("Action Tool"), supported && !has_action) {
                 clicked = Some("bactiontool");
             }
             if has_action {
