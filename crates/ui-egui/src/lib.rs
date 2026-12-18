@@ -28,6 +28,7 @@ pub mod dialogs;
 pub mod docking;
 pub mod groupdlg;
 pub mod hatchdlg;
+pub mod layout_move_dialog;
 mod mtext_editor;
 mod panel_state;
 pub mod spacemouse;
@@ -328,6 +329,13 @@ pub struct CadApp {
     /// The startup update check and its prompt (desktop; [`updates_ui`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub updates_rt: updates_ui::Runtime,
+    /// The Move or Copy Layout dialog while open ([`layout_move_dialog`]).
+    pub layout_move_dlg: Option<layout_move_dialog::LayoutMoveDlgState>,
+    /// Layout tabs selected by "Select All Layouts" (transient, not persisted): every real
+    /// layout when set, highlighted in the status bar's tab strip, and the set the Move or Copy
+    /// dialog moves/copies together when it opens with more than one name in it. Cleared when a
+    /// single tab is clicked to switch to it.
+    pub layout_selection: Vec<String>,
 }
 
 impl CadApp {
@@ -384,6 +392,8 @@ impl CadApp {
             quickcalc: palettes::quickcalc::State::default(),
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: updates_ui::Runtime::default(),
+            layout_move_dlg: None,
+            layout_selection: Vec::new(),
         }
     }
 

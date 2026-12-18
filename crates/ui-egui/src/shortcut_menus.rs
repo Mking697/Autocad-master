@@ -42,6 +42,13 @@ fn push(groups: &mut Vec<Vec<Entry>>, group: Vec<Entry>) {
     }
 }
 
+/// Where the layout tab being renamed in place is kept: (old name, text typed so far). Set by
+/// the layout tab menu's Rename item ([`layout_action`]); read by `chrome::status_bar`, which
+/// draws the editable field on the tab itself and clears it on commit.
+pub fn layout_rename_id() -> egui::Id {
+    egui::Id::unique("cc_layout_tab_rename")
+}
+
 /// The command line's menu: Recent Commands, Dynamic Input, the history window and its height,
 /// Copy History and Clear.
 pub fn command_line_entries(app: &CadApp) -> Vec<Vec<Entry>> {
@@ -61,6 +68,7 @@ pub fn command_line_entries(app: &CadApp) -> Vec<Vec<Entry>> {
     if !lines.is_empty() {
         groups.push(vec![Entry::Sub { label: "Lines of Command History".into(), children: lines }]);
     }
+    groups.push(vec![action("Paste", "cmdline:paste".into(), true)]);
     let mut edit = vec![action("Copy History", "cmdline:copy".into(), !app.session.log.is_empty())];
     edit.extend(item(app, "ui.cmdline.clear", None));
     groups.push(edit);
@@ -90,8 +98,10 @@ pub fn drawing_tab_entries(app: &CadApp, index: usize) -> Vec<Vec<Entry>> {
 }
 
 /// A layout tab's menu (`name` is the layout, "Model" the model tab): New Layout, From Template,
-/// Delete, Rename and Copy (layouts only), Page Setup Manager and Print. Delete, Rename and Copy
-/// go through LAYOUT's prompts, so Rename and Copy ask for the new name on the command line.
+/// Delete, Rename (in place) and Move or Copy... (layouts only), Select All Layouts, Page Setup
+/// Manager and Print. Delete goes through LAYOUT's prompts (it asks for confirmation on the
+/// command line); Rename starts an editable text field on the tab itself and Move or Copy opens
+/// [`crate::layout_move_dialog`].
 pub fn layout_tab_entries(app: &CadApp, name: &str) -> Vec<Vec<Entry>> {
     let model = name == "Model";
     let layout = |op: &str, label: &str| action(label, format!("layout:{op}:{name}"), true);
@@ -100,10 +110,19 @@ pub fn layout_tab_entries(app: &CadApp, name: &str) -> Vec<Vec<Entry>> {
     if find_command("layout").is_some() {
         new.push(layout("template", "From Template..."));
         if !model {
-            new.extend([layout("delete", "Delete Layout"), layout("rename", "Rename Layout"), layout("copy", "Copy Layout")]);
+            new.push(layout("delete", "Delete Layout"));
+            if find_command("layout.rename").is_some() {
+                new.push(layout("renameinline", "Rename Layout"));
+            }
+            if find_command("layout.move").is_some() {
+                new.push(layout("movecopy", "Move or Copy..."));
+            }
         }
     }
     push(&mut groups, new);
+    if !model && find_command("layout.list").is_some() {
+        push(&mut groups, vec![action("Select All Layouts", format!("layout:selectall:{name}"), true)]);
+    }
     let out: Vec<Entry> = [("pagesetup", "Page Setup Manager..."), ("plot", "Print...")]
         .iter()
         .filter(|(id, _)| find_command(id).is_some())
@@ -155,13 +174,16 @@ pub fn choose(app: &mut CadApp, ctx: &egui::Context, id: &str) {
         }
     } else if id == "cmdline:copy" {
         ctx.copy_text(app.session.log.join("\n"));
+    } else if id == "cmdline:paste" {
+        app.cmd.pending_paste = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
     } else if let Some(rest) = id.strip_prefix("drawing:") {
         let Some((op, index)) = rest.split_once(':') else { return };
         let Ok(index) = index.parse::<usize>() else { return };
         drawing_action(app, ctx, op, index);
     } else if let Some(rest) = id.strip_prefix("layout:") {
         let Some((op, name)) = rest.split_once(':') else { return };
-        layout_action(app, op, name);
+        layout_action(app, ctx, op, name);
     } else {
         activate(app, id);
     }
@@ -198,7 +220,7 @@ fn keyword_then(app: &mut CadApp, keyword: &str, text: Option<&str>) {
     }
 }
 
-fn layout_action(app: &mut CadApp, op: &str, name: &str) {
+fn layout_action(app: &mut CadApp, ctx: &egui::Context, op: &str, name: &str) {
     match op {
         "new" => {
             if let Ok(v) = app.run("layout.new", json!({}))
@@ -211,18 +233,21 @@ fn layout_action(app: &mut CadApp, op: &str, name: &str) {
             let _ = app.run("layout.set", json!({ "name": name }));
             activate(app, op);
         }
-        // LAYOUT's options, as typed: Template asks for the file, Rename and Copy for the new name.
-        "template" | "delete" | "rename" | "copy" => {
+        // LAYOUT's options, as typed: Template asks for the file, Delete confirms on the command line.
+        "template" | "delete" => {
             activate(app, "layout");
             if app.session.running.as_ref().is_some_and(|r| r.id == "layout") {
-                let keyword = match op {
-                    "template" => "Template",
-                    "delete" => "Delete",
-                    "rename" => "Rename",
-                    _ => "Copy",
-                };
+                let keyword = if op == "template" { "Template" } else { "Delete" };
                 keyword_then(app, keyword, (op != "template").then_some(name));
             }
+        }
+        // Starts an editable text field on the tab itself (chrome.rs's status bar reads this).
+        "renameinline" => {
+            ctx.data_mut(|d| d.insert_temp(layout_rename_id(), (name.to_string(), name.to_string())));
+        }
+        "movecopy" => crate::layout_move_dialog::open(app, name),
+        "selectall" => {
+            app.layout_selection = app.session.doc().map(|d| d.layouts.iter().map(|l| l.name.clone()).collect()).unwrap_or_default();
         }
         _ => {}
     }

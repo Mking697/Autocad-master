@@ -31,6 +31,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("layout.delete", "Delete Layout", run_delete).params("{name}"),
         CommandSpec::new("layout.rename", "Rename Layout", run_rename).params("{from?: current layout, to}"),
         CommandSpec::new("layout.copy", "Copy Layout", run_copy).params("{from, to?}"),
+        CommandSpec::new("layout.move", "Move or Copy Layout", run_move)
+            .params("{name, before?: layout to insert before (omitted: move to the end), copy?: bool, to?: name for the copy}"),
         CommandSpec::new("layout.list", "List Layouts", run_list).params("→ [{name, tabOrder, page, viewports}]").noundo(),
         CommandSpec::new("mview", "Viewports", run_mview)
             .alias(&["mv"])
@@ -312,6 +314,53 @@ fn run_copy(s: &mut Session, p: &Value) -> Result<Value> {
     }
     d.layouts.push(Layout { name: to.clone(), tab_order: order, page: src.page, entities: store, view: src.view });
     Ok(json!({ "name": to }))
+}
+
+/// LAYOUT's Move or Copy dialog: reorders `name` among the tabs, before `before` (the end when
+/// omitted), optionally duplicating it instead of moving it (`copy`, `to`). Model always stays
+/// the first tab in the UI; `before`/`name` only ever name real layouts.
+fn run_move(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "layout.move";
+    let name = str_param(p, "name").ok_or_else(|| bad(cmd, "`name` is required"))?;
+    let name = layout_name(cmd, s.doc()?, name)?;
+    let before = str_param(p, "before").map(|b| layout_name(cmd, s.doc()?, b)).transpose()?;
+    if before.as_deref() == Some(name.as_str()) {
+        return Err(bad(cmd, "`before` must not be the layout itself"));
+    }
+    let copy = p.get("copy").and_then(Value::as_bool).unwrap_or(false);
+    let target = if copy {
+        let to = match str_param(p, "to") {
+            Some(t) => check_name(cmd, s.doc()?, t, None)?,
+            None => {
+                let d = s.doc()?;
+                (2..=10_000).map(|i| format!("{name} ({i})")).find(|n| d.layout(n).is_none()).ok_or_else(|| bad(cmd, "no free name"))?
+            }
+        };
+        let r = run_copy(s, &json!({ "from": name, "to": to }))?;
+        r.get("name").and_then(Value::as_str).unwrap_or(&to).to_string()
+    } else {
+        name.clone()
+    };
+    let d = s.doc_mut()?;
+    let mut order: Vec<String> = {
+        let mut ls: Vec<&Layout> = d.layouts.iter().collect();
+        ls.sort_by_key(|l| l.tab_order);
+        ls.into_iter().map(|l| l.name.clone()).collect()
+    };
+    order.retain(|n| n != &target);
+    let pos = match &before {
+        Some(b) => order.iter().position(|n| n == b).unwrap_or(order.len()),
+        None => order.len(),
+    };
+    order.insert(pos.min(order.len()), target.clone());
+    for (i, n) in order.iter().enumerate() {
+        let Some(order_val) = u32::try_from(i).ok().and_then(|i| i.checked_add(1)) else { continue };
+        if let Some(l) = d.layouts.iter_mut().find(|l| &l.name == n) {
+            l.tab_order = order_val;
+        }
+    }
+    s.touch();
+    Ok(json!({ "name": target, "copy": copy }))
 }
 
 fn run_list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -983,6 +1032,50 @@ mod tests {
     }
 
     #[test]
+    fn move_reorders_tabs_before_a_target() {
+        let mut s = session_with_model();
+        // Layout1, Layout2 exist; add a third.
+        s.execute("layout.new", &json!({ "name": "Layout3" })).unwrap();
+        let order = |s: &Session| {
+            let mut ls: Vec<_> = s.doc().unwrap().layouts.iter().map(|l| (l.tab_order, l.name.clone())).collect();
+            ls.sort();
+            ls.into_iter().map(|(_, n)| n).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&s), vec!["Layout1", "Layout2", "Layout3"]);
+        // Move Layout3 before Layout1: it becomes first.
+        s.execute("layout.move", &json!({ "name": "Layout3", "before": "Layout1" })).unwrap();
+        assert_eq!(order(&s), vec!["Layout3", "Layout1", "Layout2"]);
+        // No `before`: moves to the end.
+        s.execute("layout.move", &json!({ "name": "Layout3" })).unwrap();
+        assert_eq!(order(&s), vec!["Layout1", "Layout2", "Layout3"]);
+        assert!(s.execute("layout.move", &json!({ "name": "Layout1", "before": "Layout1" })).is_err(), "before itself");
+        assert!(s.execute("layout.move", &json!({ "name": "nope" })).is_err());
+        assert!(s.execute("layout.move", &json!({ "name": "Layout1", "before": "nope" })).is_err());
+    }
+
+    #[test]
+    fn move_with_copy_inserts_a_duplicate_at_the_chosen_position() {
+        let mut s = session_with_model();
+        s.execute("mview", &json!({ "layout": "Layout1", "p1": [1, 1], "p2": [5, 4] })).unwrap();
+        let r = s.execute("layout.move", &json!({ "name": "Layout1", "before": "Layout2", "copy": true })).unwrap();
+        assert_eq!(r["name"], "Layout1 (2)");
+        let order: Vec<String> = {
+            let d = s.doc().unwrap();
+            let mut ls: Vec<_> = d.layouts.iter().map(|l| (l.tab_order, l.name.clone())).collect();
+            ls.sort();
+            ls.into_iter().map(|(_, n)| n).collect()
+        };
+        assert_eq!(order, vec!["Layout1", "Layout1 (2)", "Layout2"], "the copy lands right before Layout2, not at the end");
+        // The original is untouched; the copy keeps its own viewport.
+        assert!(s.doc().unwrap().layout("Layout1").is_some());
+        assert_eq!(viewports(&s, "Layout1 (2)").len(), 1);
+        // A chosen name for the copy is honoured too.
+        let r = s.execute("layout.move", &json!({ "name": "Layout1", "to": "Sheet A", "copy": true })).unwrap();
+        assert_eq!(r["name"], "Sheet A");
+        assert!(s.doc().unwrap().layout("Sheet A").is_some());
+    }
+
+    #[test]
     fn new_layout_from_the_menu_asks_for_a_name() {
         let mut s = session_with_model();
         s.start("layout.new").unwrap();
@@ -1161,6 +1254,10 @@ mod tests {
             ("mview", json!({"layout": "Layout1", "count": -1})),
             ("layout.rename", json!({"from": "Layout1"})),
             ("layout.copy", json!({"from": "nope"})),
+            ("layout.move", json!({})),
+            ("layout.move", json!({"name": "nope"})),
+            ("layout.move", json!({"name": "Layout1", "before": "Layout1"})),
+            ("layout.move", json!({"name": "Layout1", "copy": true, "to": "model"})),
             ("viewport.set", json!({"handles": ["zz"]})),
         ] {
             assert!(s.execute(c, &p).is_err(), "{c} {p}");
