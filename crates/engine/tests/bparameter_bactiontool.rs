@@ -1204,6 +1204,91 @@ fn hostile_array_2d_grid_total_is_capped_even_when_each_axis_alone_is_small() {
     assert!(n <= 1000, "{n} copies: the TOTAL grid must be bounded, not just each axis");
 }
 
+/// `docs/gaps.md` (as of this writing) lists "Array's own 2D grid connection-layout caveat"
+/// among F3's open items. `4e710d47` ("F3: Array action's real 2D grid (ColumnOffset x
+/// RowOffset independently)") already closed the literal wording -- a SINGLE evaluation call
+/// (one `drag_grip`/`set_property`, as `bparameter_xy_bactiontool_array_tiles_a_real_2d_grid`
+/// above proves with a 4x4 grid) already tiles both axes independently and correctly.
+///
+/// But investigating that claim surfaced a real, narrower gap the stale row's wording didn't
+/// name: a SECOND, separate evaluation of an already-gridded reference corrupted the grid two
+/// different ways, both now fixed in `dynblock/apply.rs`:
+///
+/// 1. The X/Y displacement `dx`/`dy` were read as the delta since the *last persisted* value
+///    (correct for Move/Stretch/Rotate/Scale/Flip, which apply each call's own increment on top
+///    of an already-displaced copy), not the TOTAL distance from the connected parameter's own
+///    home position. Array doesn't incrementally transform anything -- it regenerates a whole
+///    grid sized from a displacement -- so two separate single-axis edits (the Properties
+///    panel's X field, then its Y field, each its own `set_property` call -- exactly how a user
+///    edits an Xy parameter's two properties) each computed their own grid from only that
+///    call's own tiny step, losing the other axis's already-committed displacement.
+/// 2. `copy_of`'s only way to match the dynamic block's definition entity to its current
+///    counterpart in an edited reference's block is positional (entity-list index), falling
+///    back to that whenever (as here, in every production path -- `AcDbBlockRepETag` is read
+///    but never actually written anywhere outside a unit-test helper) no real element tag
+///    exists. An Array action's own extra copies change the reference's entity count, so a
+///    second evaluation's own positional index no longer lines up with the definition's, and
+///    `copy_of` resolves to an arbitrary leftover duplicate instead of the true original --
+///    now fixed by stamping the array's own canonical (undisplaced) copy with a real tag
+///    (`array_stable_id`, matching exactly the tag `copy_of` used to find it) the first time,
+///    so later evaluations keep finding it by that real tag regardless of position drift, and
+///    by dropping stale duplicates sharing that tag when the array fires again.
+///
+/// This test proves the fix: two separate `set_property` calls (X then Y, the real Properties
+/// panel path, which a single-call `drag_grip` test can't exercise) on an asymmetric 3x5 grid,
+/// through a DXF round trip.
+#[test]
+fn array_action_survives_two_separate_set_property_calls_on_both_axes() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    s.execute("bparameter", &json!({ "type": "xy", "base": [0.0, 0.0], "end": [2.0, 0.0], "label": "Position2" })).unwrap();
+    s.execute(
+        "bactiontool",
+        &json!({ "type": "array", "handles": [swing_in_editor.hex()], "columnSpacing": 5.0, "rowSpacing": 4.0, "name": "Array2" }),
+    )
+    .unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    let a = &m.actions[0];
+    let dynblock::ActionKind::Array { column_spacing, row_offset } = &a.kind else { panic!("{a:?}") };
+    assert_eq!((*column_spacing, *row_offset), (5.0, 4.0));
+
+    // 10 units of X displacement at 5 apart (3 columns: 0,5,10) and 16 units of Y at 4 apart
+    // (5 rows: 0,4,8,12,16) -- a real 3x5 = 15-copy grid, via the Properties-panel path rather
+    // than a canvas grip drag.
+    dynblock::set_property(&mut reopened, reference, "Position2 X", "10").unwrap();
+    dynblock::set_property(&mut reopened, reference, "Position2 Y", "16").unwrap();
+
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let b = reopened.block(&ins.block).unwrap();
+    let mut xy: Vec<(f64, f64)> =
+        b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { (l.a.y != l.b.y).then_some((l.a.x, l.a.y)) } else { None }).collect();
+    xy.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+    let mut want: Vec<(f64, f64)> = Vec::new();
+    for row in 0..5 {
+        for col in 0..3 {
+            want.push((2.0 + 5.0 * col as f64, 4.0 * row as f64));
+        }
+    }
+    want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(xy.len(), 15, "a genuine 3x5 grid (15 copies), not a 1D 3-copy or 5-copy repeat: {xy:?}");
+    assert_eq!(xy.len(), want.len());
+    for ((gx, gy), (wx, wy)) in xy.iter().zip(want.iter()) {
+        assert!((gx - wx).abs() < 1e-9 && (gy - wy).abs() < 1e-9, "{xy:?} vs {want:?}");
+    }
+}
+
 /// BPARAMETER's Rotation type also now authors real value-set limits (the same follow-up as
 /// Linear's own, `docs/gaps.md`'s F3 entry), given in degrees like every other angle this
 /// command line takes, converted to radians before storage since `allowed()`'s own clamping
