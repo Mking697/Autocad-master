@@ -6,7 +6,12 @@ Target is complex professional drafting, then full-product compatibility; P1-001
 with the observed paper-space plotting overlap. Historical percentages/ETAs below are
 not a fresh assessment or a guaranteed delivery date. No phase is accepted yet.
 
-2026-12-18 F3/F14 work landed in bounded slices (Lookup/Visibility editors, Alignment snap
+2026-12-18 continuation: previously saved canonical Lookup tables now accept bounded row/name
+edits in the Block Editor without regenerating graph members; Plot Preview gained fit/zoom/pan
+controls and bounded PNG decoding. The F3/F14 gate remains open, as does independent
+AutoCAD-authored compatibility proof. No parity percentage was recalculated.
+
+2026-12-18 earlier F3/F14 work landed in bounded slices (Lookup/Visibility editors, Alignment snap
 and Array grid fixes, multiple BSAVEs in one BEDIT session, Plot style-table Edit). The
 pre-alpha gate remains open; see `docs/gaps.md` for exact remaining limitations. No parity
 percentage was recalculated for this update.

@@ -8,6 +8,13 @@ and the deep checklists are [geometry-parity.md](geometry-parity.md),
 [ui-parity.md](ui-parity.md), [file-format-parity.md](file-format-parity.md),
 [hardware-parity.md](hardware-parity.md) and [localization-parity.md](localization-parity.md).
 
+2026-12-18 targeted F3/F14 evidence check: saved canonical Lookup table editing now works
+through the BEDIT palette and Plot Preview supports interactive zoom/pan. Both are bounded
+improvements to the blocks and plotting rows below, not evidence that either full workflow
+passes the alpha gate; the older row prose is a dated audit snapshot. No percentage, hour
+estimate or gate status has been remeasured for these slices; see [gaps.md](gaps.md) for current
+capability and the missing independent AutoCAD-authored corpus verification.
+
 ## Headline
 
 | Number | Value | Kind |

@@ -9,7 +9,13 @@ Opus 5.5 agent-hours.
 
 ## Current focus
 
-2026-12-18 bounded update (see `gaps.md` F3/F14 continuation): Lookup row editing,
+2026-12-18 further bounded update: after reopening a saved block, its canonical two-column
+Lookup action can be edited (rows, unmatched label, action name) without replacing graph nodes;
+Plot Preview gained fit/zoom/pan controls and bounded image decoding. See `gaps.md` F3/F14
+continuation for the supported layout and remaining limits. Neither gate row nor the alpha gate
+is closed; independent AutoCAD-authored data checks and full Plot dialog/device fidelity remain.
+
+2026-12-18 earlier bounded update (see `gaps.md` F3/F14 continuation): Lookup row editing,
 Visibility state editing, Alignment's limited edge-snap grip, repeated-evaluation Array grid,
 and multiple pairs per open BEDIT session are implemented. Plot gained a style-table Edit button
 and explicit shaded-viewport limitation. These improve the blocks/plotting gate evidence but do

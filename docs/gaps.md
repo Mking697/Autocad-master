@@ -6,6 +6,13 @@
 > and a working stretch grip afterwards; the rest of F3 (other parameter/action types, a real
 > Block Editor authoring UI) remains open; previously: F4 closed: re-verified against actual source that both sub-items — autosave's DXF-vs-DWG format and a RECOVER mode separate from OPEN — were already landed by earlier commits (`11e0107d`, `fb756b06`); row removed, hostile/corrupt-input unit tests added to `io/src/recovery.rs` that were missing at the crate level; previously: Row 1/precision input closed: re-audit against actual source found most of it already landed — stale docs, not stale code — with one genuine gap, `'CAL` not answering the prompt it interrupted, now fixed; F5 (rectangular array count grips) and FF3 (command-line `-SAVEAS` prompt) also landed this session; previously: F20 narrowed: autosave interval, default save version and time-sensitive right-click already real in Options, stale row corrected; previously: S4/P1 narrowed: browser plot's "raw PDF bytes" issue, #134, checked and found already fixed; previously: FF4 narrowed: Johab/DOS code pages already round-trip on save, proved by a test, stale row corrected; previously: F1 narrowed: colour books on -LAYER/-ATTEDIT Color now resolve real colours through an originally-named swatch library; previously: U12 narrowed: named UI Workspaces; previously real block/text/table contextual Ribbon tabs; previously customizable Quick Access Toolbar and local document/command Info Bar; S3 corrected: 1 open PR (gh api paginated count, 2026-11-20); U12 narrowed: Manage, Output and Express Tools ribbon tabs now have real panels; previously: F7 narrowed: DIMALTTD/DIMALTTZ format the alternate units' own tolerance, landed; previously: F16 removed: GROUPDISPLAYMODE system variable (bounding box and/or single centroid grip replacing per-member grips on a whole, selectable group selection, matching AutoCAD's 0/1/2) and the Object Grouping dialog (list, New/Rename/Describe, toggle Selectable, Add/Remove Selected, Delete, driving the existing GROUP/GROUPEDIT/UNGROUP commands) landed, closing the row; previously: F13 narrowed: the Hatch and Gradient dialog's Preview button landed, hiding the dialog and really committing the hatch — any key or click undoes it and brings the dialog back, like AutoCAD; previously: U12 narrowed further: the Ribbon's Insert, Annotate, Parametric and View tabs now have real pane... [truncated]
 
+> **2026-12-18 continuation update:** A previously saved, canonical two-column Lookup
+> action can now have its rows, unmatched label and action name edited in the Block Editor
+> without rebuilding graph nodes or handles; malformed/opaque native layouts refuse the edit.
+> Plot Preview now has fit/zoom/pan controls (including wheel zoom), with bounded PNG decoding.
+> The older implementation note below describes the earlier pending-only Lookup editor; it is
+> not the current limit. F3/F14 and the alpha gate remain open; no parity percentage was raised.
+
 > **2026-12-18 implementation update:** F3 Lookup table rows/name/unmatched and Visibility
 > states/controlled-handle toggles now have Block Authoring Palette editors; Alignment has a
 > bounded LINE/LWPOLYLINE snap grip; Array regenerates a 2D grid across separate X/Y edits;
@@ -234,6 +241,24 @@ button reflects the pending parameter (Move, Rotate, Flip, Stretch/Scale, or Loo
 still needs its existing JSON flow and is not misrepresented as canvas-interactive. This
 closes the missing *dockable panel* gap, not all dynamic-block-authoring parity. (OFFSET
 Erase/Layer/Multiple and ROTATE Reference landed 2026-12-15.)
+
+## F3/F14 continuation — 2026-12-18 (saved Lookup editing and Plot Preview navigation)
+
+- F3: after BSAVE/BCLOSE and BEDIT reopen, the Actions tab edits an existing canonical Lookup
+  action's rows, unmatched value and name through `BACTIONTOOL {node, rows?, unmatched?, name?}`.
+  It modifies only that action's raw tags, preserving nodes, handles, other graph objects and
+  dictionaries. Both row growth and shrinkage survive DXF round trips. Ambiguous/malformed,
+  non-two-column or opaque native-DWG action data is refused rather than guessed at; the palette
+  selects a saved action only when exactly one Lookup action exists (use an explicit node otherwise).
+  Older saved Visibility graphs and broader graph structural editing remain open. No independent
+  AutoCAD-authored corpus check has been performed.
+- F14: Plot Preview now supports Zoom in/out, Fit page, scroll-wheel zoom and drag-to-pan without
+  changing the selected Plot settings or the existing Print/Close round-trip. PNG dimension and
+  allocation caps reject malformed/oversized previews. Full Plot dialog depth, system printers,
+  plotter configurations and shaded 3D viewport plotting remain open.
+
+The older 2026-12-18 entry below is historical: its statement that saved Lookup table editing
+is unsupported was true before this continuation, not after it. F3 and F14 are not closed.
 
 ## F3/F14 continuation — 2026-12-18 (six dispatched slices integrated)
 
