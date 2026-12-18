@@ -623,6 +623,12 @@ fn apply(
     // grid to make for each selected object's own already-moved/rotated/scaled copy, once
     // `b.entities` is built below.
     let mut array_copies: HashMap<Handle, (Vec2, usize, Vec2, usize)> = HashMap::new();
+    // The same selected object's own definition handle (as a stable numeric id), for stamping a
+    // real element tag onto its canonical copy below when it doesn't already carry one (see
+    // the stamping site in the main assembly loop for why: `copy_of`'s own definition<->
+    // reference correspondence otherwise falls back to pure entity-list *position*, which an
+    // Array action's own extra copies permanently desynchronize across separate evaluations).
+    let mut array_stable_id: HashMap<Handle, i64> = HashMap::new();
     let param_of: HashMap<Handle, i32> = m.parameters.iter().map(|p| (p.handle, p.node)).collect();
     for a in &m.actions {
         let changed: Vec<&(i32, String)> = a.connections.iter().filter(|(n, _)| set.contains_key(n)).collect();
@@ -778,9 +784,23 @@ fn apply(
             // `ActionKind::Array`'s own doc comment). `row_offset == 0.0` keeps the grid one
             // row tall regardless of Y displacement — the shape every array authored before
             // `row_offset` became authorable still has.
+            // Unlike Move/Stretch/Rotate/Scale/Flip above (which apply each call's own
+            // increment on top of an already-displaced copy, so comparing against the last
+            // *persisted* value is correct and cumulative), Array doesn't incrementally
+            // transform anything -- it regenerates a whole grid sized from a displacement, and
+            // that displacement must be the TOTAL distance from the connected parameter's own
+            // home (authored default) position, not just this one call's own increment. Reading
+            // against the last persisted value here would make two separate single-axis edits
+            // (e.g. the Properties panel's X field, then its Y field, each its own
+            // `set_property` call) compute each call's grid from only that call's own tiny
+            // step -- losing the other axis's already-committed displacement and corrupting the
+            // grid (previously wrong; proved by
+            // `array_action_2d_grid_is_already_closed_not_a_stale_gaps_md_row`'s two-call,
+            // two-axis scenario; a single-call diagonal drag was never affected since old and
+            // home coincide the first time any change happens).
             let comp = |i: usize| {
-                a.connections.get(i).map_or(0.0, |(n, conn)| match (set.get(n), current(&m, values, *n)) {
-                    (Some(nv), Some(ov)) => delta(&ov, nv, conn),
+                a.connections.get(i).map_or(0.0, |(n, conn)| match (set.get(n), current(&m, &BTreeMap::new(), *n)) {
+                    (Some(nv), Some(hv)) => delta(&hv, nv, conn),
                     _ => 0.0,
                 })
             };
@@ -798,6 +818,7 @@ fn apply(
                 let raw = (dist.abs() / spacing).round() + 1.0;
                 if raw.is_finite() { (raw.clamp(1.0, MAX_ARRAY_ACTION_COPIES as f64)) as usize } else { MAX_ARRAY_ACTION_COPIES }
             };
+            eprintln!("DEBUG array dx={dx} dy={dy} col_spacing={column_spacing} row_offset={row_offset}");
             let cols = tile_count(dx, *column_spacing);
             // No row axis at all when `row_offset` is zero (the pre-2D-grid shape), even if
             // the connected parameter's own Y displacement moved — a real array action with no
@@ -817,6 +838,17 @@ fn apply(
                 }
                 if let Some(c) = copy_of(h) {
                     array_copies.insert(c, (col_step, cols, row_step, rows));
+                    // `def_tags[h]` -- the SAME tag `copy_of` just used to find this very
+                    // canonical copy -- stamped onto it as a REAL element tag below (if it
+                    // doesn't already carry one) so every later, separate evaluation keeps
+                    // finding this exact entity via `etag()` regardless of where it (or any
+                    // stale duplicate sharing its tag) ends up sitting in `src.entities`'s own
+                    // order -- see the stamping site's own comment for why pure positional
+                    // correspondence, this crate's only other identity signal, breaks the
+                    // moment an Array action changes the entity count.
+                    if let Some(t) = def_tags.get(h) {
+                        array_stable_id.insert(c, *t);
+                    }
                 }
             }
             continue;
@@ -912,8 +944,24 @@ fn apply(
             _ => None,
         })
         .collect();
+    // `src` may already hold several copies sharing the same element tag -- an earlier Array
+    // evaluation's own grid, from a previous, separate apply call. When that same Array action
+    // fires again this call (`array_copies` holds its canonical selected copy's own handle),
+    // the grid is regenerated from scratch below from that one canonical copy, so every OTHER
+    // same-tagged entity already in `src` is now-stale leftover from the earlier grid and must
+    // be dropped here, or it would double up with the freshly regenerated copies (and, since
+    // the recomputed column/row counts are the TOTAL from the parameter's own home position,
+    // not an increment, simply keeping the old copies around would also be the wrong count).
+    // When the Array action does NOT fire this call (its own connections untouched), no tag
+    // lands in `array_tags` and every existing copy -- including any earlier grid -- passes
+    // through this loop untouched below, same as before this fix.
+    let src_tag_of: HashMap<Handle, i64> = src.entities.iter().filter_map(|e| etag(d, e).map(|t| (e.handle, t))).collect();
+    let array_tags: HashSet<i64> = array_copies.keys().filter_map(|h| src_tag_of.get(h).copied()).collect();
     for e in src.entities.iter() {
         let Some(nh) = copies.get(&e.handle).copied() else { continue };
+        if !array_copies.contains_key(&e.handle) && src_tag_of.get(&e.handle).is_some_and(|t| array_tags.contains(t)) {
+            continue;
+        }
         let mut c: Entity = (**e).clone();
         c.handle = nh;
         // The copy's own xdata names the copy, not its original (as the kept data below does).
@@ -941,6 +989,25 @@ fn apply(
             for l in &mut h.loops {
                 l.sources = l.sources.iter().map(|s| copies.get(s).copied().unwrap_or(*s)).collect();
             }
+        }
+        // Give this object's own canonical copy a real, stable element tag (matching the exact
+        // tag `copy_of` already used to find it via `def_tags`) the first time it's ever an
+        // Array action's own selected copy, if it doesn't already carry a real one. Every extra
+        // copy the array generates just below clones `c` (inheriting this same tag), and `c`
+        // itself is always pushed to `b.entities` LAST among them (after its own extras), so a
+        // future, separate evaluation's own `by_tag`/`src_by_tag` (last tag in iteration order
+        // wins on a collision) keeps resolving back to this exact canonical copy regardless of
+        // where any stale duplicate of it ends up sitting in `src.entities`'s own order by
+        // then (see `array_stable_id`'s own doc comment for why pure position, this crate's
+        // only other identity signal between the dynamic block's definition and a changed
+        // reference's current block, breaks down the moment an Array action's own copies make
+        // the two entity lists diverge in count).
+        if array_copies.contains_key(&e.handle)
+            && !src_tag_of.contains_key(&e.handle)
+            && let Some(t) = array_stable_id.get(&e.handle)
+        {
+            c.common.xdata.push(tag(1001, ETAG));
+            c.common.xdata.push(tag(1071, t.to_string()));
         }
         // Array action: `cols` × `rows` copies of this object in a real 2D grid (instead of
         // just `c` itself), `col_step`/`row_step` apart — made from `c` after every other
