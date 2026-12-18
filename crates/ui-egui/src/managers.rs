@@ -1433,6 +1433,9 @@ static PLOT_GEN: AtomicU32 = AtomicU32::new(0);
 const PICKING_WINDOW: &str = "plot_picking_window";
 /// Set by Print... in a preview opened from the Plot dialog: plot as soon as the dialog is back.
 pub(crate) const PLOT_NOW: &str = "plot_now";
+/// Set while the Plot Style Manager (STYLESMANAGER), opened by the Plot dialog's own "Edit style
+/// table…" button, is up; cleared once it closes so the Plot dialog can come back.
+const EDITING_STYLE_TABLE: &str = "plot_editing_style_table";
 
 /// Every frame: once PLOTWINDOW (started by the Plot dialog's "Window <") ends, bring the dialog
 /// back with its settings, plotting the picked window (unchanged if the pick was cancelled).
@@ -1446,6 +1449,18 @@ pub fn plot_window_resume(app: &mut CadApp, ctx: &egui::Context) {
         st.page.plot_area = "window".into();
         set_temp(ctx, "plot_state", st);
     }
+    app.ui.dialog = Some("plot".into());
+}
+
+/// Every frame: once the Plot Style Manager opened by "Edit style table…" closes (any way —
+/// its own X, or by running a `stylesmanager`/`pagesetup` action), bring the Plot dialog back.
+/// A no-op unless that button actually opened it (`EDITING_STYLE_TABLE`), so it never steals
+/// focus from the Plot Style Manager reached some other way (the STYLESMANAGER command/menu).
+pub fn plot_style_edit_resume(app: &mut CadApp, ctx: &egui::Context) {
+    if temp::<bool>(ctx, EDITING_STYLE_TABLE) != Some(true) || app.ui.dialog.is_some() {
+        return;
+    }
+    set_temp(ctx, EDITING_STYLE_TABLE, false);
     app.ui.dialog = Some("plot".into());
 }
 
@@ -1586,7 +1601,7 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     // Print... in a preview opened from here plots with these settings.
     let mut ok = temp::<bool>(ctx, PLOT_NOW) == Some(true);
     set_temp(ctx, PLOT_NOW, false);
-    let (mut cancel, mut action, mut pick, mut preview) = (false, None, false, false);
+    let (mut cancel, mut action, mut pick, mut preview, mut edit_style) = (false, None, false, false, false);
     let center = ctx.content_rect().center();
     egui::Window::new("Plot").open(open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(center).show(ctx, |ui| {
         egui::Grid::new("plot_target").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
@@ -1613,6 +1628,14 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                 if let Some((k, v)) = page_rows(ui, egui::Id::unique(("plot", st.target.as_str())), &st.page, &rows, &choices, placement) {
                     apply_page_change(&mut st.page, k, &v);
                 }
+                // A real Edit button for the selected plot style table (AutoCAD's own button
+                // beside the dropdown), opening the Plot Style Manager (STYLESMANAGER, already
+                // engine-backed) on that table rather than only letting it be picked blind.
+                if style_label(&st.page) != "None" {
+                    ui.label("");
+                    edit_style = ui.button("Edit style table…").on_hover_text("Open the Plot Style Manager for the selected table").clicked();
+                    ui.end_row();
+                }
                 if model && st.page.plot_area == "window" {
                     for (i, label) in [(0, "First corner"), (2, "Opposite corner")] {
                         ui.label(label);
@@ -1635,6 +1658,20 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                 }
             });
             sheet_sketch(ui, &st.page, &t);
+        });
+        ui.separator();
+        // AutoCAD's "Shaded viewport options" panel (how 3D shaded/rendered viewports plot) has
+        // nothing to configure here: this build does not model 3D visual styles or shaded
+        // viewports (no SHADEMODE, no renderer) at all, so a real option list would be fiction.
+        // Disclosed as a disabled stub, matching the repo's own disclosed-limitation convention,
+        // rather than silently omitting the row or claiming support that doesn't exist.
+        ui.horizontal(|ui| {
+            ui.label("Shaded viewport options");
+            ui.add_enabled_ui(false, |ui| {
+                egui::ComboBox::from_id_salt("plot_shade").selected_text("As Displayed").show_ui(ui, |_| {});
+            })
+            .response
+            .on_hover_text("Not available yet: this build does not model 3D visual styles or shaded/rendered viewports");
         });
         ui.separator();
         ui.horizontal(|ui| {
@@ -1678,6 +1715,16 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         set_temp(ctx, PICKING_WINDOW, true);
         *open = false;
         app.start("plotwindow");
+        return action;
+    }
+    if edit_style {
+        // Opens the Plot Style Manager on the table this dialog has selected (not necessarily
+        // the layout's saved one); `plot_style_edit_resume` brings this dialog back once it's
+        // closed, mirroring the Window-pick round trip above.
+        set_temp(ctx, EDITING_STYLE_TABLE, true);
+        set_temp(ctx, "pstyle_sel", st.page.plot_style_table.clone());
+        *open = false;
+        app.ui.dialog = Some("stylesmanager".into());
         return action;
     }
     if preview {
@@ -2288,6 +2335,146 @@ mod plot_dialog_tests {
         let st = temp::<PlotState>(&ctx, "plot_state").unwrap();
         assert!(!st.page.scale_to_fit, "Layout1's default page setup plots at a fixed scale");
         assert_eq!(scale_list_label(st.page.scale), "1:1", "the default scale (1.0) is a listed preset");
+    }
+
+    /// A frame through the Plot dialog itself (not the full `dialogs::show` dispatcher, since
+    /// `plot()` already sets `app.ui.dialog` directly for its own dialog-to-dialog hops, the same
+    /// way `plot_window_resume` does): close/reopen transitions are visible on `*open` and
+    /// `app.ui.dialog` without a second dispatcher layer in the way.
+    fn frame(app: &mut CadApp, ctx: &egui::Context, open: &mut bool, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 900.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| dialog(app, ui.ctx(), "plot", open),
+        )
+    }
+
+    /// Click the first text widget whose exact text is `label` (mirrors `publish_dialog_tests`'s
+    /// own helper, which isn't reachable from this sibling module).
+    fn click(app: &mut CadApp, ctx: &egui::Context, open: &mut bool, label: &str) {
+        for _ in 0..3 {
+            frame(app, ctx, open, Vec::new()).drop_without_applying_deltas();
+        }
+        let out = frame(app, ctx, open, Vec::new());
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing widget label {label}"));
+        out.drop_without_applying_deltas();
+        frame(app, ctx, open, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
+        frame(
+            app,
+            ctx,
+            open,
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default() })
+                .collect(),
+        )
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn edit_style_table_button_opens_the_plot_style_manager_and_the_plot_dialog_resumes() {
+        // F14 (2026-12-18 audit): the plot style table dropdown had no Edit button at all, unlike
+        // AutoCAD's own Plot dialog, even though the Plot Style Manager (STYLESMANAGER) already
+        // existed as a separate dialog reachable only from the menu/command line. Prove the new
+        // "Edit style table…" button opens it on the table this Plot dialog has selected (via the
+        // shared `pstyle_sel` temp key), that the button is absent with no table assigned (nothing
+        // to edit), and that closing the Plot Style Manager brings the Plot dialog back.
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut st = state("Model");
+        apply_page_change(&mut st.page, "plotStyleTable", &json!("monochrome.ctb"));
+        set_temp(&ctx, "plot_state", st);
+
+        click(&mut app, &ctx, &mut open, "Edit style table…");
+        assert!(!open, "the Plot dialog's own window closed in favour of the Plot Style Manager");
+        assert_eq!(app.ui.dialog.as_deref(), Some("stylesmanager"));
+        assert_eq!(temp::<String>(&ctx, "pstyle_sel").as_deref(), Some("monochrome.ctb"), "preselects the Plot dialog's own table");
+        assert_eq!(temp::<bool>(&ctx, EDITING_STYLE_TABLE), Some(true));
+
+        // Closing the Plot Style Manager (any way) clears `app.ui.dialog`; the resume function
+        // then brings the Plot dialog itself back, exactly like the Window-pick round trip.
+        app.ui.dialog = None;
+        plot_style_edit_resume(&mut app, &ctx);
+        assert_eq!(app.ui.dialog.as_deref(), Some("plot"));
+        assert_eq!(temp::<bool>(&ctx, EDITING_STYLE_TABLE), Some(false));
+
+        // Running it again with no dialog open at all, and the flag already clear, is a no-op
+        // (it must never steal focus from some unrelated dialog the user has open).
+        app.ui.dialog = Some("layers".into());
+        plot_style_edit_resume(&mut app, &ctx);
+        assert_eq!(app.ui.dialog.as_deref(), Some("layers"));
+
+        // With no table assigned there is nothing to edit: the button does not render at all.
+        let mut open2 = true;
+        let mut st2 = temp::<PlotState>(&ctx, "plot_state").unwrap();
+        apply_page_change(&mut st2.page, "plotStyleTable", &json!("None"));
+        set_temp(&ctx, "plot_state", st2);
+        let out = frame(&mut app, &ctx, &mut open2, Vec::new());
+        let found = out.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Edit style table…"));
+        out.drop_without_applying_deltas();
+        assert!(!found, "nothing to edit without an assigned plot style table");
+        assert!(open2);
+    }
+
+    #[test]
+    fn shaded_viewport_options_render_as_a_disabled_disclosed_stub() {
+        // F14: AutoCAD's "Shaded viewport options" panel has nothing to back it — this build
+        // models no 3D visual styles or shaded/rendered viewports at all — so it is disclosed as
+        // a disabled, clearly-labelled stub rather than silently missing or falsely interactive.
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let mut open = true;
+        set_temp(&ctx, "plot_state", state("Model"));
+        // The Window's open animation only settles after a few frames (same reason `click`
+        // above warms up with three throwaway frames before capturing one to search).
+        for _ in 0..3 {
+            frame(&mut app, &ctx, &mut open, Vec::new()).drop_without_applying_deltas();
+        }
+        let out = frame(&mut app, &ctx, &mut open, Vec::new());
+        let labelled = out.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Shaded viewport options"));
+        out.drop_without_applying_deltas();
+        assert!(labelled, "the row is disclosed, not omitted");
+        assert!(open, "a disabled stub must not panic or close the dialog");
+    }
+
+    #[test]
+    fn plot_dialog_renders_with_a_degenerate_window_and_nan_offsets_without_panicking() {
+        // Hostile dialog state (never actually reachable through normal typing because `num_field`
+        // and the picker both reject non-finite values, but a corrupted/replayed temp value must
+        // still render safely): a zero-size window-pick rectangle and non-finite offsets.
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut st = state("Model");
+        st.page.plot_area = "window".into();
+        st.window = [5.0, 5.0, 5.0, 5.0];
+        st.center = false;
+        st.offset_mm = [f64::NAN, f64::NEG_INFINITY];
+        set_temp(&ctx, "plot_state", st);
+        ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "plot", &mut open)).drop_without_applying_deltas();
+        assert!(open, "rendering hostile dialog state must not panic or close the dialog");
+
+        // `plot_params` (what Preview/OK actually send) must not panic on it either; a degenerate
+        // window and non-finite offsets are caught by the real `plot` command with a clear error,
+        // never a panic (`run_plot`'s own `is_finite`/`width() > 1e-9` checks in `cmd/layout.rs`).
+        let st = temp::<PlotState>(&ctx, "plot_state").unwrap();
+        let params = plot_params(&st, None);
+        let mut s = Session::new();
+        assert!(s.execute("plot", &params).is_err(), "a degenerate window and non-finite offsets must be rejected, not panic");
+        let preview = plot_params(&st, Some(150.0));
+        assert!(s.execute("plot", &preview).is_err());
     }
 }
 
