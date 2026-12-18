@@ -1143,6 +1143,57 @@ fn textedit_on_an_existing_mtext_round_trips_through_dxf() {
     assert_eq!(after_load.width, 8.0);
 }
 
+/// Cancelling TEXTEDIT (Escape, modelled as `Session::cancel`) while the in-place editor is
+/// open on an existing MTEXT leaves the entity's contents, position, height, width and attach
+/// exactly as they were -- nothing is committed, and `editing_mtext()` clears the same way it
+/// does on a normal commit.
+#[test]
+fn textedit_cancel_leaves_the_existing_mtext_unchanged() {
+    let mut s = Session::new();
+    let m = h(&s.execute("mtext", &json!({"at": [3.0, 4.0], "height": 0.5, "width": 8.0, "attach": 5, "text": "original"})).unwrap());
+
+    s.start("textedit").unwrap();
+    s.input(crate::Input::Point(Vec2::new(3.0, 4.0))).unwrap();
+    assert!(s.editing_mtext().is_some(), "the in-place editor is open on the existing MTEXT");
+
+    s.cancel();
+    assert!(s.editing_mtext().is_none(), "cancelling closes the in-place editor");
+    assert!(s.running.is_none(), "TEXTEDIT itself is no longer running");
+    let EntityKind::MText(after) = kind(&s, &m) else { panic!("still an MTEXT") };
+    assert_eq!(after.contents, "original", "cancel must not commit any edit");
+    assert!(near(after.insert.xy(), 3.0, 4.0));
+    assert_eq!(after.height, 0.5);
+    assert_eq!(after.width, 8.0);
+    assert_eq!(after.attach, 5);
+}
+
+/// TEXTEDIT with nothing selected and nothing pre-selected in the drawing: the JSON form is
+/// refused cleanly (not a panic, not a silent no-op) because `targets` has no handle to resolve,
+/// and the interactive form simply has nothing to act on and can be exited with Enter.
+#[test]
+fn textedit_with_no_selection_is_refused_or_ends_cleanly() {
+    let mut s = Session::new();
+    // JSON form, no `handle`/`handles`, nothing pre-selected: a clean error, not a panic.
+    let err = s.execute("textedit", &json!({"text": "x"})).unwrap_err().to_string();
+    assert!(!err.is_empty());
+
+    // Interactive form: nothing picked yet, Enter ends TEXTEDIT without touching the drawing.
+    s.start("textedit").unwrap();
+    assert!(s.editing_mtext().is_none());
+    s.input(crate::Input::Enter).unwrap();
+    assert!(s.running.is_none());
+    assert!(s.doc().unwrap().model.is_empty(), "nothing was created or changed");
+}
+
+/// A hostile handle (one that never existed) given directly in the JSON form is refused with
+/// an error rather than panicking, exactly like any other TEXTEDIT target.
+#[test]
+fn textedit_hostile_handle_never_panics() {
+    let mut s = Session::new();
+    assert!(s.execute("textedit", &json!({"handle": "FFFFFFFF", "text": "x"})).is_err());
+    assert!(s.execute("textedit", &json!({"handle": "not-a-handle", "text": "x"})).is_err());
+}
+
 /// A TOLERANCE frame has `text_of`/`set_text` but is not an MTEXT, so TEXTEDIT must never
 /// expose it to the in-place canvas editor (it would otherwise lose the frame's `{\Fgdt;…}`
 /// symbol codes, which that editor's `Formatted` model does not understand).

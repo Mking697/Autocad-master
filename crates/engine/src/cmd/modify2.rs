@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .interactive(|_| Ok(Box::new(SelOp::new(SelKind::Flatten)))),
         CommandSpec::new("textedit", "Edit Text...", run_textedit)
             .menu(&["Modify", "Object", "Edit Text..."])
-            .alias(&["ed", "ddedit"])
+            .alias(&["ed", "ddedit", "mtedit"])
             .params(
                 "{handle, text} (text, mtext, attribute definitions, dimension text override, or a TOLERANCE frame's content string)",
             )
