@@ -687,6 +687,7 @@ impl CadApp {
         capture::drain(self, ctx);
         self.gpu_fault_tick(ctx);
         managers::plot_window_resume(self, ctx);
+        managers::plot_style_edit_resume(self, ctx);
         hatchdlg::resume(self);
         hatchdlg::preview_resume(self, ctx);
         // What follows is frame work, once per layout frame or hidden tick.
