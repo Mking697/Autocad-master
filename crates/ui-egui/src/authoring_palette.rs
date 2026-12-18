@@ -58,7 +58,8 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         PendingParam::Point(_) | PendingParam::Xy(_) | PendingParam::Polar(_) => Some("Move Action"),
         PendingParam::Rotation(_) => Some("Rotate Action"),
         PendingParam::Flip(_) => Some("Flip Action"),
-        PendingParam::Visibility(_) | PendingParam::Alignment(_) | PendingParam::BasePoint(_) | PendingParam::Lookup(_) => None,
+        PendingParam::Lookup(_) => Some("Lookup Table"),
+        PendingParam::Visibility(_) | PendingParam::Alignment(_) | PendingParam::BasePoint(_) => None,
     });
     let supported = action_label.is_some();
     let has_action = be.pending_action.is_some();
@@ -93,7 +94,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
             } else if !has_pending {
                 ui.label(crate::tl!("Place a parameter first."));
             } else if !supported {
-                ui.label(crate::tl!("This parameter has no interactive action tool. Lookup tables require the BACTIONTOOL JSON command."));
+                ui.label(crate::tl!("This parameter has no interactive action tool."));
             } else {
                 ui.label(crate::tl!("Select objects in the drawing when prompted. Linear offers Stretch or Scale."));
             }

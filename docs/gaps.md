@@ -198,10 +198,9 @@ cadcraft-engine -p cadcraft-ui-egui --all-targets -- -D warnings` clean, full `c
 those 5 crates — 96 test binaries, 0 failures. Committed and pushed to `main` (commits `589bb938`,
 `88953eb0`/`d7c4ca91`, `4e3cbf2a`/`96d90cd5`/`726b034d`, `ef1f997e`/`6d220829`, `2d971aa6`).
 
-Remaining in each row (none fully closed by this update): F3 — Lookup parameter (needs the
-`BlockEdit` multi-pending-parameter model change), `ActionKind::Array`/`PolarStretch` still dead
-match arms, no draggable Block Editor canvas UI, Alignment's own real align-to-geometry grip
-behaviour. FF1 — the two limitations disclosed just above were re-verified 2026-12-17 and found
+Remaining in each row (none fully closed by this update): F3 — Alignment's own real
+align-to-geometry grip behaviour, Visibility/Lookup canvas placement beyond a minimal default,
+no draggable Block Editor canvas UI for editing an existing graph's structure. FF1 — the two limitations disclosed just above were re-verified 2026-12-17 and found
 already not silent (see the FF1 row and its 2026-12-17 changelog entry below); real, still-open
 work is reconstructing a payload's bytes across a version change rather than refusing. A second
 2026-12-17 audit corrected the separate "whole custom-class entities are dropped" claim:
@@ -224,10 +223,39 @@ remain open even though a new engine-backed PLOTTERMANAGER dialog provides devic
 The F3 Block Authoring Palette now docks with Layers/Properties while BEDIT is open
 (`authoring_palette.rs`, `docking.rs`, `block_authoring_palette` UI tests), exposes Parameters
 and Actions tabs, and starts existing BPARAMETER/BACTIONTOOL interactive commands. The action
-button reflects the pending parameter (Move, Rotate, Flip, or Stretch/Scale); Array and Lookup
-still need their existing JSON flows and are not misrepresented as canvas-interactive. This
+button reflects the pending parameter (Move, Rotate, Flip, Stretch/Scale, or Lookup Table); Array
+still needs its existing JSON flow and is not misrepresented as canvas-interactive. This
 closes the missing *dockable panel* gap, not all dynamic-block-authoring parity. (OFFSET
 Erase/Layer/Multiple and ROTATE Reference landed 2026-12-15.)
+
+## F3 active update — 2026-12-18 (interactive Lookup action)
+
+Closed the one `bactiontool` type this build still refused interactively: a pending Lookup
+parameter now gets a real `LookupActionM` canvas factory (`crates/engine/src/cmd/blocks/
+bparam.rs`) instead of "no interactive prompt is available yet". Two point picks author the
+paired input Linear parameter (base/end, same shape `LinearParameterM` already uses), and a
+minimal 2-row default table is authored automatically (distance 0 -> "State1", the picked
+distance -> "State2", unmatched "Custom") — the same "interactive click-to-place authors a
+sensible minimal default; full customization (more rows, renaming, a non-Linear input) still
+needs the JSON form" pattern already established for Visibility. The JSON form's own `bactiontool`
+params doc also gained the previously-undocumented `input`/`rows`/`unmatched` fields for
+`type:"lookup"` (a pre-existing doc gap, not new scope). `authoring_palette.rs`'s Action Tool
+button now shows "Lookup Table" instead of treating Lookup as unsupported.
+
+3 new tests in `crates/engine/tests/bactiontool_interactive.rs`: authoring + DXF round trip
+(2 parameters, 1 action, 2-row table read back), cancellation at either point-pick stage,
+same-point-twice handling (the shared duplicate-pick layer silently keeps the prompt up, same as
+every other two-point parameter/action factory in this file — confirmed by running the test
+rather than assumed). Verified: `cargo fmt` clean, `cargo clippy -p cadcraft-doc -p
+cadcraft-engine -p cadcraft-ui-egui --all-targets -- -D warnings` clean, full `cargo test -p
+cadcraft-doc -p cadcraft-engine -p cadcraft-ui-egui` (80 "test result: ok" blocks, 0 failures).
+
+Still open in F3 (unchanged in kind): Lookup's table is JSON-only beyond this minimal 2-row
+default (no row-editing table UI); Visibility's interactive placement is similarly minimal (a
+states-list UI for renaming/adding states beyond the starting two is still JSON-only); Alignment's
+real align-to-geometry grip behaviour; Array's own 2D grid connection-layout caveat; no draggable
+canvas UI for editing an existing graph's structure (adding a new parameter/action to an already-
+saved graph, editing connections) — authoring a brand-new pair still requires reopening BEDIT.
 
 ## FF1 active update — 2026-12-17 (both disclosed limitations re-verified, found already non-silent)
 

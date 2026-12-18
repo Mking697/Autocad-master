@@ -106,7 +106,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("bparameter.lookup", "Lookup", run_bparameter_lookup)
             .menu(&["Tools", "Block Editor", "Parameter", "Lookup"])
             .params(
-                "{at: [x,y], label? (default \"Lookup1\"), description?} — same shape as BPARAMETER's type:\"lookup\" (`type` defaults to \"lookup\" here); pairs with a Lookup action (BACTIONTOOL type \"lookup\"), whose input parameter and row table are JSON-only (no interactive prompt machine for those yet); existing-node edits: see BPARAMETER",
+                "{at: [x,y], label? (default \"Lookup1\"), description?} — same shape as BPARAMETER's type:\"lookup\" (`type` defaults to \"lookup\" here); pairs with a Lookup action (BACTIONTOOL type \"lookup\"); the interactive BACTIONTOOL click-to-place version authors its paired input parameter from two points and a minimal 2-row default table automatically (full customization — more rows, renaming, a non-Linear input — still needs the JSON form); existing-node edits: see BPARAMETER",
             )
             .enabled(editing)
             .interactive(|_| Ok(Box::new(LookupParameterM))),
@@ -121,7 +121,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
             .params(
-                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" | \"array\" | \"lookup\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales/repeats, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"/\"array\"/\"lookup\"), columnSpacing? (number > 0, default 1; \"array\" only: the repeat distance along the paired Xy parameter's own X displacement), rowSpacing? (number >= 0, default 0 meaning no row axis; \"array\" only: the repeat distance along the Y displacement, independent of columnSpacing — a real 2D grid, tiled on both axes at once when both displacements move), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\"/\"Array1\")}; saved-action edit: {node: integer, base?: [x,y,z?], frame?: [[x,y],…] (at least 2 points; Stretch only, replaces the frame wholesale through the stored `72,(1011,1021)*n` region), handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base/frame-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, vertex restrictions or (besides frame) the frame's own point count; native base-point modes are not modeled) → {node}",
+                "{type: \"stretch\" | \"move\" | \"rotate\" | \"flip\" | \"scale\" | \"array\" | \"lookup\" (default matches the pending parameter), handles? | handle? (default the current selection): the objects it moves/rotates/mirrors/scales/repeats, frame?: [[x,y],[x,y],…] (2 opposite corners, or a polygon; required for \"stretch\", unused for \"move\"/\"rotate\"/\"flip\"/\"scale\"/\"array\"/\"lookup\"), columnSpacing? (number > 0, default 1; \"array\" only: the repeat distance along the paired Xy parameter's own X displacement), rowSpacing? (number >= 0, default 0 meaning no row axis; \"array\" only: the repeat distance along the Y displacement, independent of columnSpacing — a real 2D grid, tiled on both axes at once when both displacements move), name? (default \"Stretch1\"/\"Move1\"/\"Rotate1\"/\"Flip1\"/\"Scale1\"/\"Array1\"/\"Lookup1\"); \"lookup\" only: input: {base: [x,y], end: [x,y], label?, description?, fromMidpoint?} (the paired input Linear parameter, authored alongside the table), rows: [[inputValue, outputValue], …] (at least 1, at most 2000; each cell a string or number), unmatched? (default \"Custom\") — no selection/frame; a Lookup action sets another parameter's value rather than moving geometry; the interactive click-to-place version authors a minimal 2-row default table from two picked points, full customization needs this JSON form}; saved-action edit: {node: integer, base?: [x,y,z?], frame?: [[x,y],…] (at least 2 points; Stretch only, replaces the frame wholesale through the stored `72,(1011,1021)*n` region), handles? | handle?} (base edits only CURRENT fixed pivot 1011/1021/1031 for Rotate/Scale, requiring unique existing finite coordinates in AcDbBlockActionWithBasePt; omitted Z means zero; base/frame-only preserves stored selection; selection-only defaults to current selection, 1-10000 distinct entities in the edited block, Stretch/Move/Rotate/Scale/Flip only, requiring this build's common action layout; edits compose without changing connections, 1012/1022/1032, 280, glyphs, vertex restrictions or (besides frame) the frame's own point count; native base-point modes are not modeled) → {node}",
             )
             .enabled(has_parameter)
             .interactive(|s| {
@@ -135,9 +135,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                     Some(PendingParam::Visibility(_)) => Err(bad("bactiontool", "A Visibility parameter pairs with no action.")),
                     Some(PendingParam::Alignment(_)) => Err(bad("bactiontool", "An Alignment parameter pairs with no action.")),
                     Some(PendingParam::BasePoint(_)) => Err(bad("bactiontool", "A BasePoint parameter pairs with no action.")),
-                    Some(PendingParam::Lookup(_)) => {
-                        Err(bad("bactiontool", "A Lookup action needs its input parameter and table (JSON only); no interactive prompt is available yet."))
-                    }
+                    Some(PendingParam::Lookup(_)) => Ok(Box::new(LookupActionM::default())),
                     None => Err(bad("bactiontool", "Add a parameter first (BPARAMETER).")),
                 }
             }),
@@ -343,6 +341,72 @@ impl Interactive for PolarParameterM {
                 }
             }
             _ => Err(bad("bparameter", "Requires a point.")),
+        }
+    }
+
+    fn preview(&self, _s: &Session, cursor: Vec2) -> Vec<EntityKind> {
+        match self.base {
+            Some(base) if cursor.is_finite() => vec![crate::cmd::helpers::line(base, cursor)],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Pick state stays local: neither pending authoring nor drawing changes before completion.
+/// Two points author the paired input Linear parameter (base/end), mirroring
+/// [`LinearParameterM`]'s own shape exactly; a minimal 2-row default table is authored
+/// automatically (distance 0 -> "State1", the picked distance -> "State2", unmatched "Custom")
+/// — the same "interactive click-to-place authors a sensible minimal default; full
+/// customization (more rows, renaming, a non-Linear input) still needs the JSON form" pattern
+/// already established for Visibility (see `VisibilityParameterM`/`bparameter.visibility`'s own
+/// doc comment).
+#[derive(Default)]
+struct LookupActionM {
+    base: Option<Vec2>,
+}
+
+impl Interactive for LookupActionM {
+    fn name(&self) -> &'static str {
+        "BACTIONTOOL"
+    }
+
+    fn prompt(&self, _s: &Session) -> Prompt {
+        match self.base {
+            None => Prompt::new("Specify start point of Lookup input parameter", Accept::POINT),
+            Some(base) => Prompt::new("Specify endpoint of Lookup input parameter", Accept::POINT).base(base),
+        }
+    }
+
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        match i {
+            Input::Enter | Input::Cancel => Ok(Step::Cancel),
+            Input::Point(point) => {
+                if !point.is_finite() {
+                    return Err(bad("bactiontool", "Requires a finite point."));
+                }
+                match self.base {
+                    None => {
+                        self.base = Some(point);
+                        Ok(Step::Continue)
+                    }
+                    Some(base) => {
+                        // Use the JSON run's validation and defaults, including same-point
+                        // rejection. An error keeps the endpoint prompt available for retry.
+                        let distance = (point - base).len();
+                        run_bactiontool(
+                            s,
+                            &json!({
+                                "type": "lookup",
+                                "input": {"base": [base.x, base.y], "end": [point.x, point.y]},
+                                "rows": [["0", "State1"], [distance.to_string(), "State2"]],
+                                "unmatched": "Custom",
+                            }),
+                        )?;
+                        Ok(Step::Done)
+                    }
+                }
+            }
+            _ => Err(bad("bactiontool", "Requires a point.")),
         }
     }
 

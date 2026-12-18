@@ -365,3 +365,66 @@ fn real_window_selection_frame_preview_save_reopen_and_grip_affect_only_selected
     assert!(lines.contains(&(5.0, 0.0, 5.0, 1.0)), "selected swing moves");
     assert!(lines.contains(&(0.0, 0.0, 2.0, 0.0)), "unselected leaf stays");
 }
+
+/// Lookup's interactive BACTIONTOOL: two point picks author the paired input Linear parameter
+/// and a minimal 2-row default table (distance 0 -> "State1", the picked distance -> "State2",
+/// unmatched "Custom") — the same "interactive authors a sensible minimal default; full
+/// customization still needs JSON" pattern already established for Visibility.
+#[test]
+fn lookup_interactive_authors_input_parameter_and_minimal_table_round_trips_through_dxf() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+    s.set_selection(Vec::new());
+    s.cmdline("BACTIONTOOL").expect("interactive Lookup action tool starts");
+    assert!(s.current_prompt().unwrap().accept.point);
+    s.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+    assert_eq!(s.current_prompt().unwrap().base, Some(Vec2::new(0.0, 0.0)));
+    s.input(Input::Point(Vec2::new(4.0, 0.0))).unwrap();
+    assert!(s.running.is_none());
+    let be = s.state().unwrap().block_edit.clone().unwrap();
+    assert!(matches!(be.pending_action, Some(cadcraft_engine::blockedit::PendingAction::Lookup(_))));
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": false})).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let d = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "STRETCH").unwrap();
+    assert_eq!(graph.parameters.len(), 2, "the Lookup parameter plus its input Linear parameter");
+    assert_eq!(graph.actions.len(), 1);
+    let dynblock::ActionKind::Lookup { rows, .. } = &graph.actions[0].kind else { panic!("Lookup action") };
+    assert_eq!(rows.len(), 2);
+}
+
+/// Cancelling at either point-pick stage leaves no pending action and doesn't touch the drawing.
+#[test]
+fn lookup_interactive_cancellation_at_either_stage_leaves_no_pending_action() {
+    for second_point in [false, true] {
+        let mut s = editor();
+        s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+        s.set_selection(Vec::new());
+        s.start("bactiontool").unwrap();
+        if second_point {
+            s.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+        }
+        s.input(Input::Cancel).unwrap();
+        assert!(s.running.is_none());
+        assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+    }
+}
+
+/// A same-point pick for the input parameter's base/end is rejected (same rule every other
+/// two-point parameter/action factory in this file already enforces), and the prompt stays up
+/// for a retry rather than silently authoring a degenerate zero-length input parameter.
+#[test]
+fn lookup_interactive_same_point_twice_reprompts_without_authoring() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+    s.set_selection(Vec::new());
+    s.start("bactiontool").unwrap();
+    s.input(Input::Point(Vec2::new(1.0, 1.0))).unwrap();
+    // A repeated identical point is treated as a no-op pick (same layer every other two-point
+    // parameter/action factory in this crate relies on), not forwarded to the machine's own
+    // same-point JSON validation: the endpoint prompt simply stays up for a real retry.
+    s.input(Input::Point(Vec2::new(1.0, 1.0))).unwrap();
+    assert!(s.running.is_some(), "the endpoint prompt stays up for a retry");
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+}
