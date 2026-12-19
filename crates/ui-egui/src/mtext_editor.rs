@@ -563,6 +563,43 @@ fn ruler(ui: &mut egui::Ui, st: &mut State, px: f32, width: f32, base_h: f64) {
     bg.on_hover_text(crate::tl!("Click the ruler to add a tab stop, right-click to remove one"));
 }
 
+/// Paint a real bar above every run of characters whose format has `overline` set, reading the
+/// shaped `galley`'s own rows/glyphs back by character index (the same order `overlines` was
+/// collected in). egui's `TextFormat` only has `underline`/`strikethrough`, not `overline`, so
+/// unlike underline this cannot be requested from the layouter — it is drawn here directly, one
+/// stroke per contiguous run per row, mirroring how `cadcraft_fonts::mtext::seg_shape` draws its
+/// own `\O` stroke for the final, committed MTEXT geometry.
+fn paint_overlines(ui: &egui::Ui, galley: &egui::Galley, galley_pos: egui::Pos2, overlines: &[bool], color: Color32) {
+    if !overlines.iter().any(|on| *on) {
+        return;
+    }
+    let painter = ui.painter();
+    let mut idx = 0usize;
+    for row in &galley.rows {
+        let mut run_start: Option<(f32, f32)> = None;
+        let flush = |run_start: &mut Option<(f32, f32)>, x1: f32| {
+            if let Some((x0, y)) = run_start.take() {
+                painter.line_segment([galley_pos + vec2(x0, y), galley_pos + vec2(x1, y)], Stroke::new(1.0, color));
+            }
+        };
+        for g in &row.glyphs {
+            let x = row.pos.x + g.pos.x;
+            if overlines.get(idx).copied().unwrap_or(false) {
+                if run_start.is_none() {
+                    run_start = Some((x, row.pos.y + g.pos.y - g.font_ascent - 1.0));
+                }
+            } else {
+                flush(&mut run_start, x);
+            }
+            idx += 1;
+        }
+        flush(&mut run_start, row.pos.x + row.size.x);
+        if row.ends_with_newline {
+            idx += 1;
+        }
+    }
+}
+
 /// MTEXT editor area with the formatted preview; restores a pending caret position before laying text out with `base_h`, `px`, `width` and the theme tokens.
 fn text_box(ui: &mut egui::Ui, st: &mut State, base_h: f64, px: f32, width: f32, t: &Tokens) {
     let id = edit_id();
@@ -574,6 +611,10 @@ fn text_box(ui: &mut egui::Ui, st: &mut State, base_h: f64, px: f32, width: f32,
     }
     let fmt = st.fmt.clone();
     let default_color = t.text;
+    // Overline by character index, read back after layout to paint real bars above the glyphs:
+    // egui's `TextFormat` has no overline field (only underline/strikethrough), unlike the final
+    // MTEXT geometry renderer (`cadcraft_fonts::mtext`), which draws its own stroke for `\O`/`\o`.
+    let overlines: Vec<bool> = st.fmt.text().chars().enumerate().map(|(i, _)| fmt.fmt_at(i).overline).collect();
     let mut layouter = move |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| -> Arc<egui::Galley> {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap;
@@ -626,6 +667,7 @@ fn text_box(ui: &mut egui::Ui, st: &mut State, base_h: f64, px: f32, width: f32,
         .char_limit(cadcraft_engine::mtext_edit::MAX_CHARS)
         .layouter(&mut layouter)
         .show(ui);
+    paint_overlines(ui, &out.galley, out.galley_pos, &overlines, default_color);
     out.response.response.clone().accessible_name(crate::tl!("Text"));
     if !out.response.has_focus() && buf.is_empty() && st.fmt.is_empty() {
         out.response.request_focus();
@@ -748,6 +790,73 @@ mod tests {
         let button = harness.get_by_label("Diameter");
         assert_eq!(button.accesskit_node().role(), Role::Button);
         assert!(harness.unnamed_widgets().is_empty(), "unnamed controls: {:?}", harness.unnamed_widgets());
+    }
+
+    fn blank_state() -> State {
+        State {
+            fmt: Formatted::default(),
+            typing: CharFmt::default(),
+            typing_at: 0,
+            top: 0.0,
+            sel: (0, 0),
+            caret: None,
+            refocus: false,
+            attach_request: None,
+        }
+    }
+
+    /// Paints the text box with `text`, the given characters marked `overline`, and returns the
+    /// endpoints of every painted overline stroke (left to right).
+    fn overline_strokes(text: &str, overline: std::ops::Range<usize>) -> Vec<(f32, f32)> {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))), ..Default::default() };
+        let mut st = blank_state();
+        st.fmt.set_text(text, &CharFmt::default());
+        st.fmt.edit(overline, |c| c.overline = true);
+        let mut out = ctx.run_ui(raw, |ui| {
+            text_box(ui, &mut st, 2.5, 20.0, 400.0, &Tokens::get());
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::LineSegment { points, .. } => Some((points[0].x, points[1].x)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A real bar is painted above exactly the overlined run, not the whole box and not when no
+    /// character has `overline` set: `cadcraft_engine::mtext_edit::CharFmt::overline` was already
+    /// tracked but nothing drew it (`docs/gaps.md` F9).
+    #[test]
+    fn overline_paints_a_bar_over_only_the_overlined_run() {
+        assert!(overline_strokes("AB", 0..0).is_empty(), "no character overlined: no stroke painted");
+        let first_only = overline_strokes("AB", 0..1);
+        assert_eq!(first_only.len(), 1, "one contiguous run: one stroke");
+        let (x0, x1) = first_only[0];
+        assert!(x1 > x0, "the stroke has real width");
+        let both = overline_strokes("AB", 0..2);
+        assert_eq!(both.len(), 1);
+        assert!(both[0].1 - both[0].0 > x1 - x0, "overlining both characters widens the bar");
+        // A gap between two overlined runs paints two separate strokes, not one spanning bar.
+        let mut st = blank_state();
+        st.fmt.set_text("ABC", &CharFmt::default());
+        st.fmt.edit(0..1, |c| c.overline = true);
+        st.fmt.edit(2..3, |c| c.overline = true);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| text_box(ui, &mut st, 2.5, 20.0, 400.0, &Tokens::get()));
+        out.textures_delta.clear();
+        let lines: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::LineSegment { points, .. } => Some((points[0].x, points[1].x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 2, "A and C overlined but not B: two strokes, {lines:?}");
     }
 
     /// The height DragValue has no visible caption, so its AccessKit label must be set explicitly.
