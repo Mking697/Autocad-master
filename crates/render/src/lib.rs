@@ -952,17 +952,24 @@ pub fn clipped(src: &DisplayList, poly: &clip::PolyClip) -> DisplayList {
 
 /// Append `src` (a block reference's own expanded, unclipped contents) to `dst`, clipped to
 /// `poly` (its XCLIP boundary in world space). Like [`append_clipped`]'s polygon path, but also
-/// carries [`DisplayList::prim_layers`] (duplicated per clipped piece, for PDF layers) and drops
-/// [`DisplayList::pens`] and [`DisplayList::texts`]: clipped block content always draws as plain
-/// geometry, never with a plot style's own end/join/fill pens (a rare combination; the pens would
-/// need re-deriving per clipped piece) or as plot text standing in for a filled glyph outline
-/// (the same fallback already used for a glyph a viewport clip cuts, see [`PlotText::CLIPPED`]).
+/// carries [`DisplayList::prim_layers`] (duplicated per clipped piece, for PDF layers) and
+/// [`DisplayList::pens`]: every dst primitive a source primitive is split into keeps that
+/// source's plot style end/join/fill pen (the same pen the whole, unclipped primitive would
+/// have carried), so [`pen::apply`] turns a clipped wide line or patterned fill into the right
+/// geometry once the final paper scale is known, exactly as it does for unclipped content.
+/// [`DisplayList::texts`] is still dropped: a clipped glyph's filled outline is split like any
+/// other fill, so by the time PDF export looks for a glyph's one unbroken outline it is already
+/// gone and the glyph draws as plain geometry (the same fallback already used for a glyph a
+/// viewport clip cuts, see [`PlotText::CLIPPED`]); closing that sub-item is left open, see
+/// `docs/gaps.md`'s F2 row.
 fn append_insert_clipped(dst: &mut DisplayList, src: &DisplayList, poly: &clip::PolyClip) {
     let tracked = !src.prim_layers.is_empty();
+    let has_pens = !src.pens.is_empty();
     for (i, p) in src.prims.iter().enumerate() {
         let pts = src.points(p);
         let Some(kind) = image::rebase(dst, src, p) else { continue };
         let p = &DPrim { kind, ..*p };
+        let before = dst.prims.len();
         match p.kind {
             Kind::Polyline => {
                 for piece in poly.clip_polyline(pts) {
@@ -987,6 +994,15 @@ fn append_insert_clipped(dst: &mut DisplayList, src: &DisplayList, poly: &clip::
                     }
                 }
             }
+        }
+        // Every piece this primitive was clipped into (zero, one or several) carries the same
+        // pen the whole primitive had; `dst.pens` stays index-parallel to `dst.prims` (missing
+        // trailing entries meaning "use object", as elsewhere).
+        let added = dst.prims.len().saturating_sub(before);
+        if has_pens && added > 0 {
+            let pen = src.pens.get(i).copied().unwrap_or_default();
+            dst.pens.resize(before, Pen::default());
+            dst.pens.extend(std::iter::repeat_n(pen, added));
         }
         if tracked {
             let layer = src.prim_layers.get(i).copied().unwrap_or(NO_LAYER);
