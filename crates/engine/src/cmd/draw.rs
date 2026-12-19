@@ -1599,6 +1599,14 @@ impl Interactive for MTextM {
                 self.ask =
                     Some(super::mtext_opts::MTextAsk::from_keyword(&k).ok_or_else(|| crate::EngineError::Other("Invalid option keyword.".into()))?);
             }
+            // The in-place editor's justification control: a justification keyword changes the
+            // box's attach point (and so where it sits) without leaving text entry or asking a
+            // question; an unrecognized keyword is ignored rather than erroring.
+            (Some(_), true, Input::Keyword(k)) => {
+                if let Some(a) = super::mtext_opts::attach_code(&k) {
+                    self.opts.attach = a;
+                }
+            }
             (Some(_), true, Input::Text(t)) if !t.is_empty() => self.lines.push(t),
             (Some(a), true, Input::Text(_) | Input::Enter) => {
                 if self.lines.is_empty() {
