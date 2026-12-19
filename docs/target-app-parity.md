@@ -15,6 +15,24 @@ passes the alpha gate; the older row prose is a dated audit snapshot. No percent
 estimate or gate status has been remeasured for these slices; see [gaps.md](gaps.md) for current
 capability and the missing independent AutoCAD-authored corpus verification.
 
+2026-12-19 precision-input re-audit (U1/U3/U4/F1): independently re-verified object snap
+tracking, Extension/Parallel snaps, FROM/M2P/TK point modifiers, editable dynamic input and the
+W/C/F/WP/CP selection keywords against actual source and the test suite, not against this file's
+or `gaps.md`'s own prose. All five were already real and already covered by passing tests —
+`crates/engine/src/snap/tracking.rs` (`Tracker`, `candidate_from_prims`, `extension_near`) plus
+`crates/engine/tests/it/snap_tracking.rs` (`extension_runs_on_from_a_line_end_and_round_an_arc`,
+`parallel_path_through_the_base_point`, `extension_toggle_off_disables_the_extension_snap`,
+`parallel_toggle_off_disables_the_parallel_snap`); `crates/engine/src/pointmod.rs` (`Frame::From`,
+`Frame::Mid`, `Frame::Track`, `parse_modifier`) with its own unit tests
+(`from_resolves_to_base_plus_offset`, `m2p_resolves_to_midpoint`,
+`tracking_modifier_delivers_last_orthogonal_point`); `crates/ui-egui/src/dyninput.rs` (its own
+tests, e.g. `clicking_second_box_edits_it_without_placing_a_point`); and
+`crates/engine/src/select.rs`'s `SelectKind::{Window,Crossing,Fence,WPolygon,CPolygon}` with
+`crates/engine/tests/it/selection_modes.rs` (present since the initial import). No code gap was
+found in this area; the only defect was this file's own interaction-fidelity discount row still
+citing the long-closed "#224" selection-keyword rejection — corrected in place, no percentage
+change (the discount factor itself was already accounting for other, still-real stubs).
+
 ## Headline
 
 | Number | Value | Kind |
@@ -109,7 +127,7 @@ capture reporting, discloses a cap being hit rather than changing what's actuall
 
 | Discount | Factor | Evidence |
 |---|---:|---|
-| Interaction fidelity (beyond the precision-input area) | ×0.90 | no context menus, selection keywords W/C/F/WP/CP rejected (#224), transparent 'ZOOM cancels the running command (#220), ELLIPSE/BREAK keywords ignored (#219) — confirmed unchanged this pass. **Corrected 2026-12-12**: the previously-cited "array grips still explicitly unimplemented" claim is now stale — ARRAYRECT/ARRAYPOLAR grip editing ("Select grip to edit array") landed (`cmd/array.rs`); this doesn't raise the discount factor itself (it's one specific stub among many under "hot-grip options ignored" more broadly, which remains true for other commands), but the old file:line citation is removed so it isn't quoted as still-open evidence |
+| Interaction fidelity (beyond the precision-input area) | ×0.90 | no context menus, transparent 'ZOOM cancels the running command (#220), ELLIPSE/BREAK keywords ignored (#219) — confirmed unchanged this pass. **Corrected 2026-12-19**: the "selection keywords W/C/F/WP/CP rejected (#224)" claim in this row was stale — re-verified against actual source: `crates/engine/src/select.rs` (`SelectKind::{Window,Crossing,Fence,WPolygon,CPolygon}`, parsed from `"w"/"c"/"f"/"wp"/"cp"`) and a dedicated regression file, `crates/engine/tests/it/selection_modes.rs` (present since the initial import, well before this row's own #224 citation), prove Window/Crossing/Fence/WPolygon/CPolygon selection at "Select objects" already work and are covered; `docs/gaps.md`'s U6 row already says so. This doesn't raise the discount factor itself (plenty of other interaction-fidelity stubs remain, e.g. hot-grip options on other commands), but the stale evidence citation is removed. **Corrected 2026-12-12**: the previously-cited "array grips still explicitly unimplemented" claim is now stale — ARRAYRECT/ARRAYPOLAR grip editing ("Select grip to edit array") landed (`cmd/array.rs`); this doesn't raise the discount factor itself (it's one specific stub among many under "hot-grip options ignored" more broadly, which remains true for other commands), but the old file:line citation is removed so it isn't quoted as still-open evidence |
 | Stability on real machines | ×0.88 | CI gate unchanged this window; a real cross-crate `GripShape` non-exhaustive-match regression was found and fixed, and a self-corrected false "DWG data loss" finding (Top-10 #1) — both evidence the gate chain works, not new gate changes; no full-command UI smoke test yet (S5 open) |
 | Exchanging files with AutoCAD users | ×0.88 | **corrected 2026-11-30**: most of the previously-cited "entity colour books/reactors/table-record xdata through DWG" losses turned out to be a stale claim — a new regression test (`dwg_keeps_extension_dictionaries_xrecords_and_entity_xdata`) proves these already round-trip losslessly. Real remaining friction: DXF-origin custom classes lacking source DWG bytes cannot be encoded as DWG (the actual regression is `dwg_rejects_unsupported_custom_entities_without_mutating_drawing`; existing `crates/dwg/src/lib.rs::capture_native`/`apply_native` already carries same-version DWG-origin unknown entities/objects). The acadrust 0.6.6 writer validates and refuses absent/mismatched raw bytes (`io/dwg/dwg_writer.rs:231-263`), so this is a reported save error, not silent deletion. Byte preservation of a real third-party custom-class DWG still needs an owner-supplied licensed fixture. R12 binary DXF/DWG are rejected, raster images have no attach/display path (FF10), 3D-adjacent entities (3DSOLID/BODY/SURFACE/MESH/proxy) are dropped by DWG; a 10 MB DWG failed (#57), never checked in AutoCAD |
 
