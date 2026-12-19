@@ -604,6 +604,83 @@ pub fn standard_patterns() -> Vec<HatchPattern> {
                 pl(45.0, (0.0, 0.0), (0.0, 0.3536), &[0.1, -0.25]),
             ],
         },
+        // --- 2026-12-19 growth session (79 -> 92): 13 more originally-authored line families,
+        // each a fresh angle/origin/delta/dash tuple inspired only by a generic material or
+        // building-product category by name (never transcribed from any Autodesk .pat file or
+        // GPL/LGPL project).
+        HatchPattern {
+            name: "LATTICE",
+            description: "Lattice / trellis screen: dashed 45/135 degree crosshatch forming an open diamond weave",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.4), &[0.5, -0.1]), pl(135.0, (0.0, 0.0), (0.0, 0.4), &[0.5, -0.1])],
+        },
+        HatchPattern {
+            name: "CHAINLINK",
+            description: "Chain-link fencing: two continuous diagonal wire families forming a tight diamond mesh",
+            lines: vec![pl(60.0, (0.0, 0.0), (0.0, 0.15), &[]), pl(120.0, (0.0, 0.0), (0.0, 0.15), &[])],
+        },
+        HatchPattern {
+            name: "PAVERS",
+            description: "Interlocking concrete paving blocks: a coarse joint grid staggered half a block course to course",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.5), &[0.4, -0.1]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.5), &[0.4, -0.1]),
+                pl(90.0, (0.25, 0.0), (0.0, 0.5), &[-0.4, 0.1]),
+            ],
+        },
+        HatchPattern {
+            name: "SANDSTONE",
+            description: "Sandstone: fine horizontal bedding lines with a sparse angled grain speckle",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.18), &[]), pl(15.0, (0.0, 0.0), (0.09, 0.14), &[0.0, -0.12])],
+        },
+        HatchPattern {
+            name: "GNEISS",
+            description: "Banded metamorphic rock: two shallow-angled dashed courses offset to suggest wavy mineral banding",
+            lines: vec![pl(5.0, (0.0, 0.0), (0.0, 0.3), &[0.5, -0.2]), pl(175.0, (0.0, 0.15), (0.0, 0.3), &[0.35, -0.25])],
+        },
+        HatchPattern {
+            name: "LIMESTONE",
+            description: "Limestone: fine continuous horizontal coursing crossed by widely spaced fossil-like ticks",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.22), &[]), pl(90.0, (0.0, 0.0), (0.6, 0.22), &[0.05, -0.55])],
+        },
+        HatchPattern {
+            name: "TRAVERTINE",
+            description: "Travertine: horizontal bands broken by a run of small irregular pore dashes",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.28), &[0.35, -0.1, 0.0, -0.08, 0.0, -0.07])],
+        },
+        HatchPattern {
+            name: "COPPER",
+            description: "Patinated copper sheeting: a continuous diagonal seam line paired with a dotted texture line",
+            lines: vec![pl(30.0, (0.0, 0.0), (0.0, 0.5), &[]), pl(30.0, (0.25, 0.0), (0.08, 0.5), &[0.0, -0.1])],
+        },
+        HatchPattern {
+            name: "OAKGRAIN",
+            description: "Oak wood grain: two offset horizontal courses of long, irregular-length grain dashes",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.15), &[0.8, -0.05, 0.3, -0.05]), pl(0.0, (0.0, 0.075), (0.0, 0.15), &[0.5, -0.05, 0.6, -0.05])],
+        },
+        HatchPattern {
+            name: "BURLAP",
+            description: "Woven burlap fabric: a coarse dashed over-under weave crossing at right angles",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.2, 0.18), &[0.1, -0.1]), pl(90.0, (0.1, 0.09), (0.2, 0.18), &[0.1, -0.1])],
+        },
+        HatchPattern {
+            name: "CORRUGATED",
+            description: "Corrugated metal sheeting: a continuous ridge line paired with a shorter-dashed valley line",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.1), &[]), pl(0.0, (0.0, 0.05), (0.0, 0.1), &[0.06, -0.04])],
+        },
+        HatchPattern {
+            name: "PEGBOARD",
+            description: "Perforated pegboard: a plain, non-staggered square grid of round holes",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.35), &[0.0, -0.35])],
+        },
+        HatchPattern {
+            name: "GABION",
+            description: "Gabion wire-mesh stone basket: a diagonal wire grid with scattered coarse stone-fill dots",
+            lines: vec![
+                pl(45.0, (0.0, 0.0), (0.0, 0.25), &[]),
+                pl(135.0, (0.0, 0.0), (0.0, 0.25), &[]),
+                pl(0.0, (0.0, 0.0), (0.5, 0.5), &[0.0, -0.45]),
+            ],
+        },
     ]
 }
 
@@ -643,5 +720,56 @@ mod tests {
         assert_eq!(imp, Some(0.125));
         assert!(met.is_some_and(|m| (m - 0.125 * 25.4).abs() < 1e-12), "{met:?}");
         assert!(pattern_for(&Drawing::new_metric(), "NOPE").is_none());
+    }
+
+    /// The 13 new patterns from this growth session (gaps F13, 79 -> 92): each is present
+    /// exactly once, has at least one line family, every dash value is finite, and scaling for
+    /// a metric drawing ([`pattern_for`]) never panics and keeps the family count unchanged —
+    /// the never-crash + no-duplicate-name guarantee this task asked new entries to carry.
+    #[test]
+    fn new_patterns_are_well_formed_and_scale_without_panicking() {
+        const NEW: [&str; 13] = [
+            "LATTICE",
+            "CHAINLINK",
+            "PAVERS",
+            "SANDSTONE",
+            "GNEISS",
+            "LIMESTONE",
+            "TRAVERTINE",
+            "COPPER",
+            "OAKGRAIN",
+            "BURLAP",
+            "CORRUGATED",
+            "PEGBOARD",
+            "GABION",
+        ];
+        let all = standard_patterns();
+        for name in NEW {
+            let matches = all.iter().filter(|p| p.name == name).count();
+            assert_eq!(matches, 1, "{name}: must appear exactly once in the library");
+            let p = pattern(name).unwrap_or_else(|| panic!("{name} missing from the library"));
+            assert!(!p.lines.is_empty(), "{name}: at least one line family");
+            for l in &p.lines {
+                assert!(l.angle.is_finite() && l.origin.0.is_finite() && l.origin.1.is_finite());
+                assert!(l.delta.0.is_finite() && l.delta.1.is_finite());
+                assert!(l.dashes.iter().all(|d| d.is_finite()), "{name}: non-finite dash value");
+            }
+            let imp = pattern_for(&Drawing::new_imperial(), name).expect("imperial lookup");
+            let met = pattern_for(&Drawing::new_metric(), name).expect("metric lookup");
+            assert_eq!(imp.lines.len(), p.lines.len());
+            assert_eq!(met.lines.len(), p.lines.len());
+            // Every length scales by exactly 25.4 for a metric drawing, same contract as the
+            // long-standing patterns (see metric_drawings_draw_iso_scaled_patterns above).
+            for (i, l) in met.lines.iter().enumerate() {
+                let src = &p.lines[i];
+                assert!((l.delta.1 - src.delta.1 * 25.4).abs() < 1e-9, "{name} line {i}: delta.1 not scaled");
+            }
+        }
+        // Not accidentally colliding with any name already in the library before this session.
+        let mut names: Vec<&str> = all.iter().map(|p| p.name).collect();
+        names.sort_unstable();
+        let mut unique = names.clone();
+        unique.dedup();
+        assert_eq!(names.len(), unique.len(), "duplicate pattern name in the library");
     }
 }
