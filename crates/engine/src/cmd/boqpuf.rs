@@ -22,17 +22,17 @@ use super::curves::{handle_param, handle_value};
 use super::table::make_table;
 use super::{CommandSpec, bad, point_param, point_req, str_param};
 use crate::boq::{
-    BoqBlock, DrawingRoomParams, JobSpec, RoomFlashing, RoomSpec, build_job, compile_walls, default_door_attribs, default_meta_attribs,
-    room_flashing, room_from_drawing,
+    BoqBlock, DrawingRoomParams, JobSpec, RoomFlashing, RoomSpec, build_job, compile_walls, default_door_attribs, default_flashing_attribs,
+    default_meta_attribs, room_flashing, room_from_drawing,
 };
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
 /// BOQPUF's JSON parameters.
 pub(super) const PARAMS: &str = "{job?: JobSpec, room?: RoomSpec (either one; `room` is wrapped as a \
     1-room job; a room or any room inside `job.rooms` may replace its own JSON with \
-    `fromDrawing: {boundary: handle, meta?: handle, doors?: [handle], doorTol?: number, scale?: number, \
+    `fromDrawing: {boundary: handle, meta?: handle, doors?: [handle], flashing?: [handle], doorTol?: number, scale?: number, \
     edgeOverrides?: {idx: EdgeOverride}, vertexOverrides?: {idx: VertexOverride}}` \
-    to read its plan geometry/doors from the drawing instead of hand-typed JSON (edgeOverrides/ \
+    to read its plan geometry/doors/extra-flashing from the drawing instead of hand-typed JSON (edgeOverrides/ \
     vertexOverrides state what the drawing can't yet: shared walls, butt joints, cut corners, \
     through-wall choice, per-edge splits — merged onto what the boundary/doors produced, keyed by \
     edge/vertex index in the boundary polyline's own vertex order) — see \
@@ -65,6 +65,17 @@ const DOOR_TEMPLATE_PARAMS: &str = "{at: [x,y], attribs?: {TAG: value} (override
     and numeric) — this command only pre-fills sensible starting values, it does not place the \
     door on any particular wall; the drafter still positions the instance and reviews/edits the \
     values (door size, hand, swing, frame, etc.) for the actual door being drawn.";
+
+/// `boqpuf.insertflashingtemplate`'s JSON parameters.
+const FLASHING_TEMPLATE_PARAMS: &str = "{at: [x,y], attribs?: {TAG: value} (override one or more \
+    of the 5 shop defaults instead of accepting them)} -> {handle, block} — inserts one BOQPUF \
+    extra/typed flashing block reference (defining the block the first time it is used in this \
+    drawing) with every ATTRIB (TYPE, MATERIAL, THICKNESS, WIDTH, LENGTH) pre-filled from \
+    `cadcraft_engine::boq::from_drawing::default_flashing_attribs` — the estimator's escape hatch \
+    for a flashing item (a gutter, a hanging flashing, a second U somewhere) the automatic inner/\
+    outer/U rule doesn't cover. LENGTH defaults to 0 on purpose (job-specific, measured off the \
+    drawing) — `room_flashing` skips any zero/negative-length flashing row, so an unfilled \
+    template contributes nothing until the estimator types in a real LENGTH.";
 
 /// The one block definition every `boqpuf.inserttemplate` instance shares.
 pub(super) const META_TEMPLATE_BLOCK: &str = "BOQPUF_META";
@@ -210,6 +221,24 @@ impl Interactive for InsertTemplateM {
     }
 }
 
+/// The one block definition every `boqpuf.insertflashingtemplate` instance shares.
+pub(super) const FLASHING_TEMPLATE_BLOCK: &str = "BOQPUF_FLASHING";
+
+/// Define [`FLASHING_TEMPLATE_BLOCK`] (the 5 ATTDEF tags, shop defaults) if this drawing doesn't
+/// already have it.
+fn ensure_flashing_template_block(s: &mut Session) -> Result<()> {
+    ensure_template_block(
+        s,
+        FLASHING_TEMPLATE_BLOCK,
+        "BOQPUF extra/typed flashing: TYPE, MATERIAL, THICKNESS, WIDTH, LENGTH",
+        &default_flashing_attribs(),
+    )
+}
+
+fn run_insertflashingtemplate(s: &mut Session, p: &Value) -> Result<Value> {
+    run_insert_template("boqpuf.insertflashingtemplate", FLASHING_TEMPLATE_BLOCK, ensure_flashing_template_block, s, p)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("boqpuf", "PUF Panel BOQ...", run_boqpuf).menu(&["Tools", "PUF Panel BOQ..."]).params(PARAMS),
@@ -235,6 +264,18 @@ pub fn specs() -> Vec<CommandSpec> {
                     ensure: ensure_door_template_block,
                     name: "BOQPUF_INSERTDOORTEMPLATE",
                     message: "Specify insertion point for the PUF door template",
+                }))
+            }),
+        CommandSpec::new("boqpuf.insertflashingtemplate", "Insert Flashing Template...", run_insertflashingtemplate)
+            .menu(&["Tools", "PUF Panel BOQ", "Insert Flashing Template..."])
+            .alias(&["boqflashtemplate"])
+            .params(FLASHING_TEMPLATE_PARAMS)
+            .interactive(|_| {
+                Ok(Box::new(InsertTemplateM {
+                    block: FLASHING_TEMPLATE_BLOCK,
+                    ensure: ensure_flashing_template_block,
+                    name: "BOQPUF_INSERTFLASHINGTEMPLATE",
+                    message: "Specify insertion point for the PUF extra flashing template",
                 }))
             }),
     ]
@@ -278,6 +319,15 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
         Some(v) => return Err(bad(cmd, format!("`fromDrawing.doors` must be an array of handles, got {v}"))),
     };
     let door_tol = v.get("doorTol").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0);
+    let flashing = match v.get("flashing") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|x| handle_value(x).ok_or_else(|| bad(cmd, "`fromDrawing.flashing` must be an array of handles")))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Some(v) => return Err(bad(cmd, format!("`fromDrawing.flashing` must be an array of handles, got {v}"))),
+    };
     let scale = v.get("scale").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0);
     let edge_overrides = match v.get("edgeOverrides") {
         None | Some(Value::Null) => None,
@@ -287,7 +337,7 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
         None | Some(Value::Null) => None,
         Some(ov) => Some(serde_json::from_value(ov.clone()).map_err(|e| bad(cmd, format!("`fromDrawing.vertexOverrides`: {e}")))?),
     };
-    Ok(DrawingRoomParams { boundary, meta, doors, door_tol, scale, edge_overrides, vertex_overrides })
+    Ok(DrawingRoomParams { boundary, meta, doors, flashing, door_tol, scale, edge_overrides, vertex_overrides })
 }
 
 /// If `room` has a `fromDrawing` key, build the base room from the current drawing and let every
@@ -1087,5 +1137,128 @@ mod tests {
         let mut s = Session::new();
         assert!(s.execute("boqpuf.insertdoortemplate", &json!({"at": "not a point"})).is_err());
         assert!(s.execute("boqpuf.insertdoortemplate", &json!({"at": [f64::NAN, 0.0]})).is_err());
+    }
+
+    // -------- boqpuf.insertflashingtemplate --------
+
+    /// JSON round trip: `{"at": [x, y]}` defines the block (first use) and inserts one reference
+    /// whose every ATTRIB already carries the exact shop-default value, matching
+    /// `crate::boq::default_flashing_attribs()` field for field — not a hand-typed value, not
+    /// blank. LENGTH is deliberately "0" (job-specific, see that function's own doc comment).
+    #[test]
+    fn insertflashingtemplate_json_round_trip_prefills_every_default() {
+        let mut s = Session::new();
+        let r = s.execute("boqpuf.insertflashingtemplate", &json!({"at": [1000.0, 2000.0]})).expect("insertflashingtemplate");
+        assert_eq!(r["block"], json!(FLASHING_TEMPLATE_BLOCK));
+        let h = cadcraft_doc::Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+        let doc = s.doc().unwrap();
+        let EntityKind::Insert(ins) = &doc.entity(h).unwrap().kind else { panic!("not an INSERT") };
+        assert_eq!(ins.block, FLASHING_TEMPLATE_BLOCK);
+        assert_eq!(ins.attribs.len(), 5, "{:?}", ins.attribs);
+        for (tag, default) in default_flashing_attribs() {
+            let a = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap_or_else(|| panic!("missing {tag}"));
+            assert_eq!(a.text.value, default, "tag {tag}");
+        }
+        let length = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case("LENGTH")).unwrap();
+        assert_eq!(length.text.value, "0", "LENGTH is job-specific, never a guessed real default");
+    }
+
+    /// DXF reopen: the inserted instance's 5 ATTRIB tags/values survive a write+read round trip
+    /// through the real file format, not just the in-memory `Session`.
+    #[test]
+    fn insertflashingtemplate_survives_a_dxf_reopen_with_every_attrib_intact() {
+        let mut s = Session::new();
+        let r = s.execute("boqpuf.insertflashingtemplate", &json!({"at": [500.0, 500.0]})).expect("insertflashingtemplate");
+        let h = cadcraft_doc::Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+
+        let text = cadcraft_io::write_dxf(s.doc().unwrap());
+        let reopened = cadcraft_io::read_dxf(text.as_bytes()).expect("read dxf");
+
+        let EntityKind::Insert(ins) = &reopened.entity(h).expect("the instance survives reopen").kind else { panic!("not an INSERT after reopen") };
+        assert_eq!(ins.attribs.len(), 5, "{:?}", ins.attribs);
+        for (tag, default) in default_flashing_attribs() {
+            let a = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap_or_else(|| panic!("missing {tag} after reopen"));
+            assert_eq!(a.text.value, default, "tag {tag} after reopen");
+        }
+        assert!(reopened.block(FLASHING_TEMPLATE_BLOCK).is_some(), "the block definition survives reopen too");
+    }
+
+    /// A second call reuses the existing block definition instead of defining it twice.
+    #[test]
+    fn insertflashingtemplate_reuses_the_same_definition_on_repeated_calls() {
+        let mut s = Session::new();
+        s.execute("boqpuf.insertflashingtemplate", &json!({"at": [0.0, 0.0]})).expect("first insert");
+        let defs_after_first = s.doc().unwrap().blocks.keys().filter(|k| k.eq_ignore_ascii_case(FLASHING_TEMPLATE_BLOCK)).count();
+        s.execute("boqpuf.insertflashingtemplate", &json!({"at": [5000.0, 0.0]})).expect("second insert");
+        let defs_after_second = s.doc().unwrap().blocks.keys().filter(|k| k.eq_ignore_ascii_case(FLASHING_TEMPLATE_BLOCK)).count();
+        assert_eq!(defs_after_first, 1);
+        assert_eq!(defs_after_second, 1, "still exactly one definition, not duplicated");
+        let inserts =
+            s.doc().unwrap().model.iter().filter(|e| matches!(&e.kind, EntityKind::Insert(i) if i.block == FLASHING_TEMPLATE_BLOCK)).count();
+        assert_eq!(inserts, 2, "but two real instances were placed");
+    }
+
+    /// `attribs` overrides one field on top of the shop defaults — in particular LENGTH, which
+    /// an estimator must fill in with the real measured run before the block means anything.
+    #[test]
+    fn insertflashingtemplate_attribs_override_one_field_on_top_of_the_defaults() {
+        let mut s = Session::new();
+        let r = s
+            .execute("boqpuf.insertflashingtemplate", &json!({"at": [0.0, 0.0], "attribs": {"LENGTH": "12500", "TYPE": "Gutter Flashing"}}))
+            .expect("insertflashingtemplate with override");
+        let h = cadcraft_doc::Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+        let doc = s.doc().unwrap();
+        let EntityKind::Insert(ins) = &doc.entity(h).unwrap().kind else { panic!("not an INSERT") };
+        let value = |tag: &str| ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap().text.value.clone();
+        assert_eq!(value("LENGTH"), "12500");
+        assert_eq!(value("TYPE"), "Gutter Flashing");
+        // Every other tag keeps its shop default, unaffected by the two overrides.
+        assert_eq!(value("MATERIAL"), "PPGI");
+        assert_eq!(value("WIDTH"), "80");
+    }
+
+    /// Interactive one-click placement, mirrors `insertdoortemplate_interactive_single_click_placement`
+    /// — same generalized `InsertTemplateM` machine, just constructed with the flashing block/ensure.
+    #[test]
+    fn insertflashingtemplate_interactive_single_click_placement() {
+        let mut s = Session::new();
+        let mut m = InsertTemplateM {
+            block: FLASHING_TEMPLATE_BLOCK,
+            ensure: ensure_flashing_template_block,
+            name: "BOQPUF_INSERTFLASHINGTEMPLATE",
+            message: "Specify insertion point for the PUF extra flashing template",
+        };
+        assert_eq!(m.prompt(&s).message, "Specify insertion point for the PUF extra flashing template");
+        let step = m.input(&mut s, Input::Point(Vec2::new(250.0, 750.0))).expect("click");
+        assert!(matches!(step, Step::Done));
+        let doc = s.doc().unwrap();
+        let ins = doc
+            .model
+            .iter()
+            .find_map(|e| match &e.kind {
+                EntityKind::Insert(i) if i.block == FLASHING_TEMPLATE_BLOCK => Some(i),
+                _ => None,
+            })
+            .expect("no flashing template instance was placed");
+        assert_eq!((ins.insert.x, ins.insert.y), (250.0, 750.0));
+        assert_eq!(ins.attribs.len(), 5);
+    }
+
+    /// Hostile/edge-case refusal: a missing `at` is a bad-params error, not a panic, and leaves
+    /// the drawing untouched (no stray block definition from a half-finished attempt).
+    #[test]
+    fn insertflashingtemplate_without_at_is_a_bad_params_error_not_a_panic() {
+        let mut s = Session::new();
+        assert!(s.execute("boqpuf.insertflashingtemplate", &json!({})).is_err());
+        assert!(s.doc().unwrap().block(FLASHING_TEMPLATE_BLOCK).is_none(), "nothing defined on a refused call");
+    }
+
+    /// Hostile/edge-case refusal: a non-numeric point, or a NaN coordinate, is also refused, not
+    /// a panic.
+    #[test]
+    fn insertflashingtemplate_with_a_bad_at_is_a_bad_params_error_not_a_panic() {
+        let mut s = Session::new();
+        assert!(s.execute("boqpuf.insertflashingtemplate", &json!({"at": "not a point"})).is_err());
+        assert!(s.execute("boqpuf.insertflashingtemplate", &json!({"at": [f64::NAN, 0.0]})).is_err());
     }
 }

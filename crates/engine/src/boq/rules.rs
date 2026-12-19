@@ -132,3 +132,22 @@ pub fn round2(v: f64) -> f64 {
 
 pub const FLASHING_PROFILE_INNER: &str = "10x40x40x10";
 pub const FLASHING_PROFILE_OUTER: &str = "10x100x40x10";
+
+/// Every flashing type the shop's own BOQ sheets print, ported verbatim from the owner's own
+/// `Palen-Suite` repo's `core/rules.ts` (`FLASHING_TYPES`) — real shop vocabulary, not invented.
+/// Informational only: this engine does not itself validate [`crate::boq::ExtraFlashing::r#type`]
+/// against this list (the "extra/typed flashing" field is an estimator's own free-text escape
+/// hatch for whatever the automatic inner/outer/U rule in `flashing.rs` doesn't cover), but
+/// `boqpuf.insertflashingtemplate`'s own TYPE default is this list's first/most common entry
+/// (`FLASHING_TYPES[0]`, "U Flashing").
+pub const FLASHING_TYPES: &[&str] =
+    &["U Flashing", "L Inner Flashing", "L Outer Flashing", "T Angel Flashing", "Hanging Flashing", "Flat Strip Flashing", "Gutter Flashing"];
+
+/// `boqpuf.insertflashingtemplate`'s own WIDTH default, mm: the shop's flat-strip flashing
+/// profile is written "10x80x10" — an 80mm flat face bent 10mm at each edge — so 80mm is the
+/// flat-strip profile's own flat width, same source (the owner's own `Palen-Suite` repo) as
+/// [`FLASHING_TYPES`] and [`default_skin`] above. Deliberately unrelated to the three automatic
+/// flashing rows' own width rule (`room_flashing`'s `wall_th + 2`, in `flashing.rs`) — a typed/
+/// extra flashing entry is, by definition, something the automatic wall-thickness-based rule
+/// does not already cover.
+pub const DEFAULT_FLASHING_WIDTH: Mm = 80.0;

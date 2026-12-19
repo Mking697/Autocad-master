@@ -30,6 +30,19 @@
 //!   than `door_tol` from every edge is refused rather than silently dropped or guessed onto the
 //!   wrong wall. `FROMLEFT` defaults to the door's own projected distance along that edge from
 //!   its start vertex when not stated.
+//! - Extra/typed flashing (the estimator's escape hatch for a gutter/hanging/second-U flashing
+//!   the automatic inner/outer/U rule in `flashing.rs` doesn't cover — [`super::ExtraFlashing`],
+//!   the `boqpuf.insertflashingtemplate` block) are attributed block references carrying all 5
+//!   tags `TYPE`, `MATERIAL`, `THICKNESS`, `WIDTH`, `LENGTH` (all required; non-numeric
+//!   THICKNESS/WIDTH/LENGTH is a hard [`FromDrawingError::BadNumber`]). Given explicitly
+//!   (`flashing`, trusted as-is, same as `meta` needs no location check) or auto-detected: with
+//!   no explicit list, every attributed INSERT carrying all 5 tags whose insertion point falls
+//!   *inside* this room's own boundary polygon ([`cadcraft_geom::point_in_polygon`]) becomes one
+//!   `extra_flashing` entry — one block, one entry, never merged/averaged; a candidate outside
+//!   the boundary is simply not this room's (no error — it may belong to a different room in a
+//!   multi-room selection, which is resolved by geometry one layer up, e.g.
+//!   `crate::cmd::boqpuf`'s/the UI's own multi-boundary pairing). Zero flashing blocks is not an
+//!   error either — `extra_flashing` just stays empty and the automatic rows are unaffected.
 //!
 //! Not read from the drawing (state these as `edgeOverrides`/`vertexOverrides` in `fromDrawing`
 //! itself — see [`DrawingRoomParams`] — rather than redrawing anything, since no drawing
@@ -42,10 +55,10 @@
 use std::collections::BTreeMap;
 
 use cadcraft_doc::{Drawing, Entity, EntityKind, Handle, Space};
-use cadcraft_geom::{Line, Vec2};
+use cadcraft_geom::{Line, Vec2, point_in_polygon};
 
 use super::plan::{PlanError, compile_walls};
-use super::types::{DoorSpec, EdgeOverride, RoomExt, RoomOutline, RoomSpec, Swing, VertexOverride};
+use super::types::{DoorSpec, EdgeOverride, ExtraFlashing, RoomExt, RoomOutline, RoomSpec, Swing, VertexOverride};
 
 /// Hostile-input cap: a boundary with more vertices than this is refused (mirrors
 /// `plan::MAX_POINTS`, kept independent since this module doesn't depend on `plan`'s private const).
@@ -90,6 +103,47 @@ pub fn default_meta_attribs() -> [(&'static str, String); 8] {
         ("MINPANELWIDTH", format!("{:.0}", DEFAULT_META.min_panel_width)),
         ("MAXSPLITPIECES", DEFAULT_META.max_split_pieces.to_string()),
     ]
+}
+
+/// The 5 required extra/typed-flashing ATTRIB tags (this module's own doc comment), each paired
+/// with a shop default — used by `boqpuf.insertflashingtemplate` so a newly authored flashing
+/// block starts from real shop numbers instead of blank fields. Unlike [`default_meta_attribs`],
+/// these are NOT what `room_from_drawing` falls back to when a tag is absent: there is no
+/// drawing-read default for extra flashing at all (every field is read verbatim, hard error if
+/// numeric and malformed) — these are purely the template's own starting values, same shop
+/// numbers the rest of the sheet already uses where they overlap.
+///
+/// - `TYPE` defaults to `rules::FLASHING_TYPES[0]` ("U Flashing"), the first/most common entry of
+///   the full valid-values list documented on [`super::rules::FLASHING_TYPES`] (ported from the
+///   owner's own `Palen-Suite` repo's `core/rules.ts`).
+/// - `MATERIAL`/`THICKNESS` reuse [`super::rules::default_skin`] (PPGI, 0.4mm) — the same shop
+///   default every other row on the sheet already falls back to, so this can't drift from it.
+/// - `WIDTH` defaults to [`super::rules::DEFAULT_FLASHING_WIDTH`] (80mm, the flat-strip profile's
+///   own flat face — see that constant's doc comment for the citation).
+/// - `LENGTH` defaults to `0` **on purpose, not a real default**: how much flashing to buy is
+///   job-specific, measured off the real drawing/run, and cannot be guessed at authoring time.
+///   `room_flashing` (`flashing.rs`) already skips any `extra_flashing` row with `length <= 0.0`,
+///   so a template placed and left unfilled silently contributes nothing to the printed BOQ
+///   instead of printing a bogus zero-length line — but the estimator MUST still come back and
+///   type the real figure in before this entry means anything.
+pub fn default_flashing_attribs() -> [(&'static str, String); 5] {
+    let skin = super::rules::default_skin();
+    [
+        ("TYPE", super::rules::FLASHING_TYPES[0].to_string()),
+        ("MATERIAL", skin.material),
+        ("THICKNESS", format!("{:.1}", skin.thickness)),
+        ("WIDTH", format!("{:.0}", super::rules::DEFAULT_FLASHING_WIDTH)),
+        ("LENGTH", "0".to_string()),
+    ]
+}
+
+/// The 5 tags [`default_flashing_attribs`] documents, used to recognise a candidate flashing
+/// block reference during auto-detect (every tag must be present, case-insensitive — same
+/// convention as the door auto-detect's own `CLEARW` presence check).
+const FLASHING_TAGS: [&str; 5] = ["TYPE", "MATERIAL", "THICKNESS", "WIDTH", "LENGTH"];
+
+fn is_flashing_candidate(e: &Entity) -> bool {
+    matches!(&e.kind, EntityKind::Insert(ins) if FLASHING_TAGS.iter().all(|t| ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case(t))))
 }
 
 /// Shop-standard defaults for a DOOR attributed block's ATTDEF values, used only to pre-fill
@@ -196,6 +250,10 @@ pub struct DrawingRoomParams {
     /// Door block references, given explicitly; `None` auto-detects every attributed INSERT in
     /// the boundary's own space that carries a `CLEARW` attribute.
     pub doors: Option<Vec<Handle>>,
+    /// Extra/typed flashing block references, given explicitly (trusted as-is, no location
+    /// check — same as `meta`); `None` auto-detects every attributed INSERT carrying all 5
+    /// [`FLASHING_TAGS`] whose insertion point falls inside this room's own boundary polygon.
+    pub flashing: Option<Vec<Handle>>,
     /// Match tolerance for auto-detected doors, mm (default 500).
     pub door_tol: Option<f64>,
     /// Drawing-units-to-mm multiplier (default 1 — draw in mm).
@@ -397,6 +455,43 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
     }
     let vertices = p.vertex_overrides.clone().unwrap_or_default();
 
+    // Extra/typed flashing: given explicitly (trusted as-is) or auto-detected by tag presence +
+    // containment inside this room's own boundary polygon (see this module's own doc comment).
+    // Computed before `points` is moved into `outline` below.
+    let poly: Vec<Vec2> = points.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let flashing_handles: Vec<Handle> = match &p.flashing {
+        Some(hs) => hs.clone(),
+        None => {
+            let space = doc.space_of(p.boundary).unwrap_or(Space::Model);
+            let store = doc.space(&space).ok_or(FromDrawingError::NoEntity(p.boundary))?;
+            if store.len() > MAX_DOOR_CANDIDATES {
+                return Err(FromDrawingError::TooManyCandidates);
+            }
+            store
+                .iter()
+                .filter(|e| is_flashing_candidate(e))
+                .filter(|e| match &e.kind {
+                    EntityKind::Insert(ins) => point_in_polygon(&poly, Vec2::new(ins.insert.x * scale, ins.insert.y * scale)),
+                    _ => false,
+                })
+                .map(|e| e.handle)
+                .collect()
+        }
+    };
+    let mut extra_flashing: Vec<ExtraFlashing> = Vec::with_capacity(flashing_handles.len());
+    for fh in flashing_handles {
+        let fe = get_entity(doc, fh)?;
+        if !matches!(fe.kind, EntityKind::Insert(_)) {
+            return Err(FromDrawingError::NotInsert(fh, fe.kind.type_name()));
+        }
+        let r_type = attrib(fe, "TYPE").ok_or(FromDrawingError::MissingAttrib(fh, "TYPE"))?.to_string();
+        let material = attrib(fe, "MATERIAL").ok_or(FromDrawingError::MissingAttrib(fh, "MATERIAL"))?.to_string();
+        let thickness = num_attrib(fh, fe, "THICKNESS")?;
+        let width = num_attrib(fh, fe, "WIDTH")?;
+        let length = num_attrib(fh, fe, "LENGTH")?;
+        extra_flashing.push(ExtraFlashing { r#type: r_type, material, thickness, width, length });
+    }
+
     let outline = RoomOutline { points, edges, vertices };
     let walls = compile_walls(&outline)?;
 
@@ -415,6 +510,7 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
         floor: super::types::FloorSpec { th: floor_th, desc: floor_desc, ..Default::default() },
         outline: Some(outline),
         walls,
+        extra_flashing,
         ..Default::default()
     })
 }
@@ -718,5 +814,108 @@ mod tests {
         let room = room_from_drawing(&doc, &p).expect("compiles once the through-wall is stated");
         assert_eq!(room.walls.len(), 6);
         assert!(room.walls.iter().any(|w| w.butt_end) || room.walls.iter().any(|w| w.butt_start));
+    }
+
+    // -------- extra/typed flashing --------
+
+    fn flashing_insert(doc: &mut Drawing, at: (f64, f64), r#type: &str, material: &str, thickness: &str, width: &str, length: &str) -> Handle {
+        let e = Entity::new(
+            doc.new_handle(),
+            EntityKind::Insert(Insert {
+                block: "BOQPUF_FLASHING".into(),
+                insert: Vec3::new(at.0, at.1, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![
+                    attrib("TYPE", r#type),
+                    attrib("MATERIAL", material),
+                    attrib("THICKNESS", thickness),
+                    attrib("WIDTH", width),
+                    attrib("LENGTH", length),
+                ],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        let h = e.handle;
+        doc.model.push(e);
+        h
+    }
+
+    /// A flashing block inside the room's boundary, auto-detected (no explicit `flashing` list),
+    /// becomes exactly one `extra_flashing` entry with every field read correctly.
+    #[test]
+    fn a_flashing_block_inside_the_boundary_becomes_one_extra_flashing_entry() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        flashing_insert(&mut doc, (1500.0, 2000.0), "Gutter Flashing", "PPGI", "0.4", "150", "6500");
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room with its flashing block read");
+        assert_eq!(room.extra_flashing.len(), 1, "{:?}", room.extra_flashing);
+        let f = &room.extra_flashing[0];
+        assert_eq!(f.r#type, "Gutter Flashing");
+        assert_eq!(f.material, "PPGI");
+        assert_eq!(f.thickness, 0.4);
+        assert_eq!(f.width, 150.0);
+        assert_eq!(f.length, 6500.0);
+    }
+
+    /// Zero flashing blocks present is NOT an error — `extra_flashing` just stays empty, same
+    /// philosophy as `meta`/doors being optional.
+    #[test]
+    fn a_room_with_no_flashing_blocks_still_builds_with_an_empty_extra_flashing() {
+        let (doc, boundary, meta, _door) = fixture();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds fine with zero flashing blocks");
+        assert!(room.extra_flashing.is_empty());
+    }
+
+    /// A present-but-malformed (non-numeric) flashing block's THICKNESS/WIDTH/LENGTH is a hard
+    /// error, matching the existing `BadNumber` pattern for meta attributes.
+    #[test]
+    fn a_malformed_flashing_block_number_is_a_hard_bad_number_error() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        flashing_insert(&mut doc, (1500.0, 2000.0), "U Flashing", "PPGI", "not-a-number", "80", "1000");
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::BadNumber { tag: "THICKNESS", .. })));
+    }
+
+    /// A flashing block drawn well outside the boundary polygon is not auto-detected for this
+    /// room (no error — it may belong to a different room; resolved one layer up by geometry).
+    #[test]
+    fn a_flashing_block_outside_the_boundary_is_not_auto_detected() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        // Far outside the 3050x4575 fixture room.
+        flashing_insert(&mut doc, (50_000.0, 50_000.0), "U Flashing", "PPGI", "0.4", "80", "1000");
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds fine, the far-away block is simply not this room's");
+        assert!(room.extra_flashing.is_empty());
+    }
+
+    /// An explicit `flashing` handle list is trusted as-is (no location check), same as `meta`.
+    #[test]
+    fn an_explicit_flashing_list_is_trusted_without_a_location_check() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        let fh = flashing_insert(&mut doc, (50_000.0, 50_000.0), "Hanging Flashing", "PPGI", "0.4", "80", "2000");
+        let p = DrawingRoomParams { boundary, meta: Some(meta), flashing: Some(vec![fh]), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("an explicit handle is trusted regardless of location");
+        assert_eq!(room.extra_flashing.len(), 1);
+        assert_eq!(room.extra_flashing[0].r#type, "Hanging Flashing");
+    }
+
+    /// Two flashing blocks inside one room's boundary each become their own entry, never
+    /// merged/averaged.
+    #[test]
+    fn multiple_flashing_blocks_in_one_room_each_become_their_own_entry() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        flashing_insert(&mut doc, (500.0, 500.0), "U Flashing", "PPGI", "0.4", "80", "1000");
+        flashing_insert(&mut doc, (2500.0, 4000.0), "Gutter Flashing", "PPGI", "0.4", "150", "3000");
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room with both flashing blocks read");
+        assert_eq!(room.extra_flashing.len(), 2, "{:?}", room.extra_flashing);
+        assert!(room.extra_flashing.iter().any(|f| f.r#type == "U Flashing" && f.length == 1000.0));
+        assert!(room.extra_flashing.iter().any(|f| f.r#type == "Gutter Flashing" && f.length == 3000.0));
     }
 }
