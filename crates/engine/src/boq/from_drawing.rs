@@ -146,6 +146,76 @@ fn is_flashing_candidate(e: &Entity) -> bool {
     matches!(&e.kind, EntityKind::Insert(ins) if FLASHING_TAGS.iter().all(|t| ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case(t))))
 }
 
+/// Shop-standard defaults for a DOOR attributed block's ATTDEF values, used only to pre-fill
+/// `boqpuf.insertdoortemplate`'s block — unlike [`DEFAULT_META`], doors stay REQUIRED in
+/// `room_from_drawing` (a door INSERT missing `CLEARW`/`CLEARH`/`MODULEW` is still refused, not
+/// defaulted); this struct exists purely so the template and any future drawing-reader default
+/// can't drift apart, matching [`default_meta_attribs`]'s own reasoning.
+///
+/// Every number below is the author's best engineering judgement for a typical single-leaf PUF
+/// cold-room door, documented so a reviewer can challenge any one of them:
+/// - `clear_w` 900mm, `clear_h` 2100mm: a common single-leaf cold-room clear opening (enough for
+///   a loaded pallet trolley; a double-leaf/oversized door still needs a drafter to override it).
+/// - `module_w` 1180mm: deliberately equal to [`DEFAULT_META`]'s own `module` (the standard PUF
+///   wall panel width) — a door assembly conventionally occupies exactly one full wall module.
+/// - `swing` "IN": a documented default, not a safety claim — many cold-room codes actually
+///   prefer an outward/either-way swing for emergency egress, so this is only a starting point a
+///   drafter is expected to review per job, never silently relied on.
+/// - `frame` 60mm: `DoorSpec::frame` is a dimension (`Mm`), not free text, despite reading like a
+///   short code name — 60mm is a typical PUF door frame section width.
+/// - `chq_height`, `lift_above_floor`, `lift_above_ground` 0mm: all three are "no override" —
+///   no chequered-plate kick guard, no lift above floor/ground — the simplest flush-fit default.
+/// - `r#type` "Flush Door", `core` "PUF": this module's own sandwich-panel door, PUF-cored.
+struct DefaultDoor {
+    clear_w: f64,
+    clear_h: f64,
+    module_w: f64,
+    r#type: &'static str,
+    core: &'static str,
+    swing: &'static str,
+    frame: f64,
+    chq_height: f64,
+    lift_above_floor: f64,
+    lift_above_ground: f64,
+}
+const DEFAULT_DOOR: DefaultDoor = DefaultDoor {
+    clear_w: 900.0,
+    clear_h: 2100.0,
+    module_w: 1180.0,
+    r#type: "Flush Door",
+    core: "PUF",
+    swing: "IN",
+    frame: 60.0,
+    chq_height: 0.0,
+    lift_above_floor: 0.0,
+    lift_above_ground: 0.0,
+};
+
+/// The 3 required + 11 optional DOOR ATTRIB tags (this module's own doc comment, same order),
+/// each paired with its shop-default value formatted as the plain string an ATTRIB value holds.
+/// `LABEL`, `HAND`, `FROMLEFT`, `FROMRIGHT` have no universal shop default (label/hand/position
+/// are job- and wall-specific, not a shop standard), so they default to the empty string — a
+/// drafter is expected to fill those in per door. Used by `boqpuf.insertdoortemplate` so a newly
+/// authored door block is never out of step with [`DEFAULT_DOOR`] — one source of truth for both.
+pub fn default_door_attribs() -> [(&'static str, String); 14] {
+    [
+        ("CLEARW", format!("{:.0}", DEFAULT_DOOR.clear_w)),
+        ("CLEARH", format!("{:.0}", DEFAULT_DOOR.clear_h)),
+        ("MODULEW", format!("{:.0}", DEFAULT_DOOR.module_w)),
+        ("LABEL", String::new()),
+        ("TYPE", DEFAULT_DOOR.r#type.to_string()),
+        ("CORE", DEFAULT_DOOR.core.to_string()),
+        ("HAND", String::new()),
+        ("SWING", DEFAULT_DOOR.swing.to_string()),
+        ("FROMLEFT", String::new()),
+        ("FROMRIGHT", String::new()),
+        ("FRAME", format!("{:.0}", DEFAULT_DOOR.frame)),
+        ("CHQHEIGHT", format!("{:.0}", DEFAULT_DOOR.chq_height)),
+        ("LIFTABOVEFLOOR", format!("{:.0}", DEFAULT_DOOR.lift_above_floor)),
+        ("LIFTABOVEGROUND", format!("{:.0}", DEFAULT_DOOR.lift_above_ground)),
+    ]
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FromDrawingError {
     #[error("no such entity {0:?}")]

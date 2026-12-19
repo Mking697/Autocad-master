@@ -849,6 +849,31 @@ a phase is fine.
       that single-room layer there is nothing else to fall back to; multi-room fallback pairing
       lives in the UI's `classify_rooms` only, verified by its own
       `flashing_blocks_near_multiple_rooms_pair_to_the_correct_room_by_geometry` test).
+- [x] Door Template insert command (2026-12-18): closes the door half of the gap noted just
+      above — the owner still had to hand-author a door block's 3 required + 11 optional ATTDEFs
+      (`CLEARW, CLEARH, MODULEW`; `LABEL, TYPE, CORE, HAND, SWING, FROMLEFT, FROMRIGHT, FRAME,
+      CHQHEIGHT, LIFTABOVEFLOOR, LIFTABOVEGROUND`) one at a time. New command
+      `boqpuf.insertdoortemplate` (`crates/engine/src/cmd/boqpuf.rs`, Tools ▸ PUF Panel BOQ ▸
+      Insert Door Template..., alias `boqdoortemplate`) defines the `BOQPUF_DOOR` block (first
+      use only — later calls just place another instance of the same definition, same dedup as
+      the meta template) and inserts one reference with every ATTRIB pre-filled from documented
+      shop-standard defaults (`crate::boq::default_door_attribs()`: CLEARW 900mm, CLEARH 2100mm,
+      MODULEW 1180mm matching the wall MODULE default, TYPE "Flush Door", CORE "PUF", SWING "IN",
+      FRAME 60mm, CHQHEIGHT/LIFTABOVEFLOOR/LIFTABOVEGROUND 0mm; LABEL/HAND/FROMLEFT/FROMRIGHT
+      blank — no universal shop default for those, left for the drafter — every number documented
+      next to `DEFAULT_DOOR` in `from_drawing.rs`); an optional `attribs` override works the same
+      as the meta template's own. Same JSON form `{"at": [x,y], "attribs"?: {...}}` and one-click
+      interactive placement factory, generalized from the meta template's own machine
+      (`InsertTemplateM` now takes the block/ensure-fn/prompt as fields instead of being a
+      meta-only unit struct) rather than duplicating it. Both templates' block definitions are
+      independent and coexist in the same drawing. Out of scope, unchanged from before: doors are
+      still placed/positioned manually by the drafter on the correct wall — this command only
+      pre-fills the ATTRIB values, it does not auto-place a door on a wall edge or detect which
+      wall it belongs to (that's `from_drawing`'s own proximity auto-detect, unaffected by this);
+      the 3 required tags (`CLEARW`/`CLEARH`/`MODULEW`) remain genuinely required for a real BOQ —
+      this template's defaults are a starting point for the drafter to review/override per door,
+      not a substitute for checking the actual door being drawn, and `room_from_drawing`'s own
+      refusal-on-missing-required-attrib behaviour is unchanged (this template doesn't feed it).
 
 ### Phase 1 — small alpha-adjacent stubs (≈1–5h each, no new subsystem)
 - [x] F1 (colour books only): -LAYER/-ATTEDIT Colorbook keyword (`48cea109`)
