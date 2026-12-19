@@ -4,9 +4,13 @@
 
 use std::sync::Arc;
 
-use cadcraft_doc::{Block, Common, Drawing, Entity, EntityKind, Handle, Insert, InsertClip, Line, LwPolyline, Solid, Space};
+use cadcraft_color::Color;
+use cadcraft_doc::{
+    Block, Common, Drawing, EndStyle, Entity, EntityKind, Handle, Insert, InsertClip, JoinStyle, Line, LwPolyline, PlotStyle, PlotStyleTable, Solid,
+    Space,
+};
 use cadcraft_geom::{PolyVertex, Vec2, Vec3};
-use cadcraft_render::{Kind, Options, build, build_plot};
+use cadcraft_render::{Kind, Options, build, build_plot, pen::Pen};
 
 fn v(x: f64, y: f64) -> PolyVertex {
     PolyVertex::new(Vec2::new(x, y))
@@ -155,4 +159,81 @@ fn a_degenerate_boundary_never_panics_and_draws_the_reference_whole() {
     assert_eq!(line_count(&d), 2, "an unusable boundary draws the contents in full rather than losing them");
     assert!((fill_area(&d) - 16.0).abs() < 1e-6);
     let _ = build_plot(&d, &Space::Model, &Options::default());
+}
+
+/// A colour-dependent plot style table: index colour `aci` prints with a 1 mm square-ended,
+/// mitred pen (the object's own colour, else kept untouched).
+fn wide_pen_table(aci: u8) -> PlotStyleTable {
+    PlotStyleTable::color_dependent("wide.ctb", "wide pens", move |i| {
+        (i == aci).then(|| PlotStyle { lineweight: Some(100), end: EndStyle::Square, join: JoinStyle::Miter, ..PlotStyle::default() })
+    })
+}
+
+#[test]
+fn clipped_block_content_keeps_its_plot_style_pen() {
+    // Colour the surviving "inside" line ACI 1 so the colour-dependent table's pen applies to
+    // it specifically (the straddling SOLID and the excluded "outside" line stay untouched).
+    let mut blk = block();
+    blk.entities.modify(Handle(1), |e| e.common.color = Color::Index(1));
+    let mut d = Drawing::new_metric();
+    d.blocks.insert("B".into(), Arc::new(blk));
+    let ins = Insert {
+        block: "B".into(),
+        insert: Vec3::ZERO,
+        scale: Vec3::new(1.0, 1.0, 1.0),
+        rotation: 0.0,
+        attribs: vec![],
+        cols: 1,
+        rows: 1,
+        col_spacing: 0.0,
+        row_spacing: 0.0,
+        clip: Some(rect_clip(true, false)),
+    };
+    d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
+    let table = Arc::new(wide_pen_table(1));
+    let opts = Options { lineweights: true, plot_style_table: Some(table), ..Options::default() };
+    let l = build(&d, &Space::Model, &opts);
+    let (i, line) = l.prims.iter().enumerate().find(|(_, p)| p.kind == Kind::Polyline).expect("the inside line survives the clip");
+    // Before `pen::apply` runs (the final paper scale is picked by the caller: a layout bakes
+    // its own, a plot bakes it once the plot scale is known), the clipped primitive still
+    // carries the plot style's own pen, parallel to `prims` by index, exactly as an unclipped
+    // one would.
+    assert_eq!(l.pens.get(i).copied().unwrap_or_default(), Pen { end: EndStyle::Square, join: JoinStyle::Miter, ..Pen::default() });
+    assert!(line.lw > cadcraft_render::pen::WIDE_MM, "the style's lineweight replaced the object's thin one: {}", line.lw);
+    // Baking the pen turns the wide line into filled outline geometry instead of a plain stroke,
+    // same as it would for an unclipped primitive.
+    let mut baked = l.clone();
+    cadcraft_render::pen::apply(&mut baked, 1.0);
+    assert_eq!(baked.prims.get(i).map(|p| p.kind), Some(Kind::Tris), "the pen was never applied to the clipped line");
+}
+
+#[test]
+fn a_cut_piece_of_a_clipped_line_keeps_the_pen_too() {
+    // A clip rectangle that cuts the inside line in two (only (3,3)..(4,4) survives): the
+    // surviving piece, not just a whole pass-through primitive, must still carry the pen.
+    let mut blk = block();
+    blk.entities.modify(Handle(1), |e| e.common.color = Color::Index(1));
+    let mut d = Drawing::new_metric();
+    d.blocks.insert("B".into(), Arc::new(blk));
+    let clip = InsertClip { boundary: rect(2.0, 2.0, 4.0, 4.0), on: true, inverted: false, front: None, back: None };
+    let ins = Insert {
+        block: "B".into(),
+        insert: Vec3::ZERO,
+        scale: Vec3::new(1.0, 1.0, 1.0),
+        rotation: 0.0,
+        attribs: vec![],
+        cols: 1,
+        rows: 1,
+        col_spacing: 0.0,
+        row_spacing: 0.0,
+        clip: Some(clip),
+    };
+    d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
+    let table = Arc::new(wide_pen_table(1));
+    let opts = Options { lineweights: true, plot_style_table: Some(table), ..Options::default() };
+    let l = build(&d, &Space::Model, &opts);
+    let (i, line) = l.prims.iter().enumerate().find(|(_, p)| p.kind == Kind::Polyline).expect("the cut piece survives");
+    let pts = l.points(line);
+    assert!(pts[0].near(Vec2::new(3.0, 3.0), 1e-9) && pts[1].near(Vec2::new(4.0, 4.0), 1e-9), "{pts:?}");
+    assert_eq!(l.pens.get(i).copied().unwrap_or_default(), Pen { end: EndStyle::Square, join: JoinStyle::Miter, ..Pen::default() });
 }

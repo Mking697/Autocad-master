@@ -81,6 +81,12 @@ literal unequal input matrices, native CLASS/reactor ownership and actual clippe
 after DXF/DWG reopen, rather than only round-tripping the codec's own typed fields.
 
 Remaining work includes inverted-file interoperability, unsupported native clipping planes,
-3D depth rendering, and plot-style/PDF real-text metadata through the isolated clipping
-pipeline. The legacy serializer is explicitly unchecked as described above. Full native-file
-acceptance still requires a licensed production corpus and independent reader verification.
+3D depth rendering, and PDF real-text glyph substitution for a clipped glyph's outline (it
+still draws as plain geometry, the same fallback a layout viewport clip already uses for a cut
+glyph). Clipped block content's own plot-style end/join/fill pen (CTB/STB) is applied the same
+way unclipped content's is: `crates/render/src/lib.rs::append_insert_clipped` carries
+`DisplayList::pens` through the clip, replicated per clipped piece, so `pen::apply` bakes it
+into the right geometry once the final paper scale is known (`crates/render/tests/it/xclip.rs`,
+`crates/io/tests/it/xclip_plot_style.rs`). The legacy serializer is explicitly unchecked as
+described above. Full native-file acceptance still requires a licensed production corpus and
+independent reader verification.
