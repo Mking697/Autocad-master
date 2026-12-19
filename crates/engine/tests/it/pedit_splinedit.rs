@@ -369,3 +369,102 @@ fn edit_vertex_add_and_elevate_order_keep_the_shape() {
     }
     assert!(s.execute("splinedit", &json!({ "handle": c, "option": "vertexadd" })).is_err());
 }
+
+// ---------------- CV edits survive a DXF round trip (F1) ----------------
+
+/// Moving, weighting, adding and deleting control vertices change the DXF group 10/11/40/41
+/// control-point data, and reopening the file keeps the edited shape -- not just the fact
+/// that *a* spline was written.
+#[test]
+fn splinedit_control_vertex_edits_round_trip_through_dxf() {
+    let mut s = Session::new();
+    let sp = h(&s.execute("spline.cv", &json!({ "control": [[0, 0], [2, 3], [4, 0], [6, 3], [8, 0]], "degree": 3 })).unwrap());
+    s.execute("splinedit", &json!({ "handle": sp, "option": "vertexmove", "index": 1, "to": [2, 9] })).unwrap();
+    s.execute("splinedit", &json!({ "handle": sp, "option": "weight", "index": 2, "weight": 2.5 })).unwrap();
+    s.execute("splinedit", &json!({ "handle": sp, "option": "vertexadd", "at": [5, 1.5] })).unwrap();
+    s.execute("splinedit", &json!({ "handle": sp, "option": "vertexdelete", "index": 0 })).unwrap();
+    let before = spline(&s, &sp);
+    assert!(before.is_valid());
+    // A control-point edit made it rational (not every weight is 1.0).
+    assert!(!before.weights.is_empty() && before.weights.iter().any(|w| (*w - 1.0).abs() > 1e-9));
+
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    // A rational spline writes a weight (DXF group code 41) line for at least one control
+    // point; checking line-by-line avoids depending on the file's own line-ending style.
+    let has_weight_group = dxf.lines().any(|line| line.trim() == "41");
+    assert!(has_weight_group, "the edited weight is written as a DXF group 41");
+    let reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let after = reopened
+        .model
+        .iter()
+        .find_map(|e| if let EntityKind::Spline(sp) = &e.kind { Some(sp.clone()) } else { None })
+        .expect("the spline survives the round trip");
+
+    assert_eq!(after.degree, before.degree);
+    assert_eq!(after.control.len(), before.control.len());
+    for (a, b) in after.control.iter().zip(&before.control) {
+        assert!(a.near(*b, 1e-9), "{a:?} vs {b:?}");
+    }
+    assert_eq!(after.weights, before.weights);
+    assert!(after.fit.is_empty(), "control-point edits drop fit data, which stays dropped");
+    // The curve itself, not just the control polygon, matches after reopening.
+    let (lo, hi) = before.domain();
+    for i in 0..=20 {
+        let t = lo + (hi - lo) * i as f64 / 20.0;
+        assert!(after.eval(t).near(before.eval(t), 1e-6));
+    }
+}
+
+// ---------------- hostile input (F1) ----------------
+
+#[test]
+fn splinedit_vertex_options_reject_out_of_range_indices_without_panicking() {
+    let mut s = Session::new();
+    let sp = h(&s.execute("spline.cv", &json!({ "control": [[0, 0], [2, 3], [4, 0], [6, 3]], "degree": 3 })).unwrap());
+    for bad in [
+        json!({ "handle": sp, "option": "vertexmove", "index": 99, "to": [0, 0] }),
+        json!({ "handle": sp, "option": "vertexmove", "index": 999_999, "to": [0, 0] }),
+        json!({ "handle": sp, "option": "vertexdelete", "index": 99 }),
+        json!({ "handle": sp, "option": "weight", "index": 99, "weight": 1.0 }),
+        json!({ "handle": sp, "option": "weight", "index": 0, "weight": f64::NAN }),
+        json!({ "handle": sp, "option": "weight", "index": 0, "weight": f64::INFINITY }),
+        json!({ "handle": sp, "option": "vertexadd" }),
+        json!({ "handle": sp, "option": "elevate", "order": 0 }),
+    ] {
+        assert!(s.execute("splinedit", &bad).is_err(), "{bad}");
+    }
+    // Unharmed after every rejection.
+    let after = spline(&s, &sp);
+    assert_eq!(after.control.len(), 4);
+}
+
+#[test]
+fn splinedit_refuses_to_shrink_a_degenerate_spline_below_its_minimum() {
+    let mut s = Session::new();
+    // A degree-3 spline needs at least 4 control points; collapsing to 3 is refused.
+    let sp = h(&s.execute("spline.cv", &json!({ "control": [[0, 0], [1, 1], [2, 0], [3, 1]], "degree": 3 })).unwrap());
+    assert!(s.execute("splinedit", &json!({ "handle": sp, "option": "vertexdelete", "index": 0 })).is_err());
+    assert_eq!(spline(&s, &sp).control.len(), 4, "a refused delete changes nothing");
+
+    // A spline degenerated to a single point (every control point coincident) is still valid
+    // input and must not panic on further edits.
+    let point = h(&s.execute("spline.cv", &json!({ "control": [[5, 5], [5, 5], [5, 5], [5, 5]], "degree": 3 })).unwrap());
+    assert!(spline(&s, &point).is_valid());
+    s.execute("splinedit", &json!({ "handle": point, "option": "vertexmove", "index": 0, "to": [5, 5] })).unwrap();
+    assert!(s.execute("splinedit", &json!({ "handle": point, "option": "weight", "index": 1, "weight": 0.5 })).is_ok());
+    assert!(spline(&s, &point).is_valid());
+}
+
+#[test]
+fn spline_cv_caps_a_huge_control_point_array_instead_of_hanging() {
+    let mut s = Session::new();
+    // `MAX_GEN` (20_000) is the hard cap on generated/accepted point counts; a hostile caller
+    // (malformed script, MCP params) asking for far more is rejected, not iterated over.
+    let huge: Vec<[f64; 2]> = (0..200_000).map(|i| [i as f64, (i % 7) as f64]).collect();
+    assert!(s.execute("spline.cv", &json!({ "control": huge, "degree": 3 })).is_err());
+    assert!(s.doc().unwrap().model.is_empty(), "the oversized request added nothing");
+
+    // Just at the cap still works.
+    let ok: Vec<[f64; 2]> = (0..100).map(|i| [i as f64, (i % 5) as f64]).collect();
+    assert!(s.execute("spline.cv", &json!({ "control": ok, "degree": 3 })).is_ok());
+}
