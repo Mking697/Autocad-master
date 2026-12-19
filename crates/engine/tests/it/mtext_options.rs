@@ -52,6 +52,34 @@ fn height_justify_and_corners() {
     s.cmdline("*cancel*").ok();
 }
 
+/// The in-place editor's toolbar sends a justification keyword directly (not through the
+/// command line) while the box is already known and text entry is under way: the attach point
+/// (and so the box's screen position) changes immediately, an unrecognized keyword is ignored,
+/// and the new attach point is on the finished entity.
+#[test]
+fn justify_keyword_moves_the_box_while_typing() {
+    use cadcraft_engine::Input;
+    let mut s = Session::new();
+    s.start("mtext").unwrap();
+    s.input(Input::Point(Vec2::new(0.0, 10.0))).unwrap();
+    s.input(Input::Point(Vec2::new(20.0, 0.0))).unwrap();
+    assert_eq!(s.editing_mtext().unwrap().attach, 1);
+    s.input(Input::Keyword("MC".into())).unwrap();
+    assert_eq!(s.editing_mtext().unwrap().attach, 5);
+    assert!(at(&s.editing_mtext().unwrap()).near(Vec2::new(10.0, 5.0), 1e-9));
+    // An unrecognized keyword does not end text entry or change anything.
+    s.input(Input::Keyword("ZZ".into())).unwrap();
+    assert_eq!(s.editing_mtext().unwrap().attach, 5);
+    assert!(s.running.is_some());
+    s.input(Input::Text("Hi".into())).unwrap();
+    s.input(Input::Enter).unwrap();
+    assert!(s.running.is_none());
+    let t = last_mtext(&s);
+    assert_eq!(t.attach, 5);
+    assert_eq!(t.contents, "Hi");
+    assert!(at(&t).near(Vec2::new(10.0, 5.0), 1e-9), "box stays repositioned: {:?}", at(&t));
+}
+
 #[test]
 fn line_spacing_type_and_factor_or_distance() {
     let mut s = Session::new();

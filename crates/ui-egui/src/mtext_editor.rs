@@ -23,6 +23,10 @@ const SWATCHES: [u16; 7] = [1, 2, 3, 4, 5, 6, 7];
 /// Ruler snap, in text heights.
 const SNAP: f64 = 0.25;
 
+/// Justification keywords in attachment order 1..=9, mirroring `cadcraft-engine`'s own list
+/// (`cmd::mtext_opts::JUSTIFY`, not reachable from here): TL TC TR ML MC MR BL BC BR.
+const JUSTIFY: [&str; 9] = ["TL", "TC", "TR", "ML", "MC", "MR", "BL", "BC", "BR"];
+
 /// Keep the actual diameter character in editable text even without optional fonts.
 /// This original circle-and-slash rasterizer is a last fallback, after installed fonts.
 pub(crate) fn install_diameter_glyph(ctx: &egui::Context) {
@@ -74,6 +78,9 @@ struct State {
     caret: Option<usize>,
     /// Return focus only after the canvas TextEdit has processed the toolbar click.
     refocus: bool,
+    /// A justification (attach point, 1..=9) the toolbar asked for this frame; applied against
+    /// the running MTEXT by the caller, which alone has engine access.
+    attach_request: Option<u8>,
 }
 
 fn state_id() -> egui::Id {
@@ -105,7 +112,7 @@ fn editor_state(app: &CadApp, ctx: &egui::Context, style: &str, contents: &str) 
                 fmt.base_font = f;
             }
         }
-        State { fmt, typing: CharFmt::default(), typing_at: 0, top: 70.0, sel: (0, 0), caret: None, refocus: false }
+        State { fmt, typing: CharFmt::default(), typing_at: 0, top: 70.0, sel: (0, 0), caret: None, refocus: false, attach_request: None }
     })
 }
 
@@ -120,7 +127,12 @@ pub(crate) fn ribbon_controls(app: &mut CadApp, ui: &mut egui::Ui) {
     };
     let mut st = editor_state(app, ui.ctx(), &mt.style, &mt.contents);
     let base_h = if mt.height > 0.0 { mt.height } else { 0.2 };
-    toolbar(ui, &mut st, base_h);
+    toolbar(ui, &mut st, base_h, mt.attach);
+    if let Some(a) = st.attach_request.take()
+        && let Some(k) = JUSTIFY.get(usize::from(a.clamp(1, 9) - 1))
+    {
+        let _ = app.session.input(cadcraft_engine::Input::Keyword((*k).to_string()));
+    }
     ui.ctx().data_mut(|d| d.insert_temp(state_id(), st));
 }
 
@@ -153,7 +165,7 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
         egui::Frame::NONE.fill(t.panel).stroke(Stroke::new(1.0, t.accent)).inner_margin(egui::Margin::same(0)).show(ui, |ui| {
             ui.set_width(width);
             let y0 = ui.cursor().top();
-            toolbar(ui, &mut st, base_h);
+            toolbar(ui, &mut st, base_h, mt.attach);
             ruler(ui, &mut st, px, width, base_h);
             st.top = ui.cursor().top() - y0;
             text_box(ui, &mut st, base_h, px, width, &t);
@@ -170,6 +182,11 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
             });
         });
     });
+    if let Some(a) = st.attach_request.take()
+        && let Some(k) = JUSTIFY.get(usize::from(a.clamp(1, 9) - 1))
+    {
+        let _ = app.session.input(cadcraft_engine::Input::Keyword((*k).to_string()));
+    }
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         done = Done::Cancel;
     } else if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
@@ -246,8 +263,8 @@ fn set_flag(c: &mut CharFmt, f: Flag, on: bool) {
     }
 }
 
-/// MTEXT formatting toolbar for the current selection: font, height, bold/italic/underline/overline, colour, alignment, lists, tab, degree/plus-minus and Diameter. Font, bold/italic/underline/overline, ByLayer/palette colour, alignment, list, tab and special-character changes refocus the editor; height and custom RGB colour changes do not.
-fn toolbar(ui: &mut egui::Ui, st: &mut State, base_h: f64) {
+/// MTEXT formatting toolbar for the current selection: font, height, bold/italic/underline/overline, colour, alignment, lists, tab, degree/plus-minus and Diameter. Font, bold/italic/underline/overline, ByLayer/palette colour, alignment, list, tab and special-character changes refocus the editor; height and custom RGB colour changes do not. `attach` is the box's current attach point (1..=9, TL..BR); a changed selection is reported through `State::attach_request` for the caller to apply, since only it reaches the engine.
+fn toolbar(ui: &mut egui::Ui, st: &mut State, base_h: f64, attach: u8) {
     let cur = current(st);
     let range = st.sel.0.min(st.sel.1)..st.sel.0.max(st.sel.1);
     let mut refocus = false;
@@ -332,6 +349,24 @@ fn toolbar(ui: &mut egui::Ui, st: &mut State, base_h: f64) {
                 refocus = true;
             }
         }
+        ui.separator();
+        // Justification: the box's own attach point (TL..BR), not the paragraph alignment above.
+        let attach = attach.clamp(1, 9);
+        egui::ComboBox::from_id_salt("mtext_attach")
+            .width(46.0)
+            .selected_text(JUSTIFY[usize::from(attach - 1)])
+            .show_ui(ui, |ui| {
+                for (i, label) in JUSTIFY.iter().enumerate() {
+                    let code = i as u8 + 1;
+                    if ui.selectable_label(attach == code, *label).clicked() {
+                        st.attach_request = Some(code);
+                        refocus = true;
+                    }
+                }
+            })
+            .response
+            .accessible_name(crate::tl!("Justification"))
+            .on_hover_text(crate::tl!("Justification (attach point)"));
         ui.separator();
         // Lists and special characters
         if formatting_button(ui, FormattingIcon::Bullets, crate::tl!("Bulleted list"), false) {
@@ -630,11 +665,19 @@ mod tests {
     /// Clicking Diameter inserts U+2300 into both the formatted text and `to_contents()`, selects it, and leaves no unnamed widget.
     #[test]
     fn diameter_insertion_keeps_real_text_and_renders_without_optional_fonts() {
-        let state =
-            State { fmt: Formatted::default(), typing: CharFmt::default(), typing_at: 0, top: 70.0, sel: (0, 0), caret: None, refocus: false };
+        let state = State {
+            fmt: Formatted::default(),
+            typing: CharFmt::default(),
+            typing_at: 0,
+            top: 70.0,
+            sel: (0, 0),
+            caret: None,
+            refocus: false,
+            attach_request: None,
+        };
         let mut harness = Harness::builder().with_size(vec2(1100.0, 300.0)).with_context_setup(install_diameter_glyph).build_ui_state(
             |ui, state| {
-                toolbar(ui, state, 2.5);
+                toolbar(ui, state, 2.5, 1);
                 text_box(ui, state, 2.5, 20.0, 1000.0, &Tokens::get());
             },
             state,
@@ -651,11 +694,21 @@ mod tests {
     /// The ten toolbar controls listed in the test are found by semantic name under the harness's default bundled fonts, and no toolbar widget is unnamed.
     #[test]
     fn the_whole_toolbar_uses_bundled_glyphs_and_names_its_controls() {
-        let mut state =
-            State { fmt: Formatted::default(), typing: CharFmt::default(), typing_at: 0, top: 70.0, sel: (0, 0), caret: None, refocus: false };
-        let mut harness = Harness::builder().with_size(vec2(1100.0, 120.0)).build_ui(move |ui| toolbar(ui, &mut state, 2.5));
+        let mut state = State {
+            fmt: Formatted::default(),
+            typing: CharFmt::default(),
+            typing_at: 0,
+            top: 70.0,
+            sel: (0, 0),
+            caret: None,
+            refocus: false,
+            attach_request: None,
+        };
+        let mut harness = Harness::builder().with_size(vec2(1100.0, 120.0)).build_ui(move |ui| toolbar(ui, &mut state, 2.5, 1));
         harness.run();
-        for name in ["Left", "Center", "Right", "Justify", "Bulleted list", "Numbered list", "Insert tab", "Diameter", "Text color", "Font"] {
+        for name in
+            ["Left", "Center", "Right", "Justify", "Bulleted list", "Numbered list", "Insert tab", "Diameter", "Text color", "Font", "Justification"]
+        {
             assert!(harness.query_by_label(name).is_some(), "missing semantic control {name}");
         }
         assert!(harness.unnamed_widgets().is_empty(), "unnamed controls: {:?}", harness.unnamed_widgets());
@@ -803,6 +856,34 @@ mod tests {
             })
             .collect();
         assert_eq!(contents, vec![expected.as_str()]);
+    }
+
+    /// The ribbon's Justification control changes the running MTEXT's attach point live (the
+    /// in-canvas box repositions for it) and the choice lands on the finished entity.
+    #[test]
+    fn ribbon_justification_control_changes_the_running_box_and_final_attach() {
+        let mut test = RibbonTest::new();
+        test.start();
+        let mut h = Harness::builder().with_size(vec2(1200.0, 800.0)).build_ui_state(RibbonTest::draw, test);
+        h.run();
+        assert_eq!(h.state().app.session.editing_mtext().unwrap().attach, 1);
+        h.get_by_label("Justification").click();
+        h.run();
+        h.get_by_label("MC").click();
+        h.run();
+        assert_eq!(h.state().app.session.editing_mtext().unwrap().attach, 5, "the live box's attach point changed");
+        h.state_mut().canvas = true;
+        h.run();
+        h.get_by_label("Text").type_text("Centred");
+        h.run();
+        h.get_by_label("OK").click();
+        h.run();
+        let doc = h.state().app.session.doc().unwrap();
+        let found = doc
+            .model
+            .iter()
+            .any(|entity| matches!(&entity.kind, cadcraft_engine::doc::EntityKind::MText(mt) if mt.attach == 5 && mt.contents.contains("Centred")));
+        assert!(found, "the finished entity keeps the chosen attach point");
     }
 
     #[test]
