@@ -122,6 +122,42 @@ fn file_definition_is_drawn_instead_of_the_librarys() {
     assert!(prims(vec![]) > 100);
 }
 
+/// Every one of this session's 13 new library patterns (gaps F13): a hatch that names the
+/// library pattern with no file-stored lines of its own saves the library's own definition
+/// (group 78 line-family count), and reads back with that same count — the same guarantee
+/// `library_named_patterns_keep_the_files_definition` proves for ANSI31, extended to every new
+/// name so each one is proved to survive a real DXF write/read, not just exist in memory.
+#[test]
+fn every_new_pattern_round_trips_through_dxf() {
+    for name in [
+        "LATTICE",
+        "CHAINLINK",
+        "PAVERS",
+        "SANDSTONE",
+        "GNEISS",
+        "LIMESTONE",
+        "TRAVERTINE",
+        "COPPER",
+        "OAKGRAIN",
+        "BURLAP",
+        "CORRUGATED",
+        "PEGBOARD",
+        "GABION",
+    ] {
+        let lib = cadcraft_doc::library::pattern(name).unwrap_or_else(|| panic!("{name} missing from the library"));
+        let text = save(hatch(name, 1.0, 0.0, Vec2::ZERO, vec![]));
+        let h = first_hatch(&text);
+        assert_eq!(h.pattern, name, "pattern name survives the round trip");
+        assert_eq!(h.pattern_lines.len(), lib.lines.len(), "{name}: line-family count survives the round trip");
+        // Saved again unchanged (idempotent round trip), and still drawable without panicking.
+        let h2 = first_hatch(&save(h.clone()));
+        assert_eq!(h2.pattern_lines.len(), lib.lines.len(), "{name}: stable across a second save");
+        let mut d = Drawing::new_imperial();
+        d.add(&Space::Model, Common::default(), EntityKind::Hatch(h)).expect("add");
+        let _ = cadcraft_render::build(&d, &Space::Model, &cadcraft_render::Options::default());
+    }
+}
+
 #[test]
 fn hostile_pattern_definitions_are_capped() {
     let text = save(hatch("MYPAT", 1.0, 0.0, Vec2::ZERO, custom_lines()));
