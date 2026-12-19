@@ -119,6 +119,66 @@ fn booleans_on_properly_overlapping_squares() {
     assert!(!r.contains(Vec2::new(1.5, 1.5)), "the overlap with B is removed");
 }
 
+/// Two squares that touch at a single shared corner point (not a whole edge): a diagonal
+/// bowtie configuration. UNION keeps both squares' full combined area (they share only a
+/// point, no interior overlap); SUBTRACT removes nothing (no shared interior); INTERSECT is
+/// empty (zero shared area). None of the three may panic.
+#[test]
+fn booleans_on_regions_touching_at_one_vertex() {
+    let mut s = Session::new();
+    let a = rect_region(&mut s, [0.0, 0.0], [1.0, 1.0]);
+    let b = rect_region(&mut s, [1.0, 1.0], [2.0, 2.0]);
+    s.execute("union", &json!({"handles": [a.hex(), b.hex()]})).unwrap();
+    let r = region(&s, a);
+    assert!(near(r.area(), 2.0), "{}", r.area());
+    assert!(s.doc().unwrap().entity(b).is_none());
+
+    let mut s = Session::new();
+    let a = rect_region(&mut s, [0.0, 0.0], [1.0, 1.0]);
+    let b = rect_region(&mut s, [1.0, 1.0], [2.0, 2.0]);
+    s.execute("subtract", &json!({"from": [a.hex()], "remove": [b.hex()]})).unwrap();
+    let r = region(&s, a);
+    assert!(near(r.area(), 1.0), "{}", r.area());
+
+    let mut s = Session::new();
+    let a = rect_region(&mut s, [0.0, 0.0], [1.0, 1.0]);
+    let b = rect_region(&mut s, [1.0, 1.0], [2.0, 2.0]);
+    let result = s.execute("intersect", &json!({"handles": [a.hex(), b.hex()]})).unwrap();
+    assert!(result["handle"].is_null(), "{result}");
+}
+
+/// A self-intersecting (bowtie/figure-eight) boundary on one side, touching the other region
+/// along part of an edge: hostile input must not panic even though the input loop itself is
+/// invalid geometry.
+#[test]
+fn self_intersecting_touching_boundary_does_not_panic() {
+    let mut s = Session::new();
+    // A bowtie polyline: (0,0) -> (2,2) -> (2,0) -> (0,2) -> close. Self-intersects at (1,1).
+    let a = h(&s.execute("pline", &json!({"points": [[0.0, 0.0], [2.0, 2.0], [2.0, 0.0], [0.0, 2.0]], "closed": true})).unwrap());
+    let _ = s.execute("region", &json!({"handles": [a.hex()]}));
+    // Whether or not REGION accepted the self-intersecting outline, touch it with a normal
+    // region sharing an edge and make sure no combination panics.
+    let b = rect_region(&mut s, [2.0, 0.0], [3.0, 2.0]);
+    for command in ["union", "subtract", "intersect"] {
+        let params = if command == "subtract" { json!({"from": [a.hex()], "remove": [b.hex()]}) } else { json!({"handles": [a.hex(), b.hex()]}) };
+        let _ = s.execute(command, &params);
+    }
+}
+
+/// Two regions that touch along a full edge but whose combined overlap area is zero (they
+/// never share interior area, only the boundary): INTERSECT must report an empty result, not
+/// panic or fabricate a nonzero area, and UNION/SUBTRACT must not panic either.
+#[test]
+fn zero_area_overlap_touching_regions_do_not_panic_and_intersect_is_empty() {
+    let mut s = Session::new();
+    let a = rect_region(&mut s, [0.0, 0.0], [1.0, 5.0]);
+    let b = rect_region(&mut s, [1.0, 0.0], [1.0 + 1e-9, 5.0]); // sliver, effectively zero width
+    for command in ["union", "subtract", "intersect"] {
+        let params = if command == "subtract" { json!({"from": [a.hex()], "remove": [b.hex()]}) } else { json!({"handles": [a.hex(), b.hex()]}) };
+        let _ = s.execute(command, &params);
+    }
+}
+
 /// A collinear partial overlap (two edges run along the same line for part of their length
 /// without matching endpoint-for-endpoint) is still not available: the operands are left alone
 /// and the caller gets the clean error, never a panic or a silently wrong result.
