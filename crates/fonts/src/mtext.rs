@@ -195,6 +195,77 @@ fn num(a: &str) -> Option<f64> {
     a.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Parse a `\S` stacked-fraction body starting right after `\S` (`from`): top, bottom and
+/// separator (`/` bar, `#` diagonal, `^` tolerance), and the index just past the consumed `;`
+/// (or past the end of `chars`, if unterminated). `\` escapes the next character so it is read
+/// as plain text rather than as the separator or the terminator.
+fn parse_stack_body(chars: &[char], from: usize) -> (String, String, char, usize) {
+    let mut j = from;
+    let (mut top, mut bottom, mut sep) = (String::new(), String::new(), None);
+    while let Some(&ch) = chars.get(j) {
+        if ch == ';' {
+            break;
+        }
+        if ch == '\\' {
+            if let Some(&n) = chars.get(j + 1) {
+                if sep.is_none() { top.push(n) } else { bottom.push(n) }
+            }
+            j += 2;
+            continue;
+        }
+        if sep.is_none() && matches!(ch, '/' | '#' | '^') {
+            sep = Some(ch);
+        } else if sep.is_none() {
+            top.push(ch);
+        } else {
+            bottom.push(ch);
+        }
+        j += 1;
+    }
+    (top, bottom, sep.unwrap_or('/'), j + 1)
+}
+
+/// Parse a whole `\S` stacked-fraction MTEXT code, leading `\S` and trailing `;` included (e.g.
+/// `"\S1/2;"`), into its top, bottom and separator. `None` if `code` isn't a `\S` code.
+///
+/// The live in-place editor (`cadcraft_engine::mtext_edit::Formatted`) keeps codes it has no
+/// control for — stacked fractions among them — as one opaque placeholder character per code,
+/// recording the original code verbatim; this is the same parser [`layout_mtext_with`]'s own
+/// `parse` uses for the committed MTEXT geometry, so the editor's preview of a fraction can never
+/// disagree with what the finished entity draws.
+pub fn parse_stack_code(code: &str) -> Option<(String, String, char)> {
+    let chars: Vec<char> = code.chars().collect();
+    if chars.first() != Some(&'\\') || chars.get(1) != Some(&'S') {
+        return None;
+    }
+    let (top, bottom, sep, _) = parse_stack_body(&chars, 2);
+    Some((top, bottom, sep))
+}
+
+/// Width of a stacked fraction at unit height (cap height 1) with the built-in stroke font,
+/// reusing [`seg_width`]'s own measurement — the same one [`layout_mtext_with`] uses for the
+/// committed MTEXT entity — rather than a second, possibly-diverging estimate.
+pub fn stack_width_unit(top: &str, bottom: &str, sep: char, width_factor: f64) -> f64 {
+    seg_width(&Seg::Stack(top.to_string(), bottom.to_string(), sep), &stack_unit_fmt(width_factor))
+}
+
+/// Shape a stacked fraction at unit height (cap height 1, baseline at y = 0) with the built-in
+/// stroke font — no installed TrueType font needed, so a live editor preview never depends on
+/// what fonts happen to be on the machine — and its width, reusing [`seg_shape`]'s own stacking
+/// geometry (small numerator/denominator, bar/slash/tolerance placement) rather than a second,
+/// possibly-diverging approximation of what [`layout_mtext_with`] draws for the committed entity.
+pub fn shape_stack_unit(top: &str, bottom: &str, sep: char, width_factor: f64) -> (Shaped, f64) {
+    let f = stack_unit_fmt(width_factor);
+    let seg = Seg::Stack(top.to_string(), bottom.to_string(), sep);
+    let w = seg_width(&seg, &f);
+    (seg_shape(&seg, &f, 0.0), w)
+}
+
+fn stack_unit_fmt(width_factor: f64) -> Fmt {
+    let wf = if width_factor.is_finite() && width_factor > 0.0 { width_factor } else { 1.0 };
+    Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf, oblique: 0.0, valign: 1 }
+}
+
 /// `\fArial|b1|i0|c0|p34;` → the font, trying a bold/italic face first.
 fn font_switch(a: &str) -> Option<TextFont> {
     let mut parts = a.split('|');
@@ -288,30 +359,9 @@ fn parse(contents: &str, base: Fmt) -> (Vec<Atom>, Vec<Fmt>) {
                     'o' => derive(&mut fmts, &mut cur, &|f| f.over = false),
                     'K' | 'k' => {}
                     'S' => {
-                        let mut j = i;
-                        let (mut top, mut bottom, mut sep) = (String::new(), String::new(), None);
-                        while let Some(&ch) = chars.get(j) {
-                            if ch == ';' {
-                                break;
-                            }
-                            if ch == '\\' {
-                                if let Some(&n) = chars.get(j + 1) {
-                                    if sep.is_none() { top.push(n) } else { bottom.push(n) }
-                                }
-                                j += 2;
-                                continue;
-                            }
-                            if sep.is_none() && matches!(ch, '/' | '#' | '^') {
-                                sep = Some(ch);
-                            } else if sep.is_none() {
-                                top.push(ch);
-                            } else {
-                                bottom.push(ch);
-                            }
-                            j += 1;
-                        }
-                        i = j + 1;
-                        word.push((Seg::Stack(top, bottom, sep.unwrap_or('/')), cur));
+                        let (top, bottom, sep, next) = parse_stack_body(&chars, i);
+                        i = next;
+                        word.push((Seg::Stack(top, bottom, sep), cur));
                     }
                     'f' | 'F' => {
                         let (a, n) = arg(&chars, i);
@@ -789,6 +839,33 @@ mod tests {
         assert!(max > 0.0 && min < -1.0, "{min}..{max}");
         // Narrower than the two digits side by side at full size.
         assert!(l.bounds.width() < crate::line_width("12", 1.0, 1.0));
+    }
+
+    /// `parse_stack_code` reads the exact atom syntax the live editor's `Formatted` keeps for a
+    /// `\S` code it has no control for, including an escaped separator inside the numerator.
+    #[test]
+    fn parse_stack_code_reads_the_editor_atom_syntax() {
+        assert_eq!(parse_stack_code("\\S1/2;"), Some(("1".into(), "2".into(), '/')));
+        assert_eq!(parse_stack_code("\\S1#2;"), Some(("1".into(), "2".into(), '#')));
+        assert_eq!(parse_stack_code("\\S+0.1^-0.1;"), Some(("+0.1".into(), "-0.1".into(), '^')));
+        // `\/` inside the numerator is escaped: not read as the separator.
+        assert_eq!(parse_stack_code("\\S1\\/2/3;"), Some(("1/2".into(), "3".into(), '/')));
+        assert_eq!(parse_stack_code("\\L"), None, "not a stack code");
+        assert_eq!(parse_stack_code("\\S"), Some((String::new(), String::new(), '/')), "unterminated: empty, never panics");
+    }
+
+    /// `shape_stack_unit`/`stack_width_unit` (what the live editor's preview calls) draw exactly
+    /// what `layout_mtext_with`'s own `seg_shape`/`seg_width` draw for the committed entity at
+    /// the same height and width factor: real stacked geometry, not a placeholder box.
+    #[test]
+    fn shape_stack_unit_matches_the_committed_geometry() {
+        let (shaped, w) = shape_stack_unit("1", "2", '/', 1.0);
+        assert!(!shaped.is_empty(), "real geometry, not an empty placeholder");
+        assert!((w - stack_width_unit("1", "2", '/', 1.0)).abs() < 1e-12);
+        let committed = lay("\\S1/2;", 0.0);
+        assert!((w - committed.bounds.width()).abs() < 1e-9, "same width as the committed MTEXT fraction");
+        let f = stack_unit_fmt(1.0);
+        assert_eq!(shaped, seg_shape(&Seg::Stack("1".into(), "2".into(), '/'), &f, 0.0), "identical to the renderer's own seg_shape");
     }
 
     #[test]

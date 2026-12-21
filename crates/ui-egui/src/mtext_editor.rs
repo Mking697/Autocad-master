@@ -600,6 +600,52 @@ fn paint_overlines(ui: &egui::Ui, galley: &egui::Galley, galley_pos: egui::Pos2,
     }
 }
 
+/// Paint real stacked-fraction geometry (small numerator over denominator, with a separator bar,
+/// diagonal slash or tolerance stack) over every `\S` atom's placeholder character, reading the
+/// shaped `galley`'s own row/glyph positions back by character index — the same technique
+/// [`paint_overlines`] uses for `\O`/`\o` — and the exact geometry
+/// `cadcraft_fonts::mtext::layout_mtext_with`'s own `seg_shape` draws for the committed MTEXT
+/// entity (via [`cadcraft_fonts::shape_stack_unit`]), not a second approximation. Before
+/// this, a `\S` code sat in the editable text as one opaque placeholder character
+/// (`docs/gaps.md` F9).
+fn paint_fractions(
+    ui: &egui::Ui,
+    galley: &egui::Galley,
+    galley_pos: egui::Pos2,
+    fractions: &[Option<(String, String, char)>],
+    sizes: &[f32],
+    color: Color32,
+) {
+    if fractions.iter().all(Option::is_none) {
+        return;
+    }
+    let painter = ui.painter();
+    let mut idx = 0usize;
+    for row in &galley.rows {
+        for g in &row.glyphs {
+            if let (Some(Some((top, bottom, sep))), Some(&size)) = (fractions.get(idx), sizes.get(idx)) {
+                let (shaped, _) = cadcraft_fonts::shape_stack_unit(top, bottom, *sep, 1.0);
+                let origin = galley_pos + vec2(row.pos.x + g.pos.x, row.pos.y + g.pos.y);
+                for pts in shaped.outlines() {
+                    let screen: Vec<egui::Pos2> = pts.iter().map(|p| origin + vec2(p.x as f32, -p.y as f32) * size).collect();
+                    painter.add(Shape::line(screen, Stroke::new(1.0, color)));
+                }
+            }
+            idx += 1;
+        }
+        if row.ends_with_newline {
+            idx += 1;
+        }
+    }
+}
+
+/// Point size of a run whose character format is `f`: its own `\H` height relative to the
+/// entity's base height, else the box's base size `px`. The same formula the layouter's `flush`
+/// and the fraction preview's size lookup both use, so a fraction scales with surrounding text.
+fn run_size_px(f: &CharFmt, px: f32, base_h: f64) -> f32 {
+    f.height.map_or(px, |h| (px * (h / base_h) as f32).clamp(6.0, 120.0))
+}
+
 /// MTEXT editor area with the formatted preview; restores a pending caret position before laying text out with `base_h`, `px`, `width` and the theme tokens.
 fn text_box(ui: &mut egui::Ui, st: &mut State, base_h: f64, px: f32, width: f32, t: &Tokens) {
     let id = edit_id();
@@ -615,6 +661,12 @@ fn text_box(ui: &mut egui::Ui, st: &mut State, base_h: f64, px: f32, width: f32,
     // egui's `TextFormat` has no overline field (only underline/strikethrough), unlike the final
     // MTEXT geometry renderer (`cadcraft_fonts::mtext`), which draws its own stroke for `\O`/`\o`.
     let overlines: Vec<bool> = st.fmt.text().chars().enumerate().map(|(i, _)| fmt.fmt_at(i).overline).collect();
+    // `\S` stacked-fraction atoms by character index, parsed from their kept-verbatim code, and
+    // the point size each would be shown at: read back after layout to paint real fraction
+    // geometry over the placeholder (see `paint_fractions`).
+    let fractions: Vec<Option<(String, String, char)>> =
+        st.fmt.text().chars().map(|c| fmt.atom_code(c).and_then(cadcraft_fonts::parse_stack_code)).collect();
+    let sizes: Vec<f32> = st.fmt.text().chars().enumerate().map(|(i, _)| run_size_px(&fmt.fmt_at(i), px, base_h)).collect();
     let mut layouter = move |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| -> Arc<egui::Galley> {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap;
@@ -625,7 +677,7 @@ fn text_box(ui: &mut egui::Ui, st: &mut State, base_h: f64, px: f32, width: f32,
             if run.is_empty() {
                 return;
             }
-            let size = f.height.map_or(px, |h| (px * (h / base_h) as f32).clamp(6.0, 120.0));
+            let size = run_size_px(f, px, base_h);
             let color = f.color.map_or(default_color, color32);
             job.append(
                 run,
@@ -643,6 +695,26 @@ fn text_box(ui: &mut egui::Ui, st: &mut State, base_h: f64, px: f32, width: f32,
             run.clear();
         };
         for (i, c) in s.chars().enumerate() {
+            if let Some((top, bottom, sep)) = fmt.atom_code(c).and_then(cadcraft_fonts::parse_stack_code) {
+                if let Some(p) = &cur {
+                    flush(&mut job, &mut run, p);
+                    cur = None;
+                }
+                let af = fmt.fmt_at(i);
+                let size = run_size_px(&af, px, base_h);
+                let reserved = (cadcraft_fonts::stack_width_unit(&top, &bottom, sep, 1.0) as f32) * size;
+                job.append(
+                    &c.to_string(),
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(size),
+                        color: Color32::TRANSPARENT,
+                        extra_letter_spacing: reserved,
+                        ..TextFormat::default()
+                    },
+                );
+                continue;
+            }
             let f = fmt.fmt_at(i);
             if cur.as_ref() != Some(&f) {
                 if let Some(p) = &cur {
@@ -668,6 +740,7 @@ fn text_box(ui: &mut egui::Ui, st: &mut State, base_h: f64, px: f32, width: f32,
         .layouter(&mut layouter)
         .show(ui);
     paint_overlines(ui, &out.galley, out.galley_pos, &overlines, default_color);
+    paint_fractions(ui, &out.galley, out.galley_pos, &fractions, &sizes, default_color);
     out.response.response.clone().accessible_name(crate::tl!("Text"));
     if !out.response.has_focus() && buf.is_empty() && st.fmt.is_empty() {
         out.response.request_focus();
@@ -857,6 +930,51 @@ mod tests {
             })
             .collect();
         assert_eq!(lines.len(), 2, "A and C overlined but not B: two strokes, {lines:?}");
+    }
+
+    /// A `\S` stacked fraction atom is drawn as real stacked geometry — a numerator run, a
+    /// denominator run and a separator bar as distinct painted polylines spanning a real height
+    /// — not left as its single opaque placeholder character sitting flat on the baseline
+    /// (`docs/gaps.md` F9).
+    #[test]
+    fn stacked_fraction_atom_draws_real_geometry_not_a_placeholder() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))), ..Default::default() };
+        let mut st = blank_state();
+        st.fmt = Formatted::from_contents("x\\S1/2;y");
+        let mut out = ctx.run_ui(raw, |ui| {
+            text_box(ui, &mut st, 2.5, 20.0, 400.0, &Tokens::get());
+        });
+        out.textures_delta.clear();
+        let paths: Vec<Vec<egui::Pos2>> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(p) => Some(p.points.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(paths.len() >= 2, "numerator, denominator and/or a bar as separate strokes, got {}", paths.len());
+        let ys: Vec<f32> = paths.iter().flatten().map(|p| p.y).collect();
+        assert!(!ys.is_empty());
+        let (min, max) = (ys.iter().copied().fold(f32::MAX, f32::min), ys.iter().copied().fold(f32::MIN, f32::max));
+        assert!(max - min > 5.0, "real vertical spread (numerator above, denominator below), not a flat placeholder: {min}..{max}");
+        // The atom's original code is untouched: the preview is additive, never a lossy rewrite.
+        assert_eq!(st.fmt.to_contents(), "x\\S1/2;y");
+    }
+
+    /// No `\S` atom in the text: nothing extra is painted (same as the overline path).
+    #[test]
+    fn plain_text_paints_no_fraction_geometry() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 200.0))), ..Default::default() };
+        let mut st = blank_state();
+        st.fmt.set_text("plain text", &CharFmt::default());
+        let mut out = ctx.run_ui(raw, |ui| {
+            text_box(ui, &mut st, 2.5, 20.0, 400.0, &Tokens::get());
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.iter().any(|s| matches!(s.shape, Shape::Path(_))), "no fraction geometry without an atom");
     }
 
     /// The height DragValue has no visible caption, so its AccessKit label must be set explicitly.
