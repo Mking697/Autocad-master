@@ -2,7 +2,7 @@
 //! options, DIVIDE/MEASURE, REVCLOUD, WIPEOUT, XLINE options, 3DPOLY, MLINE, HELIX, spline by
 //! control vertices, CENTERMARK and CENTERLINE. Each has a JSON form and a prompt sequence.
 
-use cadcraft_doc::{EntityKind, Handle, Helix, HelixConstrain, Point, Polyline3d, RayLine, Wipeout};
+use cadcraft_doc::{CenterAxis, EntityKind, Handle, Helix, HelixConstrain, Point, Polyline3d, RayLine, Wipeout};
 use cadcraft_geom::{Arc, Circle, Ellipse, Line, PolyVertex, Polyline, Spline, TAU, Vec2, Vec3, norm_angle, shoelace};
 use serde_json::{Value, json};
 
@@ -2269,9 +2269,12 @@ fn center_mark(s: &mut Session, h: Handle) -> Result<Vec<String>> {
         EntityKind::Arc(a) => (a.center.xy(), a.radius),
         _ => return Err(other("Select a circle or arc.")),
     };
-    let ext = r + center_ext(s);
+    let ext_beyond = center_ext(s);
+    let ext = r + ext_beyond;
     let h1 = add_center_line(s, c - Vec2::X * ext, c + Vec2::X * ext)?;
+    s.doc_mut()?.center_assoc.insert(h1, crate::center_assoc::mark_record(h, CenterAxis::X, ext_beyond));
     let h2 = add_center_line(s, c - Vec2::Y * ext, c + Vec2::Y * ext)?;
+    s.doc_mut()?.center_assoc.insert(h2, crate::center_assoc::mark_record(h, CenterAxis::Y, ext_beyond));
     Ok(vec![h1.hex(), h2.hex()])
 }
 
@@ -2293,7 +2296,9 @@ fn center_line(s: &mut Session, h1: Handle, h2: Handle) -> Result<Handle> {
         return Err(other("The lines do not define a center line."));
     }
     let ext = center_ext(s);
-    add_center_line(s, st - dir * ext, en + dir * ext)
+    let h = add_center_line(s, st - dir * ext, en + dir * ext)?;
+    s.doc_mut()?.center_assoc.insert(h, crate::center_assoc::line_record(h1, h2, ext));
+    Ok(h)
 }
 
 fn run_centermark(s: &mut Session, p: &Value) -> Result<Value> {

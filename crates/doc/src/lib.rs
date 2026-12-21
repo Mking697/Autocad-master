@@ -137,6 +137,10 @@ pub struct Drawing {
     /// Records of the file this drawing was read from that the reader could not place (a damaged
     /// file), counted by the section they came from. Never written to a file.
     pub skipped_records: BTreeMap<String, usize>,
+    /// CENTERMARK/CENTERLINE associativity of `Line` entities in model space or a layout, keyed
+    /// by that line's handle (mirrors `Dimension::assoc` but as a side table, since `Line` is a
+    /// shared entity used everywhere else as a plain line). See [`CenterAssoc`].
+    pub center_assoc: BTreeMap<Handle, CenterAssoc>,
 }
 
 impl PartialEq for Drawing {
@@ -168,6 +172,7 @@ impl PartialEq for Drawing {
             && self.read_notes == other.read_notes
             && self.refedit == other.refedit
             && self.skipped_records == other.skipped_records
+            && self.center_assoc == other.center_assoc
     }
 }
 
@@ -229,6 +234,7 @@ impl Drawing {
             read_notes: Vec::new(),
             refedit: None,
             skipped_records: BTreeMap::new(),
+            center_assoc: BTreeMap::new(),
         }
     }
 

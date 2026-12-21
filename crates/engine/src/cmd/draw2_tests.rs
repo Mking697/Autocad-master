@@ -907,6 +907,90 @@ fn centermark_and_centerline() {
 }
 
 #[test]
+fn centermark_recomputes_after_circle_moves() {
+    use cadcraft_doc::EntityKind as EK;
+    let mut s = Session::new();
+    let c = h(&s.execute("circle", &json!({"center": [0, 0], "radius": 2})).unwrap());
+    s.execute("centermark", &json!({"handle": c})).unwrap();
+    assert_eq!(s.doc().unwrap().center_assoc.len(), 2);
+    s.execute("move", &json!({"handles": [c], "from": [0, 0], "to": [10, 5]})).unwrap();
+    // Both center-mark arms moved exactly with the circle: the horizontal arm spans
+    // [7.88, 12.12] at y=5, the vertical arm spans [2.88, 7.12] at x=10.
+    let mut saw_h = false;
+    let mut saw_v = false;
+    for e in s.doc().unwrap().model.iter() {
+        let EK::Line(l) = &e.kind else { continue };
+        if (l.a.y - 5.0).abs() < 1e-9 && (l.b.y - 5.0).abs() < 1e-9 && (l.a.x - 7.88).abs() < 1e-9 && (l.b.x - 12.12).abs() < 1e-9 {
+            saw_h = true;
+        }
+        if (l.a.x - 10.0).abs() < 1e-9 && (l.b.x - 10.0).abs() < 1e-9 && (l.a.y - 2.88).abs() < 1e-9 && (l.b.y - 7.12).abs() < 1e-9 {
+            saw_v = true;
+        }
+    }
+    assert!(saw_h && saw_v, "center mark did not follow the moved circle");
+
+    // Undo puts the circle and its mark back; redo moves it again.
+    s.undo().unwrap();
+    let ch = cadcraft_doc::Handle::parse_hex(&c).unwrap();
+    let (center, _) = as_circle(&s.doc().unwrap().entity(ch).unwrap().kind.clone());
+    assert!(near(center, 0.0, 0.0));
+    let any_at_origin = s.doc().unwrap().model.iter().any(|e| matches!(&e.kind, EK::Line(l) if (l.b.y - 2.12).abs() < 1e-9 && l.a.x.abs() < 1e-9));
+    assert!(any_at_origin, "center mark did not undo back to the origin");
+    s.redo().unwrap();
+    let saw_h_again =
+        s.doc().unwrap().model.iter().any(|e| matches!(&e.kind, EK::Line(l) if (l.a.y - 5.0).abs() < 1e-9 && (l.a.x - 7.88).abs() < 1e-9));
+    assert!(saw_h_again, "center mark did not redo back to the moved position");
+}
+
+#[test]
+fn centerline_recomputes_after_source_line_moves() {
+    use cadcraft_doc::EntityKind as EK;
+    let mut s = Session::new();
+    let a = s.execute("line", &json!({"points": [[0, 0], [10, 0]]})).unwrap()["handles"][0].as_str().unwrap().to_string();
+    let b = s.execute("line", &json!({"points": [[10, 4], [0, 4]]})).unwrap()["handles"][0].as_str().unwrap().to_string();
+    s.execute("centerline", &json!({"h1": a, "h2": b})).unwrap();
+    assert_eq!(s.doc().unwrap().center_assoc.len(), 1);
+    s.execute("move", &json!({"handles": [a], "from": [0, 0], "to": [0, 6]})).unwrap();
+    let moved = s.doc().unwrap().model.iter().any(|e| matches!(&e.kind, EK::Line(l) if (l.a.y - 5.0).abs() < 1e-9 && (l.b.y - 5.0).abs() < 1e-9));
+    assert!(moved, "center line did not follow the moved source line");
+}
+
+#[test]
+fn centermark_detaches_cleanly_when_source_erased() {
+    use cadcraft_doc::EntityKind as EK;
+    let mut s = Session::new();
+    let c = h(&s.execute("circle", &json!({"center": [0, 0], "radius": 2})).unwrap());
+    s.execute("centermark", &json!({"handle": c})).unwrap();
+    assert_eq!(s.doc().unwrap().center_assoc.len(), 2);
+    let ch = cadcraft_doc::Handle::parse_hex(&c).unwrap();
+    s.execute("erase", &json!({"handles": [c]})).unwrap();
+    assert!(s.doc().unwrap().entity(ch).is_none());
+    // The center mark's arms stay as plain lines and are no longer tracked.
+    assert_eq!(s.doc().unwrap().center_assoc.len(), 0);
+    assert_eq!(kinds(&s).iter().filter(|k| **k == "Line").count(), 2);
+    let EK::Line(_) = s.doc().unwrap().model.iter().find(|e| matches!(e.kind, EK::Line(_))).unwrap().kind.clone() else { panic!("expected a Line") };
+}
+
+#[test]
+fn centermark_zero_radius_source_does_not_panic() {
+    let mut s = Session::new();
+    let c = h(&s.execute("circle", &json!({"center": [0, 0], "radius": 2})).unwrap());
+    s.execute("centermark", &json!({"handle": c})).unwrap();
+    // Shrink the circle to a degenerate (zero) radius; the arms must not panic on recompute.
+    let ch = cadcraft_doc::Handle::parse_hex(&c).unwrap();
+    s.doc_mut()
+        .unwrap()
+        .modify_entity(ch, |e| {
+            if let cadcraft_doc::EntityKind::Circle(circ) = &mut e.kind {
+                circ.radius = 0.0;
+            }
+        })
+        .unwrap();
+    s.execute("move", &json!({"handles": [c], "from": [0, 0], "to": [1, 1]})).unwrap();
+    assert!(s.doc().unwrap().model.len() >= 3);
+}
+
+#[test]
 fn new_draw_commands_survive_garbage_input() {
     let ids = [
         "arc.sce",

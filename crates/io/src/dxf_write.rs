@@ -630,6 +630,10 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             thickness(w, e);
             w.p(10, l.a);
             w.p(11, l.b);
+            if let Some(ca) = d.center_assoc.get(&e.handle) {
+                w.s(1001, dxf_ext::APP);
+                w.xdata(dxf_ext::center_assoc_xdata(ca));
+            }
         }
         EntityKind::Point(p) => {
             w.s(0, "POINT");
