@@ -158,6 +158,39 @@ pub struct Line {
     pub a: Vec3,
     pub b: Vec3,
 }
+
+/// CENTERMARK/CENTERLINE associativity of one `Line` arm: which source(s) it was derived from
+/// and how to derive it again, mirroring `DimAssoc` for dimensions. Kept in
+/// [`Drawing::center_assoc`] (a side table keyed by the line's handle, the same way a hatch's
+/// boundary reactors are tracked) rather than on `Line` itself, so every existing `Line { a, b
+/// }` construction site in the codebase is unaffected.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CenterAssoc {
+    pub kind: CenterAssocKind,
+    /// One source (the circle/arc) for a center mark; two (the lines) for a center line.
+    pub sources: Vec<Handle>,
+    /// Which arm of the cross this line is, for a center mark; unused for a center line.
+    #[serde(default)]
+    pub axis: Option<CenterAxis>,
+    /// The extension length (CENTEREXE at creation): beyond the circle/arc's radius for a
+    /// center mark, beyond the midpoints for a center line.
+    pub ext: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CenterAssocKind {
+    Mark,
+    Line,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CenterAxis {
+    X,
+    Y,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub p: Vec3,

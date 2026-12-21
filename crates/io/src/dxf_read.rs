@@ -1283,6 +1283,12 @@ fn parse_entities(
                 None => d.new_handle(),
             };
             entity_extras(kind, tags, h, &mut k, rx);
+            if kind == "LINE"
+                && let EntityKind::Line(_) = &k
+                && let Some(ca) = crate::dxf_ext::read_center_assoc(tags)
+            {
+                d.center_assoc.insert(h, ca);
+            }
             let more: Vec<_> =
                 extra.into_iter().map(|f| (owner.clone(), paper, Entity { handle: d.new_handle(), common: c.clone(), kind: f })).collect();
             out.push((owner, paper, Entity { handle: h, common: c, kind: k }));

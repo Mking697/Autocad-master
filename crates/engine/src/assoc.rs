@@ -393,6 +393,7 @@ pub fn after_command(s: &mut crate::Session, before: Option<&Arc<Drawing>>, uid:
         && !Arc::ptr_eq(before, &st.doc)
     {
         update(&mut st.doc, before);
+        crate::center_assoc::update(&mut st.doc, before);
         notes = crate::cmd::hatch::refill_associative(&mut st.doc, before);
         run_array_path = true;
     }

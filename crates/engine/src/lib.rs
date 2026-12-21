@@ -17,6 +17,7 @@ pub mod blockedit;
 pub mod boq;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod capped_read;
+pub mod center_assoc;
 pub mod cmd;
 pub mod doc_path;
 mod finite;

@@ -12,7 +12,9 @@
 use std::collections::HashMap;
 
 use cadcraft_color::Color;
-use cadcraft_doc::{ArrayParams, AssocSnap, Constraint, DimAssoc, DimStyle, Handle, LayerState, Parametric, PlotStyleTable};
+use cadcraft_doc::{
+    ArrayParams, AssocSnap, CenterAssoc, CenterAssocKind, CenterAxis, Constraint, DimAssoc, DimStyle, Handle, LayerState, Parametric, PlotStyleTable,
+};
 use cadcraft_dxf::{Tag, Version};
 use cadcraft_render::Arrowhead;
 use serde::{Deserialize, Serialize};
@@ -640,6 +642,52 @@ pub(crate) fn read_assoc(tags: &[Tag]) -> Vec<DimAssoc> {
         out.push(DimAssoc { point: point.to_string(), handle, snap });
     }
     out
+}
+
+/// CENTERMARK/CENTERLINE associativity of one `Line` arm as CADCraft xdata: `1000 CENTERASSOC`,
+/// `1002 {`, the kind (`1000 MARK`|`LINE`), the axis (`1070`: 0 X, 1 Y, 2 none), the extension
+/// (`1040`), then one (`MARK`) or two (`LINE`) source handles (`1005`), `1002 }`.
+pub(crate) fn center_assoc_xdata(ca: &CenterAssoc) -> Vec<Tag> {
+    let kind = match ca.kind {
+        CenterAssocKind::Mark => "MARK",
+        CenterAssocKind::Line => "LINE",
+    };
+    let axis = match ca.axis {
+        Some(CenterAxis::X) => 0,
+        Some(CenterAxis::Y) => 1,
+        None => 2,
+    };
+    let mut v = vec![Tag::s(1000, "CENTERASSOC"), Tag::s(1002, "{"), Tag::s(1000, kind), Tag::i(1070, axis), Tag::f(1040, ca.ext)];
+    for h in ca.sources.iter().take(2) {
+        v.push(Tag::s(1005, h.hex()));
+    }
+    v.push(Tag::s(1002, "}"));
+    v
+}
+
+/// [`center_assoc_xdata`] read back; malformed or incomplete records are skipped (`None`).
+pub(crate) fn read_center_assoc(tags: &[Tag]) -> Option<CenterAssoc> {
+    let list = xdata_list(xdata(tags, APP), "CENTERASSOC");
+    if list.is_empty() {
+        return None;
+    }
+    let kind = match list.iter().find(|t| t.code == 1000).map(Tag::str).as_deref().map(str::trim) {
+        Some("MARK") => CenterAssocKind::Mark,
+        Some("LINE") => CenterAssocKind::Line,
+        _ => return None,
+    };
+    let axis = match list.iter().find(|t| t.code == 1070).map(Tag::i64) {
+        Some(0) => Some(CenterAxis::X),
+        Some(1) => Some(CenterAxis::Y),
+        _ => None,
+    };
+    let ext = list.iter().find(|t| t.code == 1040).map(Tag::f64).filter(|e| e.is_finite())?;
+    let sources: Vec<Handle> = list.iter().filter(|t| t.code == 1005).filter_map(|t| Handle::parse_hex(&t.str())).take(2).collect();
+    match kind {
+        CenterAssocKind::Mark if sources.len() == 1 && axis.is_some() => Some(CenterAssoc { kind, sources, axis, ext }),
+        CenterAssocKind::Line if sources.len() == 2 => Some(CenterAssoc { kind, sources, axis: None, ext }),
+        _ => None,
+    }
 }
 
 /// The parametric payload stored in the `CADCRAFT_CONSTRAINTS` XRECORD.
