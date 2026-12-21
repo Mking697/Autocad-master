@@ -1,9 +1,9 @@
 //! Region booleans (UNION, SUBTRACT, INTERSECT) and MASSPROP.
 //!
 //! Disjoint/nested boundaries keep their original curves. Boundaries sharing complete edges,
-//! vertices or a proper crossing are merged into outlines by splitting at every crossing first
-//! (see [`region_merge::split_crossings`]); boundaries that overlap collinearly for part of
-//! their length without matching endpoint-for-endpoint still report "not available yet".
+//! vertices, a proper crossing, or a partial collinear overlap are merged into outlines by
+//! splitting at every crossing or overlap boundary first (see
+//! [`region_merge::split_crossings`]).
 
 use cadcraft_doc::{EntityKind, Handle, HatchLoop, MAX_REGION_LOOPS, Region};
 use cadcraft_geom::{Line, PolyVertex, Vec2, line_line, point_in_polygon};
@@ -109,16 +109,17 @@ enum Op {
     Intersect,
 }
 
-/// `a` op `b`, merging touching or properly crossing boundaries into the result; `None` when
-/// they overlap collinearly without matching endpoint-for-endpoint (not available yet).
+/// `a` op `b`, merging touching, crossing, or partially-overlapping boundaries into the
+/// result; `None` only on hostile/degenerate input that can't be traced into closed loops.
 ///
 /// Boundaries that don't meet at all take the faster whole-loop path, which also keeps arcs and
-/// bulges intact. Otherwise every crossing between the two boundaries is split into a shared
-/// vertex first ([`region_merge::split_crossings`]), turning proper intersections into the same
-/// kind of touching graph as a shared edge or vertex; [`region_merge::merge`] then keeps each
-/// unique edge oriented with the result's interior on its left, when the op's result differs on
-/// its two sides (e.g. the wall shared by two abutting squares disappears from a UNION but stays
-/// in a SUBTRACT), and traces the kept edges into closed loops.
+/// bulges intact. Otherwise every crossing or partial collinear overlap between the two
+/// boundaries is split into a shared vertex or sub-segment first
+/// ([`region_merge::split_crossings`]), turning proper intersections and partial overlaps into
+/// the same kind of touching graph as a shared edge or vertex; [`region_merge::merge`] then
+/// keeps each unique edge oriented with the result's interior on its left, when the op's result
+/// differs on its two sides (e.g. the wall shared by two abutting squares disappears from a
+/// UNION but stays in a SUBTRACT), and traces the kept edges into closed loops.
 fn combine(a: &Region, b: &Region, op: Op) -> Result<Option<Region>> {
     let size = a.bounds().union(&b.bounds());
     let tol = ((size.width() + size.height()) * 1e-6).max(1e-12);
@@ -140,9 +141,6 @@ fn combine(a: &Region, b: &Region, op: Op) -> Result<Option<Region>> {
         let mut r = Region { loops };
         r.renest();
         return Ok(Some(r));
-    }
-    if region_merge::has_unsupported_overlap(&ta, &tb, meet_tol) {
-        return Ok(None);
     }
     let Some((sta, stb)) = region_merge::split_crossings(&ta, &tb, meet_tol) else { return Ok(None) };
     let Some(merged) = region_merge::merge(&sta, &stb, op, meet_tol) else { return Ok(None) };

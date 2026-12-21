@@ -180,18 +180,61 @@ fn zero_area_overlap_touching_regions_do_not_panic_and_intersect_is_empty() {
 }
 
 /// A collinear partial overlap (two edges run along the same line for part of their length
-/// without matching endpoint-for-endpoint) is still not available: the operands are left alone
-/// and the caller gets the clean error, never a panic or a silently wrong result.
+/// without matching endpoint-for-endpoint) is now merged for real: the overlapping run is
+/// split into a shared sub-segment at the point where it begins, and UNION/SUBTRACT/INTERSECT
+/// produce the mathematically correct outline/area instead of refusing.
 #[test]
-fn collinear_partial_overlap_is_still_refused() {
+fn collinear_partial_overlap_union_merges_correctly() {
     // A = (0,0)-(2,1); B = (1,0)-(3,1): their bottom and top edges run along the same two
-    // lines (y=0, y=1) but overlap only over x in [1,2], not endpoint-for-endpoint.
+    // lines (y=0, y=1) but overlap only over x in [1,2], not endpoint-for-endpoint. Since
+    // both rectangles share the same height, the union is exactly the rectangle (0,0)-(3,1).
     let mut s = Session::new();
     let a = rect_region(&mut s, [0.0, 0.0], [2.0, 1.0]);
     let b = rect_region(&mut s, [1.0, 0.0], [3.0, 1.0]);
-    let err = s.execute("union", &json!({"handles": [a.hex(), b.hex()]})).unwrap_err();
-    assert!(err.to_string().contains("not available yet"), "{err}");
-    // Nothing changed: both regions are still exactly as they were.
-    assert!(s.doc().unwrap().entity(a).is_some());
-    assert!(s.doc().unwrap().entity(b).is_some());
+    s.execute("union", &json!({"handles": [a.hex(), b.hex()]})).unwrap();
+    let r = region(&s, a);
+    assert_eq!(r.loops.len(), 1, "{r:?}");
+    assert!(near(r.area(), 3.0), "{}", r.area()); // 2 + 2 - 1 overlap
+    assert!(near(r.perimeter(), 8.0), "{}", r.perimeter()); // outline of (0,0)-(3,1)
+    assert!(r.contains(Vec2::new(0.5, 0.5)) && r.contains(Vec2::new(2.5, 0.5)));
+    assert!(s.doc().unwrap().entity(b).is_none());
+
+    // SUBTRACT removes exactly the overlapping unit-square strip x in [1,2], y in [0,1].
+    let mut s = Session::new();
+    let a = rect_region(&mut s, [0.0, 0.0], [2.0, 1.0]);
+    let b = rect_region(&mut s, [1.0, 0.0], [3.0, 1.0]);
+    s.execute("subtract", &json!({"from": [a.hex()], "remove": [b.hex()]})).unwrap();
+    let r = region(&s, a);
+    assert_eq!(r.loops.len(), 1, "{r:?}");
+    assert!(near(r.area(), 1.0), "{}", r.area()); // 2 - 1 overlap
+    assert!(r.contains(Vec2::new(0.5, 0.5)));
+    assert!(!r.contains(Vec2::new(1.5, 0.5)), "the overlap with B is removed");
+    assert!(s.doc().unwrap().entity(b).is_none());
+
+    // INTERSECT keeps exactly the overlapping unit-square strip.
+    let mut s = Session::new();
+    let a = rect_region(&mut s, [0.0, 0.0], [2.0, 1.0]);
+    let b = rect_region(&mut s, [1.0, 0.0], [3.0, 1.0]);
+    s.execute("intersect", &json!({"handles": [a.hex(), b.hex()]})).unwrap();
+    let r = region(&s, a);
+    assert_eq!(r.loops.len(), 1, "{r:?}");
+    assert!(near(r.area(), 1.0), "{}", r.area());
+    assert!(r.contains(Vec2::new(1.5, 0.5)));
+    assert!(!r.contains(Vec2::new(0.5, 0.5)));
+}
+
+/// A collinear partial overlap so thin it is at the edge of the tolerance used to split it
+/// (near-zero overlap length) must never panic, whichever op is run; whether it ends up merged
+/// or reported as a non-overlap is secondary, the important property is no crash.
+#[test]
+fn near_zero_collinear_overlap_does_not_panic() {
+    let mut s = Session::new();
+    // A = (0,0)-(2,1); B's left edge sits 1e-9 short of A's right edge, so the bottom/top
+    // edges are collinear with an overlap of only 1e-9 in x.
+    let a = rect_region(&mut s, [0.0, 0.0], [2.0, 1.0]);
+    let b = rect_region(&mut s, [2.0 - 1e-9, 0.0], [4.0, 1.0]);
+    for command in ["union", "subtract", "intersect"] {
+        let params = if command == "subtract" { json!({"from": [a.hex()], "remove": [b.hex()]}) } else { json!({"handles": [a.hex(), b.hex()]}) };
+        let _ = s.execute(command, &params);
+    }
 }
