@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use cadcraft_doc::{EntityKind, Insert};
-use cadcraft_geom::Vec2;
+use cadcraft_doc::{Drawing, EntityKind, Insert, MAX_BLOCK_DEPTH};
+use cadcraft_geom::{Mat3, Vec2};
 use serde_json::{Value, json};
 
 use crate::cmd::curves::KW;
@@ -19,8 +19,11 @@ const MAX_TABLE_ROWS: usize = 2000;
 const MAX_TABLE_COLS: usize = 200;
 /// Attribute columns kept at most.
 const MAX_TAGS: usize = 190;
+/// Entities visited while descending into nested block references: a hostile file's wide or deep
+/// nesting stops here (and is reported as truncated) instead of expanding exponentially.
+const MAX_NESTED_WORK: u64 = 200_000;
 
-const PARAMS: &str = "{blocks?: \"A*,B\" (block names, wildcards, default *), tags?: attribute tags to include (wildcards, default *), handles? (default: the block references in model space and every layout), combine?: bool (default true: identical rows once, with a Count column; false: one row per reference with handle, layer, position and rotation), file?: path (.csv; .txt is tab-separated), at?: [x,y] (insert a table there), title?: table title} → {columns, rows, file?, table?}";
+const PARAMS: &str = "{blocks?: \"A*,B\" (block names, wildcards, default *), tags?: attribute tags to include (wildcards, default *), handles? (default: the block references in model space and every layout), combine?: bool (default true: identical rows once, with a Count column; false: one row per reference with handle, layer, position and rotation), nested?: bool (default true: also extract block references nested inside other block references, attributed to the outer instance they occur in via a Host column when combine is false), file?: path (.csv; .txt is tab-separated), at?: [x,y] (insert a table there), title?: table title} → {columns, rows, file?, table?, nestedTruncated?}";
 
 pub(super) fn dataextraction_spec() -> CommandSpec {
     CommandSpec::new("dataextraction", "Data Extraction...", run)
@@ -70,10 +73,18 @@ struct Options {
     blocks: String,
     tags: String,
     combine: bool,
+    /// Also extract block references nested inside other block references.
+    nested: bool,
 }
 
 /// One block reference found: block name, handle, layer, position, rotation (degrees), and its
 /// attribute values by tag (in capitals), constant ones from the block definition included.
+///
+/// A reference found nested inside another block reference carries `host`: the handle of the
+/// top-level reference it occurs in, so two placements of the same outer block are not confused.
+/// Its own `handle` is a `/`-separated chain of the entity handles from the top-level reference
+/// down to it (the entities inside a block definition are shared by every placement, so the
+/// chain — not the shared entity's own handle — is what makes the occurrence unique).
 struct Found {
     block: String,
     handle: String,
@@ -81,6 +92,7 @@ struct Found {
     at: Vec2,
     rotation: f64,
     values: Vec<(String, String)>,
+    host: Option<String>,
 }
 
 /// A spec of comma-separated wildcards matching `text` (any case).
@@ -104,8 +116,67 @@ fn values(d: &cadcraft_doc::Drawing, ins: &Insert) -> Vec<(String, String)> {
     v
 }
 
+/// References nested inside block `block_name`'s definition, `depth` levels down from a
+/// top-level reference (handle `host`); `to_world` maps that definition's own local coordinates
+/// to world/paper coordinates (composed through every level above). `path` is the handle chain
+/// built so far (starting at `host`). Bounded by [`MAX_BLOCK_DEPTH`] and `work` (shared across the
+/// whole extraction) so a hostile file's wide or deep nesting stops instead of exploding.
+#[allow(clippy::too_many_arguments)]
+fn walk_nested(
+    d: &Drawing,
+    block_name: &str,
+    to_world: Mat3,
+    host: &str,
+    path: &str,
+    depth: usize,
+    work: &mut u64,
+    truncated: &mut bool,
+    o: &Options,
+    out: &mut Vec<Found>,
+) {
+    if depth >= MAX_BLOCK_DEPTH {
+        *truncated = true;
+        return;
+    }
+    let Some(b) = d.block(block_name).cloned() else { return };
+    for e in b.entities.iter() {
+        let EntityKind::Insert(ins) = &e.kind else { continue };
+        *work = work.saturating_add(1);
+        if *work > MAX_NESTED_WORK {
+            *truncated = true;
+            return;
+        }
+        let def = d.block(&ins.block);
+        let anonymous = ins.block.starts_with('*') || def.is_some_and(|bb| bb.anonymous);
+        if anonymous {
+            // Array/dynamic-block internals: not reported, and not descended into (as the
+            // top-level pass skips them too).
+            continue;
+        }
+        let inner_name = def.map(|bb| bb.name.clone()).unwrap_or_else(|| ins.block.clone());
+        let base = def.map(|bb| bb.base.xy()).unwrap_or(Vec2::ZERO);
+        let chain = format!("{path}/{}", e.handle.hex());
+        if matches(&o.blocks, &inner_name) {
+            out.push(Found {
+                block: inner_name.clone(),
+                handle: chain.clone(),
+                layer: e.common.layer.clone(),
+                at: to_world.apply(ins.insert.xy()),
+                rotation: to_world.then_before(Mat3::rotate(ins.rotation)).rotation().to_degrees(),
+                values: values(d, ins),
+                host: Some(host.to_string()),
+            });
+        }
+        let local_to_world = to_world.then_before(ins.transform(base));
+        walk_nested(d, &inner_name, local_to_world, host, &chain, depth + 1, work, truncated, o, out);
+    }
+}
+
 /// The block references to extract from: `handles` when given, else model space and the layouts.
-fn found(s: &Session, p: &Value, o: &Options) -> Result<Vec<Found>> {
+/// With `o.nested`, also every block reference nested (to [`MAX_BLOCK_DEPTH`]) inside one of them,
+/// attributed to the top-level reference it occurs in (see [`Found::host`](Found)). Returns
+/// whether the nested search was cut short by a bound (hostile deep/wide nesting).
+fn found(s: &Session, p: &Value, o: &Options) -> Result<(Vec<Found>, bool)> {
     let d = s.doc()?;
     let ents: Vec<std::sync::Arc<cadcraft_doc::Entity>> = if p.get("handles").is_some() || p.get("handle").is_some() {
         targets(s, p)?.iter().filter_map(|h| d.entity(*h).cloned()).collect()
@@ -113,23 +184,34 @@ fn found(s: &Session, p: &Value, o: &Options) -> Result<Vec<Found>> {
         d.model.iter().chain(d.layouts.iter().flat_map(|l| l.entities.iter())).cloned().collect()
     };
     let mut out = Vec::new();
+    let mut work = 0u64;
+    let mut truncated = false;
     for e in &ents {
         let EntityKind::Insert(ins) = &e.kind else { continue };
-        let anonymous = ins.block.starts_with('*') || d.block(&ins.block).is_some_and(|b| b.anonymous);
-        if anonymous || !matches(&o.blocks, &ins.block) {
+        let def = d.block(&ins.block);
+        let anonymous = ins.block.starts_with('*') || def.is_some_and(|b| b.anonymous);
+        if anonymous {
             continue;
         }
-        let block = d.block(&ins.block).map(|b| b.name.clone()).unwrap_or_else(|| ins.block.clone());
-        out.push(Found {
-            block,
-            handle: e.handle.hex(),
-            layer: e.common.layer.clone(),
-            at: ins.insert.xy(),
-            rotation: ins.rotation.to_degrees(),
-            values: values(d, ins),
-        });
+        let block = def.map(|b| b.name.clone()).unwrap_or_else(|| ins.block.clone());
+        if matches(&o.blocks, &ins.block) {
+            out.push(Found {
+                block: block.clone(),
+                handle: e.handle.hex(),
+                layer: e.common.layer.clone(),
+                at: ins.insert.xy(),
+                rotation: ins.rotation.to_degrees(),
+                values: values(d, ins),
+                host: None,
+            });
+        }
+        if o.nested {
+            let base = def.map(|b| b.base.xy()).unwrap_or(Vec2::ZERO);
+            let to_world = ins.transform(base);
+            walk_nested(d, &block, to_world, &e.handle.hex(), &e.handle.hex(), 0, &mut work, &mut truncated, o, &mut out);
+        }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 /// Columns and rows for what was found.
@@ -163,13 +245,14 @@ fn table(found: &[Found], o: &Options) -> (Vec<String>, Vec<Vec<Cell>>) {
             rows.push(r);
         }
     } else {
-        columns = ["Name", "Handle", "Layer", "Position X", "Position Y", "Rotation"].map(String::from).to_vec();
+        columns = ["Name", "Handle", "Host", "Layer", "Position X", "Position Y", "Rotation"].map(String::from).to_vec();
         let mut sorted: Vec<&Found> = found.iter().collect();
         sorted.sort_by_key(|f| f.block.to_ascii_uppercase());
         for f in sorted {
             let mut r = vec![
                 Cell::Text(f.block.clone()),
                 Cell::Text(f.handle.clone()),
+                Cell::Text(f.host.clone().unwrap_or_default()),
                 Cell::Text(f.layer.clone()),
                 Cell::Num(f.at.x),
                 Cell::Num(f.at.y),
@@ -236,12 +319,15 @@ fn insert_table(s: &mut Session, at: Vec2, title: Option<&str>, columns: &[Strin
 
 /// Extract; write `file` and insert a table at `at` when given.
 fn extract(s: &mut Session, p: &Value, o: &Options, file: Option<&str>, at: Option<Vec2>, title: Option<&str>) -> Result<Value> {
-    let found = found(s, p, o)?;
+    let (found, truncated) = found(s, p, o)?;
     let (columns, rows) = table(&found, o);
     let mut r = json!({
         "columns": columns,
         "rows": rows.iter().map(|r| r.iter().map(Cell::json).collect::<Vec<_>>()).collect::<Vec<_>>(),
     });
+    if truncated {
+        r["nestedTruncated"] = json!(true);
+    }
     if at.is_some() && (rows.len().saturating_add(2) > MAX_TABLE_ROWS || columns.len() > MAX_TABLE_COLS) {
         return Err(EngineError::Other(format!("Too much data for a table ({} rows, {} columns).", rows.len(), columns.len())));
     }
@@ -261,6 +347,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         blocks: str_param(p, "blocks").filter(|b| !b.trim().is_empty()).unwrap_or("*").to_string(),
         tags: str_param(p, "tags").filter(|b| !b.trim().is_empty()).unwrap_or("*").to_string(),
         combine: bool_or(p, "combine", true),
+        nested: bool_or(p, "nested", true),
     };
     let at = match p.get("at") {
         None | Some(Value::Null) => None,
@@ -295,7 +382,7 @@ struct ExtractM {
 
 impl ExtractM {
     fn options(&self) -> Options {
-        Options { blocks: self.blocks.clone().unwrap_or_else(|| "*".into()), tags: "*".into(), combine: self.combine }
+        Options { blocks: self.blocks.clone().unwrap_or_else(|| "*".into()), tags: "*".into(), combine: self.combine, nested: true }
     }
 
     /// The default file name: the drawing's, with a .csv extension.
@@ -389,6 +476,8 @@ impl Interactive for ExtractM {
 
 #[cfg(test)]
 mod tests {
+    use cadcraft_doc::{Entity, Handle};
+
     use super::*;
 
     #[test]
@@ -399,5 +488,163 @@ mod tests {
         assert_eq!(csv_field("a,b", '\t'), "a,b");
         assert_eq!(Cell::Num(-0.00001).text(), "0");
         assert_eq!(Cell::Num(2.5).text(), "2.5");
+    }
+
+    /// The block reference and attribute values nested inside another block's definition are
+    /// extracted too, with `host` naming the top-level reference that places it — so two
+    /// placements of the outer block don't get confused with each other.
+    #[test]
+    fn nested_block_reference_is_extracted_and_attributed_to_its_host() {
+        let mut s = Session::new();
+        // INNER: one attribute PARTNO, referenced at (1,2) inside block OUTER.
+        s.execute("attdef", &json!({"tag": "partno", "prompt": "Part", "default": "", "at": [0, 0], "height": 0.2})).unwrap();
+        let def = s.doc().unwrap().model.last().unwrap().handle;
+        s.execute("block", &json!({"name": "INNER", "base": [0, 0], "handles": [def.hex()], "keep": "delete"})).unwrap();
+        let inner_ref = h(&s.execute("insert", &json!({"name": "INNER", "at": [1, 2], "attribs": {"PARTNO": "X1"}})).unwrap());
+        s.execute("block", &json!({"name": "OUTER", "base": [0, 0], "handles": [inner_ref.hex()], "keep": "delete"})).unwrap();
+
+        // Two placements of OUTER: one plain, one rotated 90 degrees.
+        let top1 = h(&s.execute("insert", &json!({"name": "OUTER", "at": [10, 20]})).unwrap());
+        let top2 = h(&s.execute("insert", &json!({"name": "OUTER", "at": [100, 200], "rotation": 90})).unwrap());
+
+        let r = s.execute("dataextraction", &json!({"blocks": "INNER", "combine": false})).unwrap();
+        let rows = r["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "one nested INNER occurrence per OUTER placement: {rows:?}");
+
+        let columns: Vec<&str> = r["columns"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        let col = |name: &str| columns.iter().position(|c| *c == name).unwrap();
+        let (host_c, x_c, y_c, rot_c, tag_c) = (col("Host"), col("Position X"), col("Position Y"), col("Rotation"), col("PARTNO"));
+
+        let by_host =
+            |rows: &[Value], host: Handle| -> Value { rows.iter().find(|r| r[host_c].as_str() == Some(&host.hex())).cloned().expect("row for host") };
+        let row1 = by_host(rows, top1);
+        assert_eq!(row1[x_c].as_f64().unwrap(), 11.0);
+        assert_eq!(row1[y_c].as_f64().unwrap(), 22.0);
+        assert_eq!(row1[rot_c].as_f64().unwrap(), 0.0);
+        assert_eq!(row1[tag_c], json!("X1"));
+
+        let row2 = by_host(rows, top2);
+        assert!((row2[x_c].as_f64().unwrap() - 98.0).abs() < 1e-9);
+        assert!((row2[y_c].as_f64().unwrap() - 201.0).abs() < 1e-9);
+        assert!((row2[rot_c].as_f64().unwrap() - 90.0).abs() < 1e-9);
+
+        // Each occurrence's own handle is a chain, not the shared definition entity's handle, so
+        // the two placements don't collide.
+        let handle1 = row1[col("Handle")].as_str().unwrap().to_string();
+        let handle2 = row2[col("Handle")].as_str().unwrap().to_string();
+        assert_ne!(handle1, handle2);
+        assert!(handle1.starts_with(&format!("{}/", top1.hex())));
+        assert!(handle2.starts_with(&format!("{}/", top2.hex())));
+
+        // The combined (default) view still folds nested occurrences into the per-block count.
+        let combined = s.execute("dataextraction", &json!({"blocks": "INNER"})).unwrap();
+        let n = combined["rows"].as_array().unwrap().iter().find(|r| r[1] == json!("INNER")).unwrap()[0].as_u64().unwrap();
+        assert_eq!(n, 2);
+    }
+
+    /// Two nesting levels deep, each with its own attribute, both reachable in one extraction.
+    #[test]
+    fn two_levels_of_nesting_each_with_its_own_attribute() {
+        let mut s = Session::new();
+        s.execute("attdef", &json!({"tag": "serial", "prompt": "Serial", "default": "", "at": [0, 0], "height": 0.2})).unwrap();
+        let leaf_def = s.doc().unwrap().model.last().unwrap().handle;
+        s.execute("block", &json!({"name": "LEAF", "base": [0, 0], "handles": [leaf_def.hex()], "keep": "delete"})).unwrap();
+        let leaf_ref = h(&s.execute("insert", &json!({"name": "LEAF", "at": [0.5, 0.5], "attribs": {"SERIAL": "S1"}})).unwrap());
+        s.execute("block", &json!({"name": "MID", "base": [0, 0], "handles": [leaf_ref.hex()], "keep": "delete"})).unwrap();
+        let mid_ref = h(&s.execute("insert", &json!({"name": "MID", "at": [1, 1]})).unwrap());
+        s.execute("block", &json!({"name": "OUTER2", "base": [0, 0], "handles": [mid_ref.hex()], "keep": "delete"})).unwrap();
+        let top = h(&s.execute("insert", &json!({"name": "OUTER2", "at": [10, 10]})).unwrap());
+
+        let r = s.execute("dataextraction", &json!({"blocks": "LEAF,MID", "combine": false})).unwrap();
+        let rows = r["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "MID and LEAF each found once: {rows:?}");
+
+        let columns: Vec<&str> = r["columns"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        let col = |name: &str| columns.iter().position(|c| *c == name).unwrap();
+        let name_c = col("Name");
+        let host_c = col("Host");
+        let x_c = col("Position X");
+        let y_c = col("Position Y");
+        let serial_c = col("SERIAL");
+
+        let leaf_row = rows.iter().find(|r| r[name_c] == json!("LEAF")).expect("LEAF row present");
+        assert_eq!(leaf_row[host_c].as_str(), Some(top.hex().as_str()));
+        assert_eq!(leaf_row[serial_c], json!("S1"));
+        // World position: top (10,10) + mid-insert offset (1,1) + leaf-insert offset (0.5,0.5).
+        assert!((leaf_row[x_c].as_f64().unwrap() - 11.5).abs() < 1e-9);
+        assert!((leaf_row[y_c].as_f64().unwrap() - 11.5).abs() < 1e-9);
+
+        let mid_row = rows.iter().find(|r| r[name_c] == json!("MID")).expect("MID row present");
+        assert_eq!(mid_row[host_c].as_str(), Some(top.hex().as_str()));
+    }
+
+    /// A block that (directly or through a chain) references itself must not recurse unbounded:
+    /// the nested search stops at `MAX_BLOCK_DEPTH` and reports `nestedTruncated`, never panics.
+    #[test]
+    fn hostile_cyclic_block_reference_is_bounded_not_panicking() {
+        let mut s = Session::new();
+        {
+            let d = s.doc_mut().unwrap();
+            let inner_h = d.new_handle();
+            let inner = Entity::new(
+                inner_h,
+                EntityKind::Insert(Insert {
+                    block: "CYCLE".into(),
+                    insert: cadcraft_geom::Vec3::new(1.0, 0.0, 0.0),
+                    scale: cadcraft_geom::Vec3::new(1.0, 1.0, 1.0),
+                    rotation: 0.0,
+                    attribs: Vec::new(),
+                    cols: 1,
+                    rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    clip: None,
+                }),
+            );
+            let mut store = cadcraft_doc::EntityStore::new();
+            store.push(inner);
+            let block = cadcraft_doc::Block {
+                name: "CYCLE".into(),
+                annotative: false,
+                base: cadcraft_geom::Vec3::new(0.0, 0.0, 0.0),
+                entities: store,
+                description: String::new(),
+                xref_overlay: false,
+                xref_status: Default::default(),
+                anonymous: false,
+                xref_path: None,
+                explodable: true,
+                units: 0,
+                array: None,
+            };
+            d.blocks.insert("CYCLE".into(), std::sync::Arc::new(block));
+            let top = Entity::new(
+                d.new_handle(),
+                EntityKind::Insert(Insert {
+                    block: "CYCLE".into(),
+                    insert: cadcraft_geom::Vec3::new(0.0, 0.0, 0.0),
+                    scale: cadcraft_geom::Vec3::new(1.0, 1.0, 1.0),
+                    rotation: 0.0,
+                    attribs: Vec::new(),
+                    cols: 1,
+                    rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    clip: None,
+                }),
+            );
+            d.model.push(top);
+        }
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute("dataextraction", &json!({"blocks": "CYCLE", "combine": false}))));
+        assert!(result.is_ok(), "a cyclic block reference must not panic");
+        let r = result.unwrap().expect("a cyclic reference is reported, not refused");
+        let rows = r["rows"].as_array().unwrap();
+        assert!(rows.len() <= cadcraft_doc::MAX_BLOCK_DEPTH + 1, "nesting is bounded: {} rows", rows.len());
+        assert_eq!(r["nestedTruncated"], json!(true));
+    }
+
+    fn h(r: &Value) -> Handle {
+        Handle::parse_hex(r["handle"].as_str().expect("handle")).expect("valid handle")
     }
 }

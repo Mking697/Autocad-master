@@ -54,8 +54,8 @@ fn uncombined_rows_list_each_reference() {
     let mut s = drawing();
     let pump = s.doc().unwrap().model.iter().find(|e| matches!(&e.kind, EntityKind::Insert(i) if i.block == "PUMP")).unwrap().handle;
     let r = s.execute("dataextraction", &json!({"combine": false, "handles": [pump.hex()]})).unwrap();
-    assert_eq!(r["columns"], json!(["Name", "Handle", "Layer", "Position X", "Position Y", "Rotation", "PART"]));
-    assert_eq!(r["rows"], json!([["PUMP", pump.hex(), "0", 30.0, 5.0, 90.0, "P-9"]]));
+    assert_eq!(r["columns"], json!(["Name", "Handle", "Host", "Layer", "Position X", "Position Y", "Rotation", "PART"]));
+    assert_eq!(r["rows"], json!([["PUMP", pump.hex(), "", "0", 30.0, 5.0, 90.0, "P-9"]]));
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn eattext_at_the_command_line_writes_a_file() {
     }
     assert!(s.running.is_none());
     let text = std::fs::read_to_string(&csv).unwrap();
-    assert!(text.starts_with("Name,Handle,Layer,Position X,Position Y,Rotation,PART,QTY\r\nVALVE,"), "{text}");
+    assert!(text.starts_with("Name,Handle,Host,Layer,Position X,Position Y,Rotation,PART,QTY\r\nVALVE,"), "{text}");
     assert_eq!(text.lines().count(), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
