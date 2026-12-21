@@ -122,11 +122,12 @@ fn file_definition_is_drawn_instead_of_the_librarys() {
     assert!(prims(vec![]) > 100);
 }
 
-/// Every one of this session's 13 new library patterns (gaps F13): a hatch that names the
-/// library pattern with no file-stored lines of its own saves the library's own definition
-/// (group 78 line-family count), and reads back with that same count — the same guarantee
-/// `library_named_patterns_keep_the_files_definition` proves for ANSI31, extended to every new
-/// name so each one is proved to survive a real DXF write/read, not just exist in memory.
+/// Every one of the 13 patterns from the 2026-12-19 growth session plus the 15 from this
+/// session (gaps F13): a hatch that names the library pattern with no file-stored lines of its
+/// own saves the library's own definition (group 78 line-family count), and reads back with
+/// that same count — the same guarantee `library_named_patterns_keep_the_files_definition`
+/// proves for ANSI31, extended to every new name so each one is proved to survive a real DXF
+/// write/read, not just exist in memory.
 #[test]
 fn every_new_pattern_round_trips_through_dxf() {
     for name in [
@@ -143,6 +144,21 @@ fn every_new_pattern_round_trips_through_dxf() {
         "CORRUGATED",
         "PEGBOARD",
         "GABION",
+        "RIVET",
+        "TILE3",
+        "ASPHALT",
+        "FENCE",
+        "QUILT",
+        "NETTING",
+        "SHEETMETAL",
+        "PARQUET2",
+        "MARBLEVEIN",
+        "STUCCO",
+        "RATTAN",
+        "FELT",
+        "CERAMIC",
+        "WAINSCOT",
+        "TRACKS",
     ] {
         let lib = cadcraft_doc::library::pattern(name).unwrap_or_else(|| panic!("{name} missing from the library"));
         let text = save(hatch(name, 1.0, 0.0, Vec2::ZERO, vec![]));

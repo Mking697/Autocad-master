@@ -1129,7 +1129,26 @@ fn pattern_library_grew_well_beyond_the_original_23() {
     ] {
         assert!(names.contains(&new), "missing new pattern {new}");
     }
-    assert!(names.len() >= 92, "expected the library to grow meaningfully past 79 patterns: {} ({names:?})", names.len());
+    for new in [
+        "RIVET",
+        "TILE3",
+        "ASPHALT",
+        "FENCE",
+        "QUILT",
+        "NETTING",
+        "SHEETMETAL",
+        "PARQUET2",
+        "MARBLEVEIN",
+        "STUCCO",
+        "RATTAN",
+        "FELT",
+        "CERAMIC",
+        "WAINSCOT",
+        "TRACKS",
+    ] {
+        assert!(names.contains(&new), "missing new pattern {new}");
+    }
+    assert!(names.len() >= 107, "expected the library to grow meaningfully past 92 patterns: {} ({names:?})", names.len());
 }
 
 /// Every pattern in the library renders (produces finite geometry, never panics) on ordinary,
