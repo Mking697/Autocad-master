@@ -66,6 +66,7 @@ mod table_formula_field;
 mod tables_objects_roundtrip;
 mod text_left_justify;
 mod tolerance_roundtrip;
+mod u10_batch2_header;
 mod user_lin_pat_roundtrip;
 mod view_tables_roundtrip;
 mod viewport_clip_roundtrip;

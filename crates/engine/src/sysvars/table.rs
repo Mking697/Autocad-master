@@ -51,11 +51,17 @@ const HEADER: &[(&str, Kind, Def)] = &[
     ("ARRAYASSOCIATIVITY", Kind::Choice(&[0, 1]), Def::Int(1)),
     // ATTDISP's own variable: 0 none, 1 (default) visible attributes, 2 every attribute.
     ("ATTMODE", Kind::Choice(&[0, 1, 2]), Def::Int(1)),
+    // UNITS' own angle-format choice: 0 decimal degrees, 1 DMS, 2 grads, 3 radians, 4 surveyor's.
+    ("AUNITS", Kind::Choice(&[0, 1, 2, 3, 4]), Def::Int(0)),
+    // UNITS' own angle precision (decimal places), 0-8.
+    ("AUPREC", Kind::Int(0, 8), Def::Int(0)),
     // Legacy screen-blip marker toggle; harmless either way in CADCraft but kept for script compatibility.
     ("BLIPMODE", Kind::Choice(&[0, 1]), Def::Int(0)),
     ("CENTEREXE", Kind::Real { min: 0.0, strict: false }, Def::Units(0.12, 3.5)),
     // New objects' lineweight: ByLayer (-1, default), ByBlock (-2), Default (-3), or a standard value.
     ("CELWEIGHT", Kind::Choice(&CELWEIGHTS), Def::Int(-1)),
+    // New objects' linetype scale factor (ltscale in Common), applied when CELTSCALE isn't 1.
+    ("CELTSCALE", Kind::Real { min: 0.0, strict: true }, Def::Real(1.0)),
     ("CHAMFERA", Kind::Real { min: 0.0, strict: false }, Def::Real(0.0)),
     ("CHAMFERB", Kind::Real { min: 0.0, strict: false }, Def::Real(0.0)),
     ("CHAMFERC", Kind::Real { min: 0.0, strict: false }, Def::Real(0.0)),
@@ -101,8 +107,16 @@ const HEADER: &[(&str, Kind, Def)] = &[
     // HATCH's SEparate option default (one hatch per picked point/object instead of one for all).
     ("HPSEPARATE", Kind::Choice(&[0, 1]), Def::Int(0)),
     ("INSNAME", Kind::Name, Def::Str("")),
+    // UNITS' own drawing-units code (0 unitless .. 24), used when inserting blocks/images/xrefs.
+    ("INSUNITS", Kind::Int(0, 24), Def::Int(1)),
     ("ISOLINES", Kind::Int(0, 2047), Def::Int(4)),
     ("LWDEFAULT", Kind::Choice(&LINEWEIGHTS), Def::Int(25)),
+    // UNITS' own linear-units format: 1 scientific, 2 (default) decimal, 3 engineering, 4 architectural, 5 fractional.
+    ("LUNITS", Kind::Int(1, 5), Def::Int(2)),
+    // UNITS' own linear precision (decimal places or denominator power), 0-8.
+    ("LUPREC", Kind::Int(0, 8), Def::Int(4)),
+    // LTSCALE's own global linetype scale factor, applied to every object's dashes.
+    ("LTSCALE", Kind::Real { min: 0.0, strict: true }, Def::Real(1.0)),
     // Mirrored text keeps reading left to right (0, default) instead of flipping (1).
     ("MIRRTEXT", Kind::Choice(&[0, 1]), Def::Int(0)),
     // Negative: Through (OFFSET picks a point).
@@ -116,12 +130,19 @@ const HEADER: &[(&str, Kind, Def)] = &[
     // ELLIPSE's own default representation: 0 true ellipse, 1 a fitted polyline.
     ("PELLIPSE", Kind::Choice(&[0, 1]), Def::Int(0)),
     ("POLYSIDES", Kind::Int(3, 1024), Def::Int(4)),
+    // Model-space linetype scaling seen through a layout viewport: 1 (default) keeps paper-space
+    // dash lengths at any viewport zoom, 0 scales dashes with the viewport like any other geometry.
+    ("PSLTSCALE", Kind::Choice(&[0, 1]), Def::Int(1)),
     ("PROJMODE", Kind::Choice(&[0, 1, 2]), Def::Int(1)),
     // Text drawn as filled glyphs (0) or as outline boxes for speed (1).
     ("QTEXTMODE", Kind::Choice(&[0, 1]), Def::Int(0)),
     ("REVCLOUDARCLEN", Kind::Real { min: 0.0, strict: true }, Def::Units(0.5, 15.0)),
     // Legacy SKETCH line-vs-polyline output toggle.
     ("SKPOLY", Kind::Choice(&[0, 1]), Def::Int(0)),
+    // Snap/grid rotation (SNAP command, Rotate option; also read by the renderer's grid and by
+    // polar/ortho tracking in `snap::grid_frame`). Stored directly in degrees, unlike ANGBASE/
+    // HPANG/CHAMFERD which are held in radians, so this is a plain real, not `Kind::Angle`.
+    ("SNAPANG", Kind::AnyReal, Def::Real(0.0)),
     ("SPLINESEGS", Kind::Int(-32768, 32767), Def::Int(8)),
     ("SPLKNOTS", Kind::Choice(&[0, 1, 2]), Def::Int(0)),
     // Spline curve fit type for 2D polylines' SPLINE option: 5 quadratic, 6 (default) cubic B-spline.
@@ -134,6 +155,8 @@ const HEADER: &[(&str, Kind, Def)] = &[
     ("SURFU", Kind::Int(2, 200), Def::Int(6)),
     ("SURFV", Kind::Int(2, 200), Def::Int(6)),
     ("TEXTFILL", Kind::Choice(&[0, 1]), Def::Int(1)),
+    // New text's default height (TEXT/DTEXT/MTEXT etc. fall back to this when the style is height 0).
+    ("TEXTSIZE", Kind::Real { min: 0.0, strict: true }, Def::Units(0.2, 2.5)),
     // The extrusion thickness new 2D entities (lines, arcs, circles, points, polylines) get.
     ("THICKNESS", Kind::AnyReal, Def::Real(0.0)),
     ("TRIMEXTENDMODE", Kind::Choice(&[0, 1]), Def::Int(1)),
@@ -450,6 +473,91 @@ mod tests {
         assert_eq!(get(&s, "FACETRES"), Some(json!(0.5)));
         s.execute("setvar", &json!({"name": "FACETRES", "value": 2.0})).unwrap();
         assert_eq!(s.doc().unwrap().header.f64("FACETRES", 0.5), 2.0);
+    }
+
+    #[test]
+    fn u10_batch2_units_and_scale_variables_roundtrip() {
+        let mut s = Session::new();
+        // UNITS' own fields: real header state the `units` command already clamps the same way.
+        assert_eq!(get(&s, "LUNITS"), Some(json!(2)));
+        s.execute("setvar", &json!({"name": "LUNITS", "value": 4})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("LUNITS", 2), 4);
+
+        assert_eq!(get(&s, "LUPREC"), Some(json!(4)));
+        s.execute("setvar", &json!({"name": "LUPREC", "value": 6})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("LUPREC", 4), 6);
+
+        assert_eq!(get(&s, "AUNITS"), Some(json!(0)));
+        s.execute("setvar", &json!({"name": "AUNITS", "value": 3})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("AUNITS", 0), 3);
+
+        assert_eq!(get(&s, "AUPREC"), Some(json!(0)));
+        s.execute("setvar", &json!({"name": "AUPREC", "value": 2})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("AUPREC", 0), 2);
+
+        assert_eq!(get(&s, "INSUNITS"), Some(json!(1)));
+        s.execute("setvar", &json!({"name": "INSUNITS", "value": 4})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("INSUNITS", 1), 4);
+
+        // LTSCALE/CELTSCALE/TEXTSIZE: strictly-positive reals already used by LTSCALE, new
+        // entities (`current_common`) and text creation respectively.
+        assert_eq!(get(&s, "LTSCALE"), Some(json!(1.0)));
+        s.execute("setvar", &json!({"name": "LTSCALE", "value": 2.5})).unwrap();
+        assert_eq!(s.doc().unwrap().header.f64("LTSCALE", 1.0), 2.5);
+
+        assert_eq!(get(&s, "CELTSCALE"), Some(json!(1.0)));
+        s.execute("setvar", &json!({"name": "CELTSCALE", "value": 0.5})).unwrap();
+        assert_eq!(s.doc().unwrap().header.f64("CELTSCALE", 1.0), 0.5);
+
+        assert_eq!(get(&s, "TEXTSIZE"), Some(json!(0.2)));
+        s.execute("setvar", &json!({"name": "TEXTSIZE", "value": 3.25})).unwrap();
+        assert_eq!(s.doc().unwrap().header.f64("TEXTSIZE", 0.2), 3.25);
+
+        // PSLTSCALE: a real render-time toggle (model-space dash scale seen through a viewport).
+        assert_eq!(get(&s, "PSLTSCALE"), Some(json!(1)));
+        s.execute("setvar", &json!({"name": "PSLTSCALE", "value": 0})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("PSLTSCALE", 1), 0);
+    }
+
+    #[test]
+    fn u10_batch2_snapang_roundtrips_in_degrees() {
+        let mut s = Session::new();
+        // SNAPANG is stored directly in degrees in the header (unlike ANGBASE/HPANG, which are
+        // radians), matching `snap::grid_frame`'s own `.to_radians()` conversion at the read site.
+        assert_eq!(get(&s, "SNAPANG"), Some(json!(0.0)));
+        s.execute("setvar", &json!({"name": "SNAPANG", "value": 45.0})).unwrap();
+        assert_eq!(s.doc().unwrap().header.f64("SNAPANG", 0.0), 45.0);
+        assert_eq!(get(&s, "SNAPANG"), Some(json!(45.0)));
+    }
+
+    #[test]
+    fn u10_batch2_hostile_values_never_panic() {
+        let mut s = Session::new();
+        for (name, bad) in [
+            ("LUNITS", json!(0)),
+            ("LUNITS", json!(6)),
+            ("LUNITS", json!("x")),
+            ("LUPREC", json!(-1)),
+            ("LUPREC", json!(9)),
+            ("AUNITS", json!(5)),
+            ("AUPREC", json!(9)),
+            ("INSUNITS", json!(-1)),
+            ("INSUNITS", json!(25)),
+            ("LTSCALE", json!(0.0)),
+            ("LTSCALE", json!(-1.0)),
+            ("LTSCALE", json!("not-a-number")),
+            ("CELTSCALE", json!(0.0)),
+            ("TEXTSIZE", json!(0.0)),
+            ("TEXTSIZE", json!(null)),
+            ("PSLTSCALE", json!(2)),
+            ("SNAPANG", json!("not-a-number")),
+        ] {
+            assert!(s.execute("setvar", &json!({"name": name, "value": bad})).is_err(), "{name} should reject {bad}");
+        }
+        // Huge but finite / non-finite values must not panic either way.
+        let _ = s.execute("setvar", &json!({"name": "LTSCALE", "value": 1e300}));
+        let _ = s.execute("setvar", &json!({"name": "TEXTSIZE", "value": f64::NAN}));
+        let _ = s.execute("setvar", &json!({"name": "SNAPANG", "value": f64::INFINITY}));
     }
 
     #[test]
