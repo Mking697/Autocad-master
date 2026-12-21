@@ -206,6 +206,17 @@ impl Formatted {
         self.push_char(ch, fmt);
     }
 
+    /// The original code of character `c` if it's an atom placeholder, else `None`.
+    ///
+    /// `c`'s code point minus [`ATOM_BASE`] indexes [`Formatted::atoms`]: the exact original
+    /// code (e.g. a stacked fraction's `"\S1/2;"`) that `to_contents` writes back verbatim. A
+    /// caller that understands a particular opaque code (stacked fractions, currently) can draw
+    /// a real preview of it instead of leaving the placeholder visible.
+    pub fn atom_code(&self, c: char) -> Option<&str> {
+        let n = usize::try_from(u32::from(c).checked_sub(ATOM_BASE)?).ok()?;
+        self.atoms.get(n).map(String::as_str)
+    }
+
     /// The text as the editor shows it.
     pub fn text(&self) -> &str {
         &self.text
@@ -529,6 +540,17 @@ mod tests {
         assert_eq!(f.to_contents(), "{\\fArial|b1|i0;hello} big\\Pworld");
         f.toggle(0..5, Flag::Bold);
         assert_eq!(f.to_contents(), "hello big\\Pworld");
+    }
+
+    /// A stacked fraction's atom code round-trips through `atom_code`, and other characters
+    /// (and an atom index past what this text recorded) are not mistaken for one.
+    #[test]
+    fn atom_code_recovers_the_original_stack_code() {
+        let f = Formatted::from_contents("x \\S1/2; y");
+        let atom = f.text().chars().find(|c| u32::from(*c) >= ATOM_BASE).expect("one atom char");
+        assert_eq!(f.atom_code(atom), Some("\\S1/2;"));
+        assert_eq!(f.atom_code('x'), None, "plain text is never an atom");
+        assert_eq!(f.atom_code(char::from_u32(ATOM_BASE + 999).unwrap_or('x')), None, "no atom that far");
     }
 
     #[test]

@@ -23,7 +23,10 @@ pub mod ttf;
 use cadcraft_geom::{Bounds2, Vec2};
 
 pub use mtext::para::{DEFAULT_TAB, ListStyle, MTextColumnSpec, ParaAlign, ParaProps, Paragraphs, TabKind, list_contents};
-pub use mtext::{MTextColor, MTextLayout, MTextParams, MTextPiece, layout_mtext, layout_mtext_with, plain_mtext};
+pub use mtext::{
+    MTextColor, MTextLayout, MTextParams, MTextPiece, layout_mtext, layout_mtext_with, parse_stack_code, plain_mtext, shape_stack_unit,
+    stack_width_unit,
+};
 
 mod craft_fonts;
 pub use craft_fonts::{CRAFT_FONTS, CraftFont};
