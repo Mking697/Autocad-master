@@ -1,17 +1,18 @@
 //! Boundary merge for UNION/SUBTRACT/INTERSECT when two regions' boundaries touch (share
-//! vertices or whole edges) or properly cross each other.
+//! vertices or whole edges), properly cross each other, or overlap collinearly for part of
+//! their length.
 //!
 //! The regions are already tessellated to straight edges. [`split_crossings`] turns every
 //! transversal crossing between an edge of one region and an edge of the other into a shared
-//! vertex (a Weiler-Atherton style boundary split), so the graph this module builds afterwards
-//! only ever has to deal with edges that meet exactly at an endpoint: each unique edge is
-//! sampled just off both sides to see which side (if any) the operator's result covers, kept —
-//! oriented with the result on its left — when the two sides differ, and the kept edges are
-//! traced into closed loops the same way a planar graph's faces are traced (always the
-//! sharpest clockwise turn). A partial collinear overlap (two boundaries running along the same
-//! line for part of their length without matching endpoint-for-endpoint) is not handled by
-//! either function; the caller checks for that first and reports "not available yet" instead of
-//! calling this module.
+//! vertex (a Weiler-Atherton style boundary split), *and* turns every partial collinear overlap
+//! (two boundaries running along the same line for part of their length without matching
+//! endpoint-for-endpoint) into a shared sub-segment by splitting each edge at the points where
+//! the other boundary's endpoints land strictly inside it. Either way, the graph this module
+//! builds afterwards only ever has to deal with edges that meet exactly at an endpoint: each
+//! unique edge is sampled just off both sides to see which side (if any) the operator's result
+//! covers, kept — oriented with the result on its left — when the two sides differ, and the
+//! kept edges are traced into closed loops the same way a planar graph's faces are traced
+//! (always the sharpest clockwise turn).
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,38 +29,14 @@ const MAX_EDGES: usize = 200_000;
 /// Most loops traced out of one merge (hostile input: pathological touching configurations).
 const MAX_TRACE_LOOPS: usize = 10_000;
 
-/// Whether `a` and `b`'s edges include a collinear overlap that doesn't match endpoint-for-
-/// endpoint (two boundaries running along the same line for part of their length). This is the
-/// only case [`split_crossings`]/[`merge`] can't turn into a traceable graph; a proper crossing
-/// is handled by [`split_crossings`] instead of being rejected here.
-pub fn has_unsupported_overlap(a: &[Vec<Vec2>], b: &[Vec<Vec2>], tol: f64) -> bool {
-    let edges = |ls: &[Vec<Vec2>]| -> Vec<Line> {
-        ls.iter().flat_map(|l| (0..l.len()).filter_map(move |i| Some(Line::new(*l.get(i)?, *l.get((i + 1) % l.len())?)))).collect()
-    };
-    let (ea, eb) = (edges(a), edges(b));
-    for x in &ea {
-        if x.len() < tol {
-            continue;
-        }
-        for y in &eb {
-            if y.len() < tol {
-                continue;
-            }
-            if collinear_partial_overlap(x, y, tol) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Splits every edge of `a` and `b` at points where an edge of one properly crosses an edge of
 /// the other (an intersection strictly inside both segments, more than `tol` from every
-/// endpoint), so every crossing becomes a shared vertex the graph trace in [`merge`] can route
-/// through, like a Weiler-Atherton boundary split. Collinear partial overlaps are left alone
-/// (still unsupported, see [`has_unsupported_overlap`]); a loop with no crossings against the
-/// other side comes back unchanged. Returns `None` on hostile input (too many intersections to
-/// bound the work).
+/// endpoint), *and* at the points where an edge of one overlaps an edge of the other
+/// collinearly for only part of its length (the other edge's endpoint lands strictly inside
+/// it), so every crossing or partial overlap becomes a shared vertex/sub-segment the graph
+/// trace in [`merge`] can route through, like a Weiler-Atherton boundary split. A loop with no
+/// crossings or overlaps against the other side comes back unchanged. Returns `None` on
+/// hostile input (too many intersections to bound the work).
 pub fn split_crossings(a: &[Vec<Vec2>], b: &[Vec<Vec2>], tol: f64) -> Option<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
     let edges = |ls: &[Vec<Vec2>]| -> Vec<Line> {
         ls.iter().flat_map(|l| (0..l.len()).filter_map(move |i| Some(Line::new(*l.get(i)?, *l.get((i + 1) % l.len())?)))).collect()
@@ -81,23 +58,46 @@ pub fn split_crossings(a: &[Vec<Vec2>], b: &[Vec<Vec2>], tol: f64) -> Option<(Ve
                         continue;
                     }
                     let mut ts: Vec<f64> = Vec::new();
+                    let dir = (p1 - p0) / len;
                     for y in other {
                         if y.len() < tol {
                             continue;
                         }
-                        let Some((pt, t, u)) = line_line_infinite(p0, p1, y.a, y.b) else { continue };
-                        let eps = (tol / len).min(0.49);
-                        if !(eps..=1.0 - eps).contains(&t) || !(0.0..=1.0).contains(&u) {
+                        if let Some((pt, t, u)) = line_line_infinite(p0, p1, y.a, y.b) {
+                            let eps = (tol / len).min(0.49);
+                            if !(eps..=1.0 - eps).contains(&t) || !(0.0..=1.0).contains(&u) {
+                                continue;
+                            }
+                            if pt.dist(p0) <= tol || pt.dist(p1) <= tol || pt.dist(y.a) <= tol || pt.dist(y.b) <= tol {
+                                continue; // already a shared endpoint; nothing to split
+                            }
+                            *total += 1;
+                            if *total > MAX_SPLITS {
+                                return None;
+                            }
+                            ts.push(t);
                             continue;
                         }
-                        if pt.dist(p0) <= tol || pt.dist(p1) <= tol || pt.dist(y.a) <= tol || pt.dist(y.b) <= tol {
-                            continue; // already a shared endpoint; nothing to split
+                        // Parallel (or near-parallel) with this edge: when the two are also
+                        // collinear and `y` overlaps part of this edge's length without
+                        // matching endpoint-for-endpoint, split this edge wherever one of `y`'s
+                        // endpoints lands strictly inside it, so the overlapping run ends up
+                        // bounded by matching vertices on both boundaries.
+                        if (y.a - p0).cross(dir).abs() > tol || (y.b - p0).cross(dir).abs() > tol {
+                            continue; // not collinear with this edge
                         }
-                        *total += 1;
-                        if *total > MAX_SPLITS {
-                            return None;
+                        let eps = (tol / len).min(0.49);
+                        for q in [y.a, y.b] {
+                            let t = (q - p0).dot(dir) / len;
+                            if !(eps..=1.0 - eps).contains(&t) {
+                                continue;
+                            }
+                            *total += 1;
+                            if *total > MAX_SPLITS {
+                                return None;
+                            }
+                            ts.push(t);
                         }
-                        ts.push(t);
                     }
                     ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
                     let mut last = 0.0;
@@ -116,30 +116,6 @@ pub fn split_crossings(a: &[Vec<Vec2>], b: &[Vec<Vec2>], tol: f64) -> Option<(Ve
     let sa = split_one(a, &other_edges_a, &mut total)?;
     let sb = split_one(b, &other_edges_b, &mut total)?;
     Some((sa, sb))
-}
-
-/// Whether `x` and `y` are collinear and overlap over more than a point without matching
-/// endpoint-for-endpoint (that case is a shared edge, which the merge handles directly).
-fn collinear_partial_overlap(x: &Line, y: &Line, tol: f64) -> bool {
-    let dir = (x.b - x.a).normalized();
-    if dir == Vec2::ZERO {
-        return false;
-    }
-    let perp = |p: Vec2| (p - x.a).cross(dir).abs();
-    if perp(y.a) > tol || perp(y.b) > tol {
-        return false; // not collinear with x
-    }
-    let same_pair = (x.a.near(y.a, tol) && x.b.near(y.b, tol)) || (x.a.near(y.b, tol) && x.b.near(y.a, tol));
-    if same_pair {
-        return false; // exact shared edge
-    }
-    let t = |p: Vec2| (p - x.a).dot(dir);
-    let (tx0, tx1) = (0.0_f64, x.len());
-    let (mut ty0, mut ty1) = (t(y.a), t(y.b));
-    if ty0 > ty1 {
-        std::mem::swap(&mut ty0, &mut ty1);
-    }
-    (tx1.min(ty1) - tx0.max(ty0)) > tol
 }
 
 fn qkey(p: Vec2, origin: Vec2, q: f64) -> (i64, i64) {
