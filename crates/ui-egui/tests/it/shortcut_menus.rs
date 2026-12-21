@@ -159,6 +159,49 @@ fn layer_and_properties_palette_menus() {
     }
 }
 
+/// The External References palette's background menu (closes part of #U7): Attach DWG... always
+/// offered, Reload All References only enabled once an xref is attached, and Hide Palette.
+#[test]
+fn xref_palette_background_menu() {
+    let mut app = app();
+    let g = sm::xref_entries(&app);
+    assert!(find(&g, "Attach DWG...").is_some_and(|(_, e)| e), "attaching never needs an existing xref");
+    assert!(find(&g, "Reload All References").is_some_and(|(_, e)| !e), "nothing to reload yet");
+    assert!(find(&g, "Hide Palette").is_some_and(|(_, e)| e));
+
+    cadcraft_engine::cmd::file::set_io(cadcraft_engine::cmd::file::IoHooks {
+        read: |_, _| Ok(cadcraft_engine::doc::Drawing::new_metric()),
+        write: |_, _| Err("no writer in this test".into()),
+        plot: None,
+    });
+    let path = {
+        let dir = std::env::temp_dir().join(format!("cadcraft-xref-entries-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("site.dxf");
+        std::fs::write(&p, "site").unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    app.run("xattach", json!({ "path": path })).unwrap();
+    app.run("-xref", json!({ "option": "unload", "names": "*" })).unwrap();
+    assert_eq!(app.session.doc().unwrap().block("site").unwrap().xref_status, cadcraft_engine::doc::XrefStatus::Unloaded);
+    let g = sm::xref_entries(&app);
+    let (id, enabled) = find(&g, "Reload All References").unwrap();
+    assert!(enabled, "an attached xref can be reloaded");
+    sm::choose(&mut app, &egui::Context::default(), &id);
+    assert_eq!(
+        app.session.doc().unwrap().block("site").unwrap().xref_status,
+        cadcraft_engine::doc::XrefStatus::Loaded,
+        "the background menu's Reload All actually ran -XREF reload * and reloaded it"
+    );
+
+    // XR (null params, as typed) opens the palette, the same path a user's right-click takes.
+    app.start("xref");
+    assert!(app.ui.docking.layout.contains(&cadcraft_ui_egui::docking::Panel::ExternalRefs));
+    let g = sm::xref_entries(&app);
+    choose(&mut app, &g, "Hide Palette");
+    assert!(!app.ui.docking.layout.contains(&cadcraft_ui_egui::docking::Panel::ExternalRefs), "Hide Palette actually closed the dock");
+}
+
 #[test]
 fn every_id_is_a_command() {
     let mut app = app();
@@ -170,6 +213,7 @@ fn every_id_is_a_command() {
     all.extend(flatten(&sm::layout_tab_entries(&app, "Layout1")));
     all.extend(flatten(&sm::layer_entries(&app, "0")));
     all.extend(flatten(&sm::properties_entries(&app)));
+    all.extend(flatten(&sm::xref_entries(&app)));
     for (label, id, _) in &all {
         let command = id.strip_prefix("run:").and_then(|r| r.split_once(':')).map_or(id.as_str(), |(c, _)| c);
         let special = ["drawing:", "layout:", "cmdline:"].iter().any(|p| id.starts_with(p));

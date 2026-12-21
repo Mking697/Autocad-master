@@ -164,6 +164,22 @@ pub fn properties_entries(app: &CadApp) -> Vec<Vec<Entry>> {
     groups
 }
 
+/// The External References palette's background menu: Attach DWG... (the same XATTACH the
+/// palette's own toolbar button starts), Reload All References (enabled only with xrefs to
+/// reload, same as the toolbar's "Reload All" button; `-xref`'s `reload` option with `names: "*"`),
+/// and hiding the palette. Closes part of #U7: the palette previously had no background menu of
+/// its own (only its rows did, via [`crate::xrefs::section`]'s own buttons).
+pub fn xref_entries(app: &CadApp) -> Vec<Vec<Entry>> {
+    let mut groups = Vec::new();
+    push(&mut groups, item(app, "xattach", Some("Attach DWG...")).into_iter().collect());
+    let has_xrefs = app.session.doc().is_ok_and(|d| d.blocks.values().any(|b| b.xref_path.is_some() && !b.name.contains('|')));
+    let reload = run("Reload All References", "-xref", json!({ "option": "reload", "names": "*" }))
+        .map(|e| if let Entry::Item { label, id, shortcut, .. } = e { Entry::Item { label, id, shortcut, enabled: has_xrefs } } else { e });
+    push(&mut groups, reload.into_iter().collect());
+    push(&mut groups, run("Hide Palette", "ui.dock", json!({ "operation": "close", "panel": "externalReferences" })).into_iter().collect());
+    groups
+}
+
 /// Run a chosen item. `ctx` is for the items that copy text to the system clipboard.
 pub fn choose(app: &mut CadApp, ctx: &egui::Context, id: &str) {
     if let Some(rest) = id.strip_prefix("run:") {
@@ -263,8 +279,14 @@ pub fn attach(app: &mut CadApp, resp: &egui::Response, groups: impl FnOnce(&CadA
 }
 
 /// A palette's content with a right-click menu on its background (rows with menus of their own
-/// keep theirs).
+/// keep theirs). The scope fills the whole available area (not just its content's bounding box)
+/// so the menu opens anywhere in the empty space below or around the content, not only on the
+/// content itself.
 pub fn palette(app: &mut CadApp, ui: &mut egui::Ui, content: fn(&mut CadApp, &mut egui::Ui), groups: fn(&CadApp) -> Vec<Vec<Entry>>) {
-    let r = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| content(app, ui));
+    let rect = ui.available_rect_before_wrap();
+    let r = ui.scope_builder(egui::UiBuilder::new().max_rect(rect).sense(egui::Sense::click()), |ui| {
+        content(app, ui);
+        let _ = ui.allocate_space(ui.available_size());
+    });
     attach(app, &r.response, groups);
 }

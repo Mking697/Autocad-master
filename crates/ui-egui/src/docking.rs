@@ -438,7 +438,10 @@ impl DockContent<Panel> for Panels<'_> {
                 });
             }
             Panel::ExternalRefs => {
-                egui::ScrollArea::both().id_salt("dock-xrefs").auto_shrink([false, false]).show(ui, |ui| crate::xrefs::section(app, ui));
+                egui::ScrollArea::both()
+                    .id_salt("dock-xrefs")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| crate::shortcut_menus::palette(app, ui, crate::xrefs::section, crate::shortcut_menus::xref_entries));
             }
         }
     }
