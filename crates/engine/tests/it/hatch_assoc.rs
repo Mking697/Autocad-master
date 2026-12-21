@@ -144,6 +144,80 @@ fn moving_or_copying_the_hatch_alone_ends_the_link() {
     assert!(!hatch(&s, &h).associative);
 }
 
+/// COPY of an associative hatch together with its own boundary (docs/gaps.md F13): the new
+/// hatch copy links to the *new* boundary copy, not the original, so each pair stays
+/// independently associative — moving the new boundary refills the new hatch only, and moving
+/// the original boundary still refills the original hatch only.
+#[test]
+fn copying_a_hatch_with_its_boundary_links_the_copy_to_the_new_boundary() {
+    let mut s = Session::new();
+    let (mut ls, h) = square_of_lines(&mut s);
+    ls.push(h.clone());
+    let n = s.doc().unwrap().model.len();
+    s.execute("copy", &json!({ "handles": ls, "delta": [30, 0] })).unwrap();
+    let new_entities: Vec<_> = s.doc().unwrap().model.iter().skip(n).map(|e| e.handle).collect();
+    let new_h = new_entities.iter().find(|h| matches!(s.doc().unwrap().entity(**h).unwrap().kind, EntityKind::Hatch(_))).unwrap().hex();
+    let new_boundary: Vec<Handle> =
+        new_entities.into_iter().filter(|h| !matches!(s.doc().unwrap().entity(*h).unwrap().kind, EntityKind::Hatch(_))).collect();
+
+    // The copy is still associative, and points at the *new* boundary lines, not the originals.
+    let copied = hatch(&s, &new_h);
+    assert!(copied.associative, "the copy is still associative, linked to its own copied boundary");
+    let mut src: Vec<Handle> = copied.loops[0].sources.clone();
+    src.sort();
+    let mut want = new_boundary.clone();
+    want.sort();
+    assert_eq!(src, want, "the copy's loop must point at the copied boundary lines, not the originals");
+
+    // Moving only the new boundary refills only the new hatch; the original is untouched.
+    let moves: Vec<Value> = new_boundary.iter().map(|h| Value::String(h.hex())).collect();
+    s.execute("move", &json!({ "handles": moves, "delta": [0, 20] })).unwrap();
+    let new_hh = hatch(&s, &new_h);
+    assert!(new_hh.associative, "the new hatch keeps following its own copied boundary");
+    assert!(bounds(&new_hh).min.dist(Vec2::new(30.0, 20.0)) < 1e-6, "{:?}", bounds(&new_hh));
+    let original = hatch(&s, &h);
+    assert!(original.associative, "the original hatch is unaffected by the copy's boundary moving");
+    assert!(bounds(&original).min.dist(Vec2::ZERO) < 1e-6, "{:?}", bounds(&original));
+
+    // Moving only the original boundary (all four lines, so the loop stays closed) still
+    // refills only the original hatch; the new copy must stay put.
+    let orig_boundary: Vec<String> = ls[..ls.len() - 1].to_vec();
+    let moves: Vec<Value> = orig_boundary.iter().map(|h| Value::String(h.clone())).collect();
+    s.execute("move", &json!({ "handles": moves, "delta": [0, -5] })).unwrap();
+    let original = hatch(&s, &h);
+    assert!(original.associative);
+    assert!(bounds(&original).min.dist(Vec2::new(0.0, -5.0)) < 1e-6, "{:?}", bounds(&original));
+    let new_hh = hatch(&s, &new_h);
+    assert!(bounds(&new_hh).min.dist(Vec2::new(30.0, 20.0)) < 1e-6, "the new hatch must stay where it is, {:?}", bounds(&new_hh));
+}
+
+/// A hostile associative hatch whose loop sources no longer resolve to any entity (corrupted
+/// data, or a handle from a different drawing) must not panic when it is copied together with
+/// other objects (#never-crash).
+#[test]
+fn copying_a_hatch_with_dangling_sources_never_panics() {
+    let mut s = Session::new();
+    let r = handle(&s.execute("rectang", &json!({ "p1": [0, 0], "p2": [4, 2] })).unwrap());
+    let sq = vec![PolyVertex::new(Vec2::ZERO), PolyVertex::new(Vec2::new(4.0, 0.0)), PolyVertex::new(Vec2::new(4.0, 2.0))];
+    let k = EntityKind::Hatch(Hatch {
+        pattern: "ANSI31".into(),
+        solid: false,
+        loops: vec![HatchLoop { vertices: sq, outer: true, sources: vec![Handle(u64::MAX), Handle(0)] }],
+        scale: 1.0,
+        angle: 0.0,
+        associative: true,
+        style: 0,
+        elevation: 0.0,
+        gradient: None,
+        origin: Vec2::ZERO,
+        background: None,
+        pattern_lines: Vec::new(),
+        mpolygon: false,
+    });
+    let hh = s.add_entity(k).unwrap().hex();
+    s.execute("copy", &json!({ "handles": [r, hh], "delta": [1, 1] })).ok();
+}
+
 #[test]
 fn non_associative_hatch_keeps_no_sources() {
     let mut s = Session::new();

@@ -1,6 +1,8 @@
 //! Modify commands: ERASE, MOVE, COPY, ROTATE, SCALE, MIRROR, OFFSET, TRIM, EXTEND, FILLET,
 //! CHAMFER, EXPLODE, STRETCH, BREAK, JOIN (arrays: `array`; draw order: `draworder`).
 
+use std::collections::HashMap;
+
 use cadcraft_doc::{Entity, EntityKind, Handle, Prim};
 use cadcraft_geom::{
     Arc, Circle, Line, Mat3, PolyVertex, Polyline, Segment, TAU, Vec2, angle_in_sweep, ccw_sweep, intersect_ext, line_line_infinite, norm_angle,
@@ -132,7 +134,44 @@ pub(crate) fn transform_entities_mapped(s: &mut Session, hs: &[Handle], m: &Mat3
             out.push((*h, *h));
         }
     }
+    if copy {
+        relink_copied_hatches(d, &out);
+    }
     Ok(out)
+}
+
+/// When an associative hatch is duplicated together with the boundary object(s) its loops are
+/// made from (COPY, or ROTATE/SCALE/MIRROR with their own `copy`/`erase: false` modes, all of
+/// which go through [`transform_entities_mapped`]), the new hatch copy should follow the new
+/// boundary copies, not stay linked to the originals (docs/gaps.md F13). `pairs` is every
+/// old-handle→new-handle result of the same duplication, hatches included, so a loop source
+/// that was itself duplicated in this batch is remapped to its own copy; a source that wasn't
+/// selected along with the hatch keeps pointing at the original (today's correct behaviour for
+/// that case).
+fn relink_copied_hatches(d: &mut cadcraft_doc::Drawing, pairs: &[(Handle, Handle)]) {
+    let map: HashMap<Handle, Handle> = pairs.iter().copied().filter(|(old, new)| old != new).collect();
+    if map.is_empty() {
+        return;
+    }
+    for (_, new_h) in pairs {
+        let Some(EntityKind::Hatch(h)) = d.entity(*new_h).map(|e| &e.kind) else { continue };
+        if !h.associative || h.loops.iter().all(|l| l.sources.is_empty()) {
+            continue;
+        }
+        let relinked = h.loops.iter().any(|l| l.sources.iter().any(|s| map.contains_key(s)));
+        if !relinked {
+            continue;
+        }
+        let mut nh = h.clone();
+        for l in &mut nh.loops {
+            for s in &mut l.sources {
+                if let Some(&mapped) = map.get(s) {
+                    *s = mapped;
+                }
+            }
+        }
+        let _ = d.modify_entity(*new_h, |e| e.kind = EntityKind::Hatch(nh));
+    }
 }
 
 /// `hs` with [`layout::viewports::clip_partners`] appended: a clipped viewport and its clip
