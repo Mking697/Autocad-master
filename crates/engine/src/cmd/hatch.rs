@@ -10,6 +10,7 @@ use cadcraft_geom::{Bounds2, PolyVertex, Polyline, Vec2, point_in_polygon};
 use serde_json::{Value, json};
 
 use super::helpers::lwpoly;
+use super::machines::SelectRun;
 use super::*;
 
 use crate::{Accept, EngineError, Input, Interactive, Picker, Prompt, Result, Session, Step};
@@ -40,6 +41,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("mpolygonedit", "Edit Multiple Boundary", run_mpolygonedit)
             .menu(&["Modify", "Object", "Multiple Boundary..."])
             .params("{handles?, pattern?, scale?, angle?, associative?: bool, boundary?: [hex], addPoints?: [[x,y]], addBoundary?: [hex], removeLoops?: [zero-based index], style?, origin? | originMode?} — edits MPOLYGON entities only (refuses plain HATCH objects); reuses HATCHEDIT's boundary add/remove"),
+        CommandSpec::new("superhatch", "Super Hatch...", run_superhatch)
+            .menu(&["Tools", "Express Tools", "Super Hatch..."])
+            .params("{handle: hex (a block or xref reference; required) and/or handles?: [hex], pattern?, scale?, angle?, associative?, separate?, origin? | originMode?, style?} — Express Tools SUPERHATCH: hatches using a block reference's or xref insert's own geometry as the boundary, instead of a picked point. A closed curve among the reference's own entities (a closed polyline, a circle, a full ellipse, a closed spline — the largest one by area, when there is more than one) becomes the boundary; a reference made only of open or disjoint curves falls back to its bounding rectangle, a coarser documented approximation. Image/wipeout-backed SUPERHATCH (tracing a raster image's pixel edges as the boundary) is not implemented: it needs a raster edge-tracing pass, out of scope here")
+            .interactive(|_| Ok(Box::new(SelectRun::single("superhatch", "SUPERHATCH", "Select block reference, external reference, or image to hatch"))))
+            .alias(&["-superhatch"]),
     ]
 }
 
@@ -539,6 +545,88 @@ fn run_mpolygonedit(s: &mut Session, p: &Value) -> Result<Value> {
         o.remove("handle");
     }
     edit::run_hatchedit(s, &p)
+}
+
+/// SUPERHATCH (Express Tools): hatches an area using a block reference's or xref insert's own
+/// outline as the boundary, instead of a picked internal point. Covers only the block/xref case:
+/// a closed curve among the reference's own entities (a closed polyline, circle, full ellipse or
+/// closed spline — the largest by area, when it has more than one) becomes the boundary loop; a
+/// reference made only of open or disjoint curves falls back to its bounding rectangle, a coarser
+/// approximation that is disclosed (`fellBackToBoundingBox` in the result), never passed off as
+/// an exact traced outline. Image/wipeout-backed SUPERHATCH (tracing a raster image's own pixel
+/// edges as the boundary) is not implemented — that needs a raster edge-tracing pass, a separate
+/// and much larger piece of work left for a future session.
+fn run_superhatch(s: &mut Session, p: &Value) -> Result<Value> {
+    patfile::load_param(p)?;
+    if let Some(up) = str_param(p, "pattern").map(str::to_ascii_uppercase)
+        && cadcraft_doc::library::pattern(&up).is_none()
+        && patfile::user_pattern(&up).is_none()
+    {
+        return Err(bad("superhatch", format!("unknown pattern {up}: not built in; load it with patternFile or patternText (a .pat file)")));
+    }
+    let hs = targets(s, p)?;
+    if hs.is_empty() {
+        return Err(bad("superhatch", "give a block or xref reference `handle` (or `handles`)"));
+    }
+    let st = HatchSettings::from(s, p, false);
+    let mut approximated = false;
+    let mut loops = Vec::with_capacity(hs.len());
+    for h in &hs {
+        let (l, approx) = superhatch_loop(s, *h)?;
+        approximated |= approx;
+        loops.push(l);
+    }
+    let groups = if st.separate { loops.into_iter().map(|l| vec![l]).collect() } else { vec![loops] };
+    let created = add_hatches(s, &st, groups)?;
+    let hex: Vec<String> = created.iter().map(|h| h.hex()).collect();
+    Ok(json!({
+        "handle": hex.first(),
+        "handles": hex,
+        "fellBackToBoundingBox": approximated,
+    }))
+}
+
+/// The boundary loop SUPERHATCH traces from one block/xref reference, and whether it is the
+/// documented bounding-box fallback rather than a traced closed curve.
+fn superhatch_loop(s: &Session, h: Handle) -> Result<(HatchLoop, bool)> {
+    let d = s.doc()?;
+    let e = d.entity(h).ok_or_else(|| bad("superhatch", format!("handle {}: no such object", h.hex())))?;
+    if !matches!(e.kind, EntityKind::Insert(_)) {
+        return Err(bad("superhatch", format!("handle {}: not a block or xref reference (SUPERHATCH needs an INSERT)", h.hex())));
+    }
+    let bounds = entity_bounds(d, e, 0);
+    // An unresolved xref/purged block, an empty block, or one whose geometry has zero width or
+    // height (a degenerate boundary, not a usable area) are refused rather than silently hatching
+    // nothing or a zero-area sliver.
+    if bounds.is_empty() || !bounds.width().is_finite() || !bounds.height().is_finite() || bounds.width() < 1e-9 || bounds.height() < 1e-9 {
+        return Err(bad("superhatch", format!("handle {}: the block/xref is empty or has zero size — nothing to hatch", h.hex())));
+    }
+    // One level of exploding, world-space: the reference's own entities, matching EXPLODE/BURST
+    // (`explode_kind`) rather than inventing a parallel transform.
+    let pieces = super::modify::explode_kind(d, e).unwrap_or_default();
+    let tol = outline_tol(bounds);
+    let mut best: Option<(Vec<PolyVertex>, f64)> = None;
+    for pe in &pieces {
+        let Some(vs) = closed_loop(d, pe) else { continue };
+        let pts = Polyline { vertices: vs.clone(), closed: true }.tessellate(tol);
+        let area = cadcraft_geom::shoelace(&pts).abs();
+        if area > 1e-9 && best.as_ref().is_none_or(|(_, a)| area > *a) {
+            best = Some((vs, area));
+        }
+    }
+    if let Some((vertices, _)) = best {
+        return Ok((HatchLoop { vertices, outer: true, sources: vec![h] }, false));
+    }
+    // Fallback: no closed curve among the reference's own geometry (open/disjoint curves only,
+    // or a block made of text/points/other non-curve content) — its bounding rectangle, a coarser
+    // approximation than a traced outline, disclosed via the caller's `fellBackToBoundingBox`.
+    let rect = vec![
+        PolyVertex::new(bounds.min),
+        PolyVertex::new(Vec2::new(bounds.max.x, bounds.min.y)),
+        PolyVertex::new(bounds.max),
+        PolyVertex::new(Vec2::new(bounds.min.x, bounds.max.y)),
+    ];
+    Ok((HatchLoop { vertices: rect, outer: true, sources: vec![h] }, true))
 }
 
 fn boundary_at(s: &mut Session, q: Vec2) -> Result<Vec<Handle>> {
@@ -1103,5 +1191,138 @@ mod tests {
         ] {
             assert!(s.execute("mpolygonedit", &p).is_err());
         }
+    }
+
+    /// A block reference whose definition is a closed polyline: SUPERHATCH traces that polyline
+    /// as the hatch boundary (not a bounding-box approximation), and it survives a DXF round trip.
+    #[test]
+    fn superhatch_traces_a_block_reference_closed_polyline() {
+        let mut s = Session::new();
+        let poly = s.execute("rectang", &json!({ "p1": [1, 1], "p2": [4, 3] })).unwrap();
+        let poly_handle = poly["handle"].as_str().unwrap();
+        s.execute("block", &json!({ "name": "SHBLK", "base": [0, 0], "handles": [poly_handle], "keep": "delete" })).unwrap();
+        let r = s.execute("insert", &json!({ "name": "SHBLK", "at": [10, 20] })).unwrap();
+        let ins_handle = r["handle"].as_str().unwrap().to_string();
+
+        let r = s.execute("superhatch", &json!({ "handle": ins_handle, "pattern": "SOLID" })).unwrap();
+        assert_eq!(r["fellBackToBoundingBox"], json!(false), "a closed polyline must be traced, not bounded");
+        let (_, hatch) = only_hatch(&s);
+        assert_eq!(hatch.loops.len(), 1);
+        assert!(hatch.loops[0].outer);
+        assert_eq!(hatch.loops[0].sources, vec![cadcraft_doc::Handle::parse_hex(&ins_handle).unwrap()]);
+        // The traced rectangle sits where the reference was inserted (10,20) plus the rectangle's
+        // own position (1,1), since the block's base point is (0,0) — not at the block's own
+        // origin-relative coordinates alone.
+        let pts: Vec<Vec2> = hatch.loops[0].vertices.iter().map(|v| v.p).collect();
+        let b = Bounds2::from_points(pts);
+        assert!((b.min.x - 11.0).abs() < 1e-6 && (b.min.y - 21.0).abs() < 1e-6, "{b:?}");
+        assert!((b.width() - 3.0).abs() < 1e-6 && (b.height() - 2.0).abs() < 1e-6, "{b:?}");
+
+        // Round trip through DXF keeps the hatch and its boundary.
+        let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+        let back = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+        let (_, hatch2) = {
+            let found = back.model.iter().find_map(|e| if let EntityKind::Hatch(h) = &e.kind { Some((e.handle.hex(), h.clone())) } else { None });
+            found.expect("the hatch survives a DXF round trip")
+        };
+        assert_eq!(hatch2.loops.len(), 1);
+        assert!(hatch2.solid);
+    }
+
+    /// An xref insert (a block whose definition carries an `xref_path`) is just another block
+    /// reference to SUPERHATCH: its loaded content's closed curve becomes the boundary.
+    #[test]
+    fn superhatch_traces_an_xref_insert() {
+        let mut s = Session::new();
+        let poly = s.execute("rectang", &json!({ "p1": [0, 0], "p2": [5, 5] })).unwrap();
+        let poly_handle = poly["handle"].as_str().unwrap();
+        s.execute("block", &json!({ "name": "XBLK", "base": [0, 0], "handles": [poly_handle], "keep": "delete" })).unwrap();
+        // Mark the definition as an xref, as XREF attach would (its own loaded content, not a
+        // special entity kind): SUPERHATCH must not special-case xrefs away from plain blocks.
+        {
+            let d = s.doc_mut().unwrap();
+            if let Some(b) = d.blocks.iter_mut().find(|(k, _)| *k == "XBLK").map(|(_, b)| b) {
+                std::sync::Arc::make_mut(b).xref_path = Some("xref.dxf".into());
+            }
+        }
+        let r = s.execute("insert", &json!({ "name": "XBLK", "at": [0, 0] })).unwrap();
+        let ins_handle = r["handle"].as_str().unwrap().to_string();
+        let r = s.execute("superhatch", &json!({ "handle": ins_handle, "pattern": "SOLID" })).unwrap();
+        assert_eq!(r["fellBackToBoundingBox"], json!(false));
+        assert_eq!(only_hatch(&s).1.loops.len(), 1);
+    }
+
+    /// A block made only of open, disjoint curves (two separate LINEs, not a closed boundary)
+    /// proves SUPERHATCH falls back to the documented bounding-box boundary rather than
+    /// silently producing wrong geometry.
+    #[test]
+    fn superhatch_falls_back_to_bounding_box_for_open_disjoint_curves() {
+        let mut s = Session::new();
+        let l1 = s.execute("line", &json!({ "points": [[0, 0], [4, 0]] })).unwrap();
+        let l2 = s.execute("line", &json!({ "points": [[0, 4], [4, 4]] })).unwrap();
+        let h1 = l1["handle"].as_str().or_else(|| l1["handles"][0].as_str()).unwrap().to_string();
+        let h2 = l2["handle"].as_str().or_else(|| l2["handles"][0].as_str()).unwrap().to_string();
+        s.execute("block", &json!({ "name": "OPENBLK", "base": [0, 0], "handles": [h1, h2], "keep": "delete" })).unwrap();
+        let r = s.execute("insert", &json!({ "name": "OPENBLK", "at": [0, 0] })).unwrap();
+        let ins_handle = r["handle"].as_str().unwrap().to_string();
+
+        let r = s.execute("superhatch", &json!({ "handle": ins_handle, "pattern": "SOLID" })).unwrap();
+        assert_eq!(r["fellBackToBoundingBox"], json!(true), "two disjoint open lines cannot be traced into a closed loop");
+        let (_, hatch) = only_hatch(&s);
+        assert_eq!(hatch.loops.len(), 1);
+        let pts: Vec<Vec2> = hatch.loops[0].vertices.iter().map(|v| v.p).collect();
+        let b = Bounds2::from_points(pts);
+        assert!((b.width() - 4.0).abs() < 1e-6 && (b.height() - 4.0).abs() < 1e-6, "{b:?}");
+    }
+
+    /// Hostile SUPERHATCH input (a handle pointing at a non-block-reference entity, a missing
+    /// handle, a missing/purged block definition, a zero-size block) errors cleanly and never
+    /// panics (#never-crash).
+    #[test]
+    fn hostile_superhatch_params_never_panic() {
+        let mut s = Session::new();
+        let r = s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();
+        let rect_handle = r["handle"].as_str().unwrap().to_string();
+        // A plain closed polyline is not a block reference.
+        let e = s.execute("superhatch", &json!({ "handle": rect_handle })).unwrap_err();
+        assert!(e.to_string().contains("not a block or xref reference"), "{e}");
+        // No handle at all, and no current selection.
+        assert!(s.execute("superhatch", &json!({})).is_err());
+        // A handle that doesn't exist.
+        assert!(s.execute("superhatch", &json!({ "handle": "FFFFFF" })).is_err());
+        // A malformed handle.
+        assert!(s.execute("superhatch", &json!({ "handle": "not a handle" })).is_err());
+
+        // An insert referencing a block name with no definition (a purged block, an unloaded
+        // xref): entity_bounds reports it empty, so SUPERHATCH refuses it rather than hatching
+        // nothing.
+        let ghost = cadcraft_doc::Entity {
+            handle: cadcraft_doc::Handle(0),
+            common: cadcraft_doc::Common::default(),
+            kind: EntityKind::Insert(cadcraft_doc::Insert {
+                block: "NOSUCHBLOCK".into(),
+                insert: cadcraft_geom::Vec3::new(0.0, 0.0, 0.0),
+                scale: cadcraft_geom::Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: Vec::new(),
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        };
+        let h = s.add_entity(ghost.kind).unwrap();
+        let e = s.execute("superhatch", &json!({ "handle": h.hex() })).unwrap_err();
+        assert!(e.to_string().contains("empty or has zero size"), "{e}");
+
+        // A degenerate (zero-width) block: a single point-ish entity.
+        let pt = s.execute("point", &json!({ "at": [5, 5] })).unwrap();
+        let pt_handle = pt["handles"][0].as_str().unwrap();
+        s.execute("block", &json!({ "name": "ZEROBLK", "base": [0, 0], "handles": [pt_handle], "keep": "delete" })).unwrap();
+        let r = s.execute("insert", &json!({ "name": "ZEROBLK", "at": [0, 0] })).unwrap();
+        let zero_handle = r["handle"].as_str().unwrap();
+        let e = s.execute("superhatch", &json!({ "handle": zero_handle })).unwrap_err();
+        assert!(e.to_string().contains("empty or has zero size"), "{e}");
     }
 }
