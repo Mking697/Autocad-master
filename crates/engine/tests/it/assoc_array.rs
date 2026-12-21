@@ -325,6 +325,73 @@ fn typed_arrayedit_delete_and_move_item() {
 }
 
 #[test]
+fn arrayedit_deleted_item_survives_dxf_round_trip() {
+    // A real array with one item deleted via ARRAYEDIT, saved to DXF bytes and reopened: the
+    // deleted item's geometry stays gone, the surviving items keep their real placements, and
+    // editing an unrelated parameter after reopening still does not resurrect it.
+    let mut s = Session::new();
+    let a = rect_array(&mut s);
+    s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[1, 0, 0]]})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (4000, 0)]);
+
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let back = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let e = back.model.iter().next().unwrap();
+    let p = back.array_params(e).expect("still an associative array after reopening");
+    assert_eq!(p.deleted, vec![(1, 0, 0)], "the override survives the DXF round trip");
+    let real: Vec<(i64, i64)> = circles(&back, e).iter().map(|(pt, _)| ((pt.x * 1000.0).round() as i64, (pt.y * 1000.0).round() as i64)).collect();
+    let mut real = real;
+    real.sort();
+    assert_eq!(real, vec![(0, 0), (4000, 0)], "the deleted item's geometry did not come back");
+
+    // A second save/reopen, and editing an unrelated parameter after reopening, both keep it gone.
+    let again = cadcraft_io::read_dxf(cadcraft_io::write_dxf(&back).as_bytes()).unwrap();
+    let e2 = again.model.iter().next().unwrap();
+    assert_eq!(again.array_params(e2).unwrap().deleted, vec![(1, 0, 0)]);
+    let mut s2 = Session::new();
+    *s2.doc_mut().unwrap() = back;
+    let h2 = s2.doc().unwrap().model.iter().next().unwrap().handle;
+    s2.execute("arrayedit", &json!({"handle": h2.hex(), "colSpacing": 3})).unwrap();
+    assert_eq!(centres(&s2, &json!(h2.hex())), vec![(0, 0), (6000, 0)], "re-editing after reopening keeps the deletion");
+}
+
+#[test]
+fn arrayedit_delete_item_undo_redo() {
+    let mut s = Session::new();
+    let a = rect_array(&mut s);
+    assert_eq!(centres(&s, &a).len(), 3);
+    s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[1, 0, 0]]})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (4000, 0)]);
+    // Undo restores the deleted item's own geometry, not just its count.
+    s.execute("undo", &json!({})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (2000, 0), (4000, 0)]);
+    // Redo deletes it again.
+    s.execute("redo", &json!({})).unwrap();
+    assert_eq!(centres(&s, &a), vec![(0, 0), (4000, 0)]);
+}
+
+#[test]
+fn arrayedit_delete_item_refuses_hostile_input_without_corrupting() {
+    let mut s = Session::new();
+    let a = rect_array(&mut s);
+    let before = centres(&s, &a);
+    // A huge/out-of-range item index is absorbed harmlessly, never a panic and never affecting
+    // any real item (matches the doc-crate's own `deleted_and_moved_items_are_bounded` test).
+    s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[u32::MAX, u32::MAX, u32::MAX]]})).unwrap();
+    assert_eq!(centres(&s, &a), before, "an out-of-range item number changes no real item");
+    // Malformed shapes are refused outright, changing nothing.
+    assert!(s.execute("arrayedit", &json!({"handle": a, "deleteItems": [{"not": "a triple"}]})).is_err());
+    assert!(s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[-1, 0, 0]]})).is_err());
+    assert!(s.execute("arrayedit", &json!({"handle": a, "deleteItems": "nope"})).is_err());
+    assert_eq!(centres(&s, &a), before);
+    // Deleting an already-deleted item twice in the same call is a clean no-op, not a duplicate.
+    s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[0, 0, 0], [0, 0, 0]]})).unwrap();
+    assert_eq!(centres(&s, &a).len(), 2);
+    s.execute("arrayedit", &json!({"handle": a, "deleteItems": [[0, 0, 0]]})).unwrap();
+    assert_eq!(centres(&s, &a).len(), 2, "deleting the same item again changes nothing further");
+}
+
+#[test]
 fn arrayedit_base_replace_and_reset() {
     let mut s = Session::new();
     let a = rect_array(&mut s);
