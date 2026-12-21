@@ -194,6 +194,11 @@ fn bad_grips_are_errors_not_panics() {
     assert!(p.is_finite() && q.is_finite());
 }
 
+fn vertex_bulge(s: &mut Session, verts: &[serde_json::Value], closed: bool) -> Handle {
+    s.execute("pline", &json!({ "vertices": verts, "closed": closed })).unwrap();
+    s.doc().unwrap().model.iter().last().unwrap().handle
+}
+
 // ---------------- multifunctional grips ----------------
 
 fn pline(s: &mut Session, pts: &[[f64; 2]], closed: bool) -> Handle {
@@ -265,6 +270,126 @@ fn polyline_segment_converts_to_arc_and_back() {
     typed(&mut s, &["V"]);
     assert!(s.running.is_none());
     assert_eq!(vertices(&s, h)[0].1, 0.0);
+}
+
+/// Add Vertex on an arc (bulge) segment must split the same circle into two shorter arcs
+/// through the new point — not straighten it into two chords (docs/gaps.md U5).
+#[test]
+fn add_vertex_on_arc_segment_preserves_curvature() {
+    use cadcraft_engine::geom::{EPS, PI, arc_to_bulge, bulge_to_arc};
+
+    let mut s = Session::new();
+    // A quarter-circle segment of the unit circle centered at the origin: a = (1,0) at 0°,
+    // b = (0,1) at 90°, bulge = tan(sweep/4) for a 90° CCW sweep (`bulge_quarter_arc` in
+    // cadcraft-geom's own tests proves this bulge/arc pair geometrically).
+    let bulge = arc_to_bulge(PI / 2.0);
+    let h = vertex_bulge(&mut s, &[json!({"p": [1.0, 0.0], "bulge": bulge}), json!({"p": [0.0, 1.0]})], false);
+    s.set_selection(vec![h]);
+
+    // The segment's midpoint grip is the real arc midpoint (not the chord midpoint).
+    let g = s.grips_of(h).unwrap();
+    let mid = g.iter().position(|p| !near(*p, 1.0, 0.0) && !near(*p, 0.0, 1.0)).unwrap();
+    assert!(near(g[mid], std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2), "{:?}", g[mid]);
+
+    // Split 1/3 of the way around the sweep (30° from a), not at the midpoint, to prove the
+    // split point itself (not just a 50/50 cut) drives the two new bulges.
+    let split_angle = PI / 6.0; // 30°
+    let split_point = Vec2::new(split_angle.cos(), split_angle.sin());
+    s.start_grip_edit(&[(h, mid)]).unwrap();
+    typed(&mut s, &["A"]);
+    assert!(s.prompt_text().contains("** ADD VERTEX **"), "{}", s.prompt_text());
+    typed(&mut s, &[&format!("{},{}", split_point.x, split_point.y)]);
+    assert!(s.running.is_none());
+
+    let v = vertices(&s, h);
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!(near(v[0].0, 1.0, 0.0), "{v:?}");
+    assert!(near(v[1].0, split_point.x, split_point.y), "the new vertex lands exactly on the original arc: {v:?}");
+    assert!(near(v[2].0, 0.0, 1.0), "{v:?}");
+
+    // Both new bulges must be arcs (not straightened to 0), and mathematically exactly the
+    // bulges of a 30° and a 60° sweep of the same unit circle (not guessed numbers).
+    let expected_b1 = arc_to_bulge(split_angle); // a -> new vertex: 30° of the original sweep
+    let expected_b2 = arc_to_bulge(PI / 2.0 - split_angle); // new vertex -> b: the remaining 60°
+    assert!((v[0].1 - expected_b1).abs() < 1e-9, "bulge1 {} vs expected {expected_b1}", v[0].1);
+    assert!((v[1].1 - expected_b2).abs() < 1e-9, "bulge2 {} vs expected {expected_b2}", v[1].1);
+    assert!(v[0].1.abs() > 1e-6 && v[1].1.abs() > 1e-6, "neither half straightened: {v:?}");
+
+    // Both halves are themselves arcs of the exact same circle (center the origin, radius 1)
+    // as the original — the curvature through the new vertex matches the source arc, it isn't
+    // just some other arc that happens to pass through the three points.
+    let (arc1, _) = bulge_to_arc(v[0].0, v[1].0, v[0].1).unwrap();
+    let (arc2, _) = bulge_to_arc(v[1].0, v[2].0, v[1].1).unwrap();
+    for arc in [arc1, arc2] {
+        assert!(arc.center.near(Vec2::ZERO, 1e-9), "{:?}", arc.center);
+        assert!((arc.radius - 1.0).abs() < 1e-9, "{}", arc.radius);
+    }
+    // And their sweeps add back up to the original 90°.
+    assert!((arc1.sweep() + arc2.sweep() - PI / 2.0).abs() < 1e-9, "{} + {}", arc1.sweep(), arc2.sweep());
+    let _ = EPS;
+}
+
+/// A picked point slightly off the arc is projected onto the original circle, so the new
+/// vertex and both new bulges still describe the same curve — never a panic.
+#[test]
+fn add_vertex_on_arc_projects_offcurve_pick_onto_the_arc() {
+    use cadcraft_engine::geom::{PI, arc_to_bulge};
+
+    let mut s = Session::new();
+    let bulge = arc_to_bulge(PI / 2.0);
+    let h = vertex_bulge(&mut s, &[json!({"p": [1.0, 0.0], "bulge": bulge}), json!({"p": [0.0, 1.0]})], false);
+    s.set_selection(vec![h]);
+    let g = s.grips_of(h).unwrap();
+    let mid = g.iter().position(|p| !near(*p, 1.0, 0.0) && !near(*p, 0.0, 1.0)).unwrap();
+
+    // Pick far outside the circle, near the 45° direction: the new vertex must land on the
+    // unit circle, not at the raw pick.
+    s.start_grip_edit(&[(h, mid)]).unwrap();
+    typed(&mut s, &["A"]);
+    typed(&mut s, &[&format!("{},{}", 5.0 * std::f64::consts::FRAC_1_SQRT_2, 5.0 * std::f64::consts::FRAC_1_SQRT_2)]);
+    assert!(s.running.is_none());
+    let v = vertices(&s, h);
+    assert_eq!(v.len(), 3, "{v:?}");
+    assert!((v[1].0.len() - 1.0).abs() < 1e-9, "projected back onto the unit circle: {:?}", v[1].0);
+    assert!(v[0].1.abs() > 1e-6 && v[1].1.abs() > 1e-6, "still two arcs, not straightened: {v:?}");
+}
+
+/// Hostile bulge-segment inputs (near-zero-length chord, near-180° bulge, a degenerate arc with
+/// coincident endpoints) must never panic; Add Vertex degrades to a safe straight split instead.
+#[test]
+fn add_vertex_on_hostile_arc_segments_never_panics() {
+    let cases: &[(Vec2, f64, Vec2, Vec2)] = &[
+        // Near-zero-length chord with a large bulge: a huge/degenerate implied radius.
+        (Vec2::new(0.0, 0.0), 5.0, Vec2::new(1e-10, 0.0), Vec2::new(1.0, 1.0)),
+        // Near-180-degree bulge (a near-exact semicircle: bulge ~ 1.0).
+        (Vec2::new(0.0, 0.0), 0.999_999_999_9, Vec2::new(4.0, 0.0), Vec2::new(2.0, 50.0)),
+        // Degenerate arc: coincident endpoints with a nonzero bulge.
+        (Vec2::new(3.0, 3.0), 2.5, Vec2::new(3.0, 3.0), Vec2::new(3.0, 3.0)),
+        // Nonsense pick point far from everything, including non-finite-adjacent values.
+        (Vec2::new(0.0, 0.0), 1.0, Vec2::new(2.0, 0.0), Vec2::new(1e8, -1e8)),
+    ];
+    for (a, bulge, b, pick) in cases {
+        let mut s = Session::new();
+        let h = vertex_bulge(&mut s, &[json!({"p": [a.x, a.y], "bulge": bulge}), json!({"p": [b.x, b.y]})], false);
+        s.set_selection(vec![h]);
+        let g = s.grips_of(h).unwrap();
+        // The midpoint grip is whichever one isn't a vertex endpoint (falls back to index 1 for
+        // fully coincident/degenerate cases where every grip coincides).
+        let mid = g.iter().position(|p| !near(*p, a.x, a.y) && !near(*p, b.x, b.y)).unwrap_or(1);
+        s.start_grip_edit(&[(h, mid)]).unwrap();
+        typed(&mut s, &["A"]);
+        typed(&mut s, &[&format!("{},{}", pick.x, pick.y)]);
+        // Whatever happened (split into arcs, split into lines, or the edit was refused and
+        // re-prompts), the document must still be well-formed: no panic, no NaN/garbage points.
+        if s.running.is_none() {
+            for (p, bg) in vertices(&s, h) {
+                assert!(p.is_finite(), "{a:?} {bulge} {b:?} {pick:?} -> {p:?}");
+                assert!(bg.is_finite(), "{a:?} {bulge} {b:?} {pick:?} -> bulge {bg}");
+            }
+        } else {
+            s.cancel();
+        }
+    }
 }
 
 #[test]

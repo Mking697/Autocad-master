@@ -487,6 +487,39 @@ fn mleader_landing_index(m: &cadcraft_doc::MLeader) -> usize {
     m.leaders.iter().map(|l| l.len()).sum()
 }
 
+/// Split the bulge arc segment from `a` to `b` (AutoCAD/DXF bulge convention: `tan(swept angle /
+/// 4)`, signed, + = CCW) at the point on that same circle nearest `near`, giving the new vertex
+/// position and the two bulges either side of it. Both halves keep the original arc's center and
+/// radius exactly — they are shorter arcs of the same circle, not chords — so the curvature
+/// through the new vertex matches the original arc. `None` when the segment has no (or a
+/// degenerate) arc, so the caller can fall back to a straight split.
+fn split_bulge_at(a: Vec2, b: Vec2, bulge: f64, near: Vec2) -> Option<(Vec2, f64, f64)> {
+    let (arc, _) = cadcraft_geom::bulge_to_arc(a, b, bulge)?;
+    if !arc.radius.is_finite() || arc.radius <= EPS {
+        return None;
+    }
+    // Signed included angle swept going a -> b, matching the bulge's own sign convention
+    // (positive = CCW); this is `bulge_to_arc`'s own `theta`, recomputed from the same formula.
+    let theta = 4.0 * bulge.atan();
+    if !theta.is_finite() || theta.abs() <= EPS {
+        return None;
+    }
+    let start_angle = arc.center.angle_to(a);
+    // Project onto the real arc (clamped to its two ends) so the new vertex always lies exactly
+    // on the original circle, even when the user's pick is slightly off it.
+    let on_arc = arc.closest(near);
+    let point_angle = arc.center.angle_to(on_arc);
+    // Angular offset from `a` to the split point, going in the same rotational sense as `theta`.
+    let offset = norm_angle(theta.signum() * (point_angle - start_angle));
+    let t = (offset / theta.abs()).clamp(0.0, 1.0);
+    let b1 = cadcraft_geom::arc_to_bulge(t * theta);
+    let b2 = cadcraft_geom::arc_to_bulge((1.0 - t) * theta);
+    if !on_arc.is_finite() || !b1.is_finite() || !b2.is_finite() {
+        return None;
+    }
+    Some((on_arc, b1, b2))
+}
+
 /// The object after the multifunctional `action` on grip `index`, with the picked point `to`
 /// (Add Vertex: the new vertex; Convert to Arc: a point on the arc; Lengthen: the new end,
 /// projected onto the object; Radius: a point on the new circle) or the typed `value` (Lengthen:
@@ -511,11 +544,27 @@ pub fn grip_action(kind: &EntityKind, index: usize, action: GripAction, to: Opti
             if at >= p.vertices.len() {
                 return None;
             }
-            let v = p.vertices.get_mut(at)?;
-            // The segment is split in two straight ones.
-            v.bulge = 0.0;
-            let nv = cadcraft_geom::PolyVertex { p: to, bulge: 0.0, ..*v };
-            p.vertices.insert(at + 1, nv);
+            let v = *p.vertices.get(at)?;
+            let n = p.vertices.len();
+            let b_pt = p.vertices.get((at + 1) % n.max(1))?.p;
+            // On an arc (bulge) segment, split the same circle at the point on the arc nearest
+            // `to` so both halves stay true arcs (same center/radius) through the new vertex,
+            // instead of straightening the segment. `split_bulge_at` falls back to `None` for a
+            // degenerate arc, in which case the segment is split into two straight ones as before.
+            let split = split_bulge_at(v.p, b_pt, v.bulge, to);
+            match split {
+                Some((p_new, b1, b2)) => {
+                    p.vertices.get_mut(at)?.bulge = b1;
+                    let nv = cadcraft_geom::PolyVertex { p: p_new, bulge: b2, ..v };
+                    p.vertices.insert(at + 1, nv);
+                }
+                None => {
+                    let vmut = p.vertices.get_mut(at)?;
+                    vmut.bulge = 0.0;
+                    let nv = cadcraft_geom::PolyVertex { p: to, bulge: 0.0, ..v };
+                    p.vertices.insert(at + 1, nv);
+                }
+            }
         }
         (EntityKind::LwPolyline(p), GripAction::RemoveVertex) => {
             let PolyGrip::Vertex(i) = poly_grip(p, index)? else { return None };
