@@ -80,3 +80,38 @@ fn json_xref_lists_and_never_opens_the_palette() {
     assert_eq!(r["xrefs"], json!([]));
     assert!(!app.ui.docking.layout.contains(&Panel::ExternalRefs));
 }
+
+/// The External References palette's background menu (#U7): right-clicking empty space below the
+/// toolbar and list -- not on the "site" row -- opens Attach DWG.../Reload All References/Hide
+/// Palette, and choosing Reload All actually runs the real -XREF command.
+#[test]
+fn xref_palette_background_menu_opens_on_right_click_and_reload_runs_xref() {
+    set_io(IoHooks { read, write: |_, _| Err("no writer in this test".into()), plot: None });
+    let mut app = CadApp::new(Session::default(), Services::default());
+    app.run("xattach", json!({ "path": site_file(), "at": [10, 10] })).unwrap();
+    app.run("-xref", json!({ "option": "unload", "names": "*" })).unwrap();
+    assert_eq!(status(&app), Some(XrefStatus::Unloaded));
+
+    let mut h = Harness::builder().with_size(vec2(500.0, 500.0)).build_ui_state(
+        |ui, app: &mut CadApp| {
+            app.logic(&ui.ctx().clone());
+            cadcraft_ui_egui::shortcut_menus::palette(app, ui, cadcraft_ui_egui::xrefs::section, cadcraft_ui_egui::shortcut_menus::xref_entries);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let site_row = h.get_by_label("site").rect();
+
+    // Well clear of the "site" row and the toolbar buttons -- empty background, not a row -- but
+    // still inside the palette, which now fills its whole dock (see `shortcut_menus::palette`).
+    let pos = egui::pos2(site_row.center().x, 480.0);
+    h.event(egui::Event::PointerMoved(pos));
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(4);
+
+    h.get_by_label("Hide Palette");
+    h.get_by_label("Reload All References").click();
+    h.run_steps(3);
+    assert_eq!(status(h.state()), Some(XrefStatus::Loaded), "the background menu's Reload All actually ran -XREF reload * and reloaded it");
+}
