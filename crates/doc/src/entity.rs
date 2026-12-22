@@ -108,10 +108,17 @@ pub struct Common {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub anno_scales: Vec<crate::AnnoScale>,
     /// Reserved per-scale position-offset metadata (case-insensitive scale name → offset).
-    /// Rendering and MOVE do not use this yet; ANNORESET only clears the metadata.
+    /// Rendering and MOVE do not use this yet; ANNORESET clears the metadata (this map and
+    /// `scale_rotation_overrides`).
     /// Serialized in the native document, but not round-tripped to DXF/DWG.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub scale_position_overrides: std::collections::BTreeMap<String, Vec2>,
+    /// Reserved per-scale rotation-offset metadata (case-insensitive scale name → radians added
+    /// to the object's base rotation at that scale). Rendering and MOVE/ROTATE do not use this
+    /// yet; ANNORESET clears it along with `scale_position_overrides`.
+    /// Serialized in the native document, but not round-tripped to DXF/DWG.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scale_rotation_overrides: std::collections::BTreeMap<String, f64>,
     /// Other applications' extended data (xdata) as read from the drawing file: whole
     /// applications, each from its `1001` group on. It is part of the object, so a copy of the
     /// object (COPY, MIRROR, ARRAY, paste) carries it, as in AutoCAD.
@@ -134,6 +141,7 @@ impl Default for Common {
             plot_style: "ByLayer".into(),
             anno_scales: Vec::new(),
             scale_position_overrides: std::collections::BTreeMap::new(),
+            scale_rotation_overrides: std::collections::BTreeMap::new(),
             xdata: Vec::new(),
         }
     }

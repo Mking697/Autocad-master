@@ -144,15 +144,26 @@ impl Common {
             self.scale_position_overrides.insert(name.to_string(), offset);
         }
     }
-    /// Clear stored per-scale position metadata; return whether anything changed.
+    /// Stored rotation-offset metadata for `name` (radians), or `None` when unset.
+    /// Rendering and MOVE/ROTATE do not consume this metadata yet.
+    pub fn scale_rotation(&self, name: &str) -> Option<f64> {
+        self.scale_rotation_overrides.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, r)| *r)
+    }
+    /// Store rotation-offset metadata (radians) for a scale (case-insensitive). Zero removes it.
+    /// This does not turn the object: per-scale rendering/editing is not implemented yet.
+    pub fn set_scale_rotation(&mut self, name: &str, rotation: f64) {
+        self.scale_rotation_overrides.retain(|n, _| !n.eq_ignore_ascii_case(name));
+        if rotation != 0.0 && rotation.is_finite() {
+            self.scale_rotation_overrides.insert(name.to_string(), rotation);
+        }
+    }
+    /// Clear stored per-scale position and rotation metadata; return whether anything changed.
     /// This has no visual effect until per-scale positions are integrated into rendering.
     pub fn reset_scale_positions(&mut self) -> bool {
-        if self.scale_position_overrides.is_empty() {
-            false
-        } else {
-            self.scale_position_overrides.clear();
-            true
-        }
+        let had = !self.scale_position_overrides.is_empty() || !self.scale_rotation_overrides.is_empty();
+        self.scale_position_overrides.clear();
+        self.scale_rotation_overrides.clear();
+        had
     }
 }
 

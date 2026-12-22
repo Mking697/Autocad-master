@@ -7,7 +7,7 @@ pub use matchprop::MatchProps;
 
 use cadcraft_color::Color;
 use cadcraft_doc::{EntityKind, Lineweight, Transparency};
-use cadcraft_geom::Vec3;
+use cadcraft_geom::{Vec2, Vec3};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, f64_req, find_command, ok, point_req, point_value, str_param, targets};
@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("properties", "Properties", run_get).menu(&["Modify", "Properties"]).alias(&["pr", "props", "ch"]).params("{handles?} → properties of the selection").noundo(),
         CommandSpec::new("properties.set", "Set Properties", run_set)
-            .params("{handles?, layer?, color?, linetype?, lineweight?, ltscale?, thickness?, transparency?: \"ByLayer\" | \"ByBlock\" | 0..90, visible?, <geometry fields: radius, center, start, end, text, height, rotation…>; dimensions: textOverride, dimStyle, textHeight, arrowSize, dimScale, precision, and other DimStyle fields (e.g. extOffset, extExtend, dimLineExtend, arrowBlock/arrowBlock1/arrowBlock2, tickSize, centerMark, dimLineColor, extLineColor, textColor, textStyle, textGap, textAbove, textJust, textFill, textFillColor, linearUnit, zeroSuppression, linearFactor, round, decimalSeparator, fractionFormat, post, tolerance, tolPlus, tolMinus, limits) (per-dimension overrides)}"),
+            .params("{handles?, layer?, color?, linetype?, lineweight?, ltscale?, thickness?, transparency?: \"ByLayer\" | \"ByBlock\" | 0..90, visible?, <geometry fields: radius, center, start, end, text, height, rotation…>; dimensions: textOverride, dimStyle, textHeight, arrowSize, dimScale, precision, and other DimStyle fields (e.g. extOffset, extExtend, dimLineExtend, arrowBlock/arrowBlock1/arrowBlock2, tickSize, centerMark, dimLineColor, extLineColor, textColor, textStyle, textGap, textAbove, textJust, textFill, textFillColor, linearUnit, zeroSuppression, linearFactor, round, decimalSeparator, fractionFormat, post, tolerance, tolPlus, tolMinus, limits) (per-dimension overrides); scalePosition?: {name, offset?: [dx,dy], rotation?: degrees} (a per-scale position/rotation override metadata on an annotative object supporting that scale, silently ignored otherwise; cleared by ANNORESET — not yet consumed by rendering or grip editing)}"),
         CommandSpec::new("matchprop", "Match Properties", matchprop::run_matchprop)
             .menu(&["Modify", "Match Properties"])
             .alias(&["ma", "painter"])
@@ -194,6 +194,41 @@ fn parse_transparency(v: &Value) -> Option<Transparency> {
     (pct.is_finite() && (0.0..=90.0).contains(&pct)).then(|| Transparency::Percent(pct.round() as u8))
 }
 
+/// A per-scale position/rotation override requested through `properties.set`'s `scalePosition`:
+/// the only entry point today to create the metadata ANNORESET clears (no grip-editing UI yet).
+struct ScalePosParam {
+    name: String,
+    offset: Option<Vec2>,
+    rotation: Option<f64>,
+}
+
+/// Parse `properties.set`'s `scalePosition: {name, offset?: [dx,dy], rotation?: degrees}`.
+/// `None` when the parameter is absent or null; an error on malformed input.
+fn parse_scale_position(p: &Value) -> Result<Option<ScalePosParam>> {
+    let v = match p.get("scalePosition") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("properties.set", "scalePosition.name is required"))?
+        .to_string();
+    let offset = match v.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(o) => Some(point_value(o).ok_or_else(|| bad("properties.set", "scalePosition.offset must be [dx,dy]"))?),
+    };
+    let rotation = match v.get("rotation") {
+        None | Some(Value::Null) => None,
+        Some(r) => Some(
+            r.as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad("properties.set", "scalePosition.rotation must be a finite number"))?.to_radians(),
+        ),
+    };
+    Ok(Some(ScalePosParam { name, offset, rotation }))
+}
+
 fn set_xy(p: &mut Vec3, v: &Value) {
     if let Some(q) = point_value(v) {
         p.x = q.x;
@@ -234,12 +269,26 @@ fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|n| d.dim_style(n).map(|st| st.name.clone()).ok_or_else(|| bad("properties.set", format!("dimension style `{n}` not found"))))
         .transpose()?;
     let dim_over = dim_overrides(p)?;
+    let scale_pos = parse_scale_position(p)?;
     let anno_scale = d.current_anno_scale();
     for h in &hs {
         d.modify_entity(*h, |e| {
             // Annotative: Yes supports the current annotation scale; No drops every scale.
             if let Some(a) = p.get("annotative").and_then(Value::as_bool) {
                 cadcraft_doc::set_annotative(e, a, &anno_scale);
+            }
+            // A per-scale position/rotation override: only on an annotative object supporting
+            // that scale (silently skipped otherwise — ANNORESET is how it is later cleared).
+            if let Some(sp) = &scale_pos
+                && cadcraft_doc::is_annotative(e)
+                && e.common.supports_scale(&sp.name)
+            {
+                if let Some(off) = sp.offset {
+                    e.common.set_scale_position(&sp.name, off);
+                }
+                if let Some(rot) = sp.rotation {
+                    e.common.set_scale_rotation(&sp.name, rot);
+                }
             }
             if let Some(l) = str_param(p, "layer") {
                 e.common.layer = l.to_string();
