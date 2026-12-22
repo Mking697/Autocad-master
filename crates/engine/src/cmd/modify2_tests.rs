@@ -1264,6 +1264,7 @@ fn offset_default_keeps_the_source_object() {
 fn offset_layer_current_puts_the_copy_on_the_current_layer() {
     let mut s = Session::new();
     let src = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.execute("layer.new", &json!({"name": "DEST"})).unwrap();
     s.execute("setvar", &json!({"name": "CLAYER", "value": "DEST"})).unwrap();
     for t in ["offset", "l", "c", "1"] {
         s.cmdline(t).unwrap();
@@ -1283,6 +1284,7 @@ fn offset_layer_current_puts_the_copy_on_the_current_layer() {
 fn offset_layer_source_default_keeps_the_source_layer() {
     let mut s = Session::new();
     let src = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.execute("layer.new", &json!({"name": "DEST"})).unwrap();
     s.execute("setvar", &json!({"name": "CLAYER", "value": "DEST"})).unwrap();
     for t in ["offset", "l", "s", "1"] {
         s.cmdline(t).unwrap();
@@ -1356,6 +1358,7 @@ fn offset_erase_and_layer_prompts_reject_garbage_without_panicking() {
 fn offset_erase_and_layer_survive_a_dxf_round_trip() {
     let mut s = Session::new();
     let src = line_at(&mut s, [0.0, 0.0], [10.0, 0.0]);
+    s.execute("layer.new", &json!({"name": "DEST"})).unwrap();
     s.execute("setvar", &json!({"name": "CLAYER", "value": "DEST"})).unwrap();
     for t in ["offset", "e", "y", "l", "c", "1"] {
         s.cmdline(t).unwrap();
