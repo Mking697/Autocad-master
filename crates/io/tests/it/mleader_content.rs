@@ -12,7 +12,7 @@ fn block_style_defaults_round_trip_in_native_dxf_groups() {
     d.blocks.insert(blk.name.clone(), std::sync::Arc::new(blk));
     let style: cadcraft_doc::MLeaderStyle = serde_json::from_value(serde_json::json!({
         "name": "Symbols", "block": "TAG", "blockScale": 2.5, "blockCenter": false,
-        "blockAttribs": {"NUM": "Ω \\U+0041 \\P"}
+        "blockAttribs": {"NUM": "Ω \\U+0041 \\P"}, "leaderType": "spline"
     }))
     .unwrap();
     d.mleader_styles.push(style);
@@ -24,11 +24,12 @@ fn block_style_defaults_round_trip_in_native_dxf_groups() {
     assert_eq!(fields["blockScale"], 2.5);
     assert_eq!(fields["blockCenter"], false);
     assert_eq!(fields["blockAttribs"]["NUM"], "Ω \\U+0041 \\P");
+    assert_eq!(fields["leaderType"], "spline");
     // Inspect the standard MLEADERSTYLE object rather than trusting our own reader alone.
     let tags = cadcraft_dxf::parse(&bytes).unwrap();
     assert!(tags.iter().any(|t| t.code == 343 && t.str() != "0"));
     assert!(tags.iter().any(|t| t.code == 47 && t.f64() == 2.5));
-    // The native DWG bridge must retain the new style's block pointer and scale too.
+    // The native DWG bridge must retain the new style's block pointer, scale and leader type too.
     let dwg = cadcraft_io::write(&d, "style.dwg").unwrap();
     let reopened = cadcraft_io::read(&dwg, "style.dwg").unwrap();
     assert_eq!(reopened.mleader_styles.iter().find(|s| s.name == "Symbols"), d.mleader_styles.iter().find(|s| s.name == "Symbols"));

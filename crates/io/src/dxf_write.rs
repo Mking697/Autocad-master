@@ -2925,7 +2925,8 @@ fn group_obj(w: &mut W, g: &Group, h: &str, dict: &str, written: &std::collectio
 }
 
 /// A native MLEADERSTYLE object, including its default content block (343), scale
-/// (47/49/140), and connection type (177). Attribute defaults are CADCraft metadata.
+/// (47/49/140), connection type (177), and leader line type (173: 0 invisible, 1 straight,
+/// 2 spline — DXF Reference, MLEADERSTYLE). Attribute defaults are CADCraft metadata.
 fn mleader_style_obj(
     w: &mut W,
     s: &MLeaderStyle,
@@ -2949,7 +2950,14 @@ fn mleader_style_obj(
     w.i(90, 2);
     w.f(40, 0.0);
     w.f(41, 0.0);
-    w.i(173, 1);
+    w.i(
+        173,
+        match s.leader_type {
+            LeaderType::None => 0,
+            LeaderType::Straight => 1,
+            LeaderType::Spline => 2,
+        },
+    );
     w.i(91, BYBLOCK);
     if let Some(lt) = byblock_ltype {
         w.s(340, lt);

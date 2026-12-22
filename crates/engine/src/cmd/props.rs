@@ -70,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("mleaderstyle", "Multileader Style...", run_mleaderstyle)
             .menu(&["Format", "Multileader Style..."])
             .alias(&["mls"])
-            .params("{name, arrowSize?, textHeight?, landingGap?, dogleg?, textStyle?, annotative?, block?: name|null (MText), blockScale?: positive number, blockCenter?: bool, blockAttribs?: {TAG: string}, current?} → styles"),
+            .params("{name, arrowSize?, textHeight?, landingGap?, dogleg?, textStyle?, annotative?, block?: name|null (MText), blockScale?: positive number, blockCenter?: bool, blockAttribs?: {TAG: string}, leaderType?: \"straight\"|\"spline\"|\"none\", current?} → styles"),
         CommandSpec::new("ddptype", "Point Style...", run_ptype)
             .menu(&["Format", "Point Style..."])
             .alias(&["ptype"])
@@ -1217,6 +1217,7 @@ fn run_tablestyle(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_mleaderstyle(s: &mut Session, p: &Value) -> Result<Value> {
     let (block, block_scale, block_center) = super::mleader_content::style_block_fields(s, p)?;
+    let leader_type = super::mleader_content::style_leader_type(p)?;
     let block_attribs =
         if p.get("blockAttribs").is_some() { Some(super::mleader_content::attribute_values(p, "blockAttribs", "mleaderstyle")?) } else { None };
     let d = s.doc_mut()?;
@@ -1262,6 +1263,9 @@ fn run_mleaderstyle(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(v) = block_center {
                 st.block_center = v;
+            }
+            if let Some(v) = leader_type {
+                st.leader_type = v;
             }
         }
         if bool_or(p, "current", true) {

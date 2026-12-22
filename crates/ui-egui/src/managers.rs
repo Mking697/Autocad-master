@@ -574,6 +574,17 @@ fn mleader_style(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Acti
                 Field::BlockChoice("block", "Default content", s.block.clone(), block_names.clone()),
                 Field::Num("blockScale", "Block content scale", s.block_scale),
                 Field::Bool("blockCenter", "Attach block centre (not insertion point)", s.block_center),
+                Field::Choice(
+                    "leaderType",
+                    "Leader type",
+                    match s.leader_type {
+                        cadcraft_doc::LeaderType::Straight => "straight",
+                        cadcraft_doc::LeaderType::Spline => "spline",
+                        cadcraft_doc::LeaderType::None => "none",
+                    }
+                    .to_string(),
+                    vec!["straight".to_string(), "spline".to_string(), "none".to_string()],
+                ),
                 Field::KeyValueTable("blockAttribs", "Default attribute values", s.block_attribs.clone()),
             ],
         })
@@ -2553,6 +2564,44 @@ mod mleaderstyle_dialog_tests {
         assert!(!err.is_empty());
         let st2 = app.session.doc().unwrap().mleader_styles.iter().find(|s| s.name == "Standard").cloned().unwrap();
         assert_eq!(st2.block_attribs, st.block_attribs, "rejected edit leaves the style untouched");
+    }
+
+    /// F10: `leaderType` (straight/spline/none, the per-style default MLEADER creation falls
+    /// back to) had no dialog widget. The dialog renders the new `Field::Choice` dropdown without
+    /// panicking for every value, and setting it through the real `mleaderstyle` command — the
+    /// same path the dropdown sends on selection — round-trips into the doc model.
+    #[test]
+    fn dialog_renders_leader_type_choice_and_round_trips_through_the_real_command() {
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.run("point", json!({"at": [0.0, 0.0]})).unwrap();
+
+        // Default (Straight): must render without panicking.
+        route(&mut app, "mleaderstyle", &Value::Null).unwrap().unwrap();
+        let ctx = egui::Context::default();
+        let mut open = true;
+        ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "mleaderstyle", &mut open)).drop_without_applying_deltas();
+        assert!(open);
+        let st = app.session.doc().unwrap().mleader_styles.iter().find(|s| s.name == "Standard").cloned().unwrap();
+        assert_eq!(st.leader_type, cadcraft_doc::LeaderType::Straight);
+
+        // Set it through the real command, same as the dropdown's selection would send.
+        for (value, want) in
+            [("spline", cadcraft_doc::LeaderType::Spline), ("none", cadcraft_doc::LeaderType::None), ("straight", cadcraft_doc::LeaderType::Straight)]
+        {
+            app.run("mleaderstyle", json!({"name": "Standard", "leaderType": value, "current": false})).unwrap();
+            let st = app.session.doc().unwrap().mleader_styles.iter().find(|s| s.name == "Standard").cloned().unwrap();
+            assert_eq!(st.leader_type, want, "{value}");
+            // Must still render without panicking for every leader type value.
+            ctx.run_ui(egui::RawInput::default(), |ui| dialog(&mut app, ui.ctx(), "mleaderstyle", &mut open)).drop_without_applying_deltas();
+            assert!(open);
+        }
+
+        // An invalid value is rejected by the engine, leaving the style untouched.
+        let before = app.session.doc().unwrap().mleader_styles.iter().find(|s| s.name == "Standard").cloned().unwrap();
+        let err = app.run("mleaderstyle", json!({"name": "Standard", "leaderType": "wavy", "current": false})).unwrap_err().to_string();
+        assert!(!err.is_empty());
+        let after = app.session.doc().unwrap().mleader_styles.iter().find(|s| s.name == "Standard").cloned().unwrap();
+        assert_eq!(before, after, "rejected edit leaves the style untouched");
     }
 }
 

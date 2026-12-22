@@ -70,6 +70,7 @@ fn multileader_styles_and_current_style_round_trip() {
         dogleg: 5.0,
         text_style: "Slanted".into(),
         annotative: false,
+        leader_type: cadcraft_doc::LeaderType::Spline,
         ..Default::default()
     };
     d.mleader_styles.push(callout);
@@ -78,6 +79,22 @@ fn multileader_styles_and_current_style_round_trip() {
     let tags = cadcraft_dxf::parse(text.as_bytes()).expect("parse written DXF");
     let header = cadcraft_dxf::sections(&tags).into_iter().find(|s| s.name == "HEADER").expect("HEADER");
     assert!(header.tags.iter().all(|t| t.code != 9 || t.str() != "$CMLEADERSTYLE"));
+    // The real MLEADERSTYLE object's own leader-line-type group (DXF Reference: 173), not just
+    // CADCraft's metadata XRECORDs: 2 is spline. Look it up via the ACAD_MLEADERSTYLE dictionary
+    // entry for "Callout" (the drawing also carries the "Standard" default style, so the object
+    // can't be found by just taking the first MLEADERSTYLE record).
+    let objects = cadcraft_dxf::sections(&tags).into_iter().find(|s| s.name == "OBJECTS").expect("OBJECTS");
+    let name_idx = objects.tags.iter().position(|t| t.code == 3 && t.str() == "Callout").expect("Callout dict entry");
+    let handle = objects.tags[name_idx + 1..].iter().find(|t| t.code == 350).expect("style handle").str();
+    let style_obj = objects
+        .tags
+        .iter()
+        .position(|t| t.code == 5 && t.str().eq_ignore_ascii_case(&handle))
+        .filter(|&i| objects.tags[i.saturating_sub(1)].code == 0 && objects.tags[i - 1].str() == "MLEADERSTYLE")
+        .expect("MLEADERSTYLE object with that handle");
+    let style_tags: Vec<_> = objects.tags[style_obj + 1..].iter().take_while(|t| t.code != 0).collect();
+    let leader_type_tag = style_tags.iter().find(|t| t.code == 173).expect("group 173");
+    assert_eq!(leader_type_tag.i64(), 2);
     let r = read_dxf(text.as_bytes()).expect("reopen");
     assert_eq!(r.mleader_styles, d.mleader_styles);
     assert_eq!(r.header.str("CMLEADERSTYLE", ""), "Callout");
@@ -235,6 +252,7 @@ fn foreign_and_hostile_tables_objects() {
         (43, "nan"),
         (45, "-3"),
         (342, "404"),
+        (173, "99"),
         (0, "ENDSEC"),
         (0, "EOF"),
     ];
@@ -251,8 +269,11 @@ fn foreign_and_hostile_tables_objects() {
     let g = d.groups.first().expect("group");
     assert_eq!((g.name.as_str(), g.description.as_str(), g.members.len()), ("Doors", "the doors", 1));
     let odd_style = d.mleader_styles.iter().find(|s| s.name == "Odd").expect("mleader style");
-    // Unusable values fall back to the defaults (NaN reads as 0).
+    // Unusable values fall back to the defaults (NaN reads as 0; an out-of-range leader type
+    // (173: 99) never panics and falls back to Straight — the DXF Reference's leader line type
+    // group only defines 0/1/2).
     assert_eq!(odd_style, &MLeaderStyle { name: "Odd".into(), dogleg: 0.0, ..MLeaderStyle::default() });
+    assert_eq!(odd_style.leader_type, cadcraft_doc::LeaderType::Straight);
     // Saving it again keeps everything readable.
     let again = round_trip(&d);
     assert_eq!(again.groups, d.groups);

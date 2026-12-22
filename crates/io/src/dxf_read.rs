@@ -2283,6 +2283,13 @@ impl Objects {
                 block_scale: t.f(47).filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0e12).unwrap_or(1.0),
                 block_center: t.i(177).unwrap_or(0) == 0,
                 block_attribs: Default::default(),
+                // Leader line type (173): 0 invisible/none, 1 straight, 2 spline. Any other value
+                // from a foreign or hand-edited file falls back to Straight, never panics.
+                leader_type: match t.i(173) {
+                    Some(0) => LeaderType::None,
+                    Some(2) => LeaderType::Spline,
+                    _ => LeaderType::Straight,
+                },
             };
             match d.mleader_styles.iter_mut().find(|s| s.name.eq_ignore_ascii_case(name)) {
                 Some(x) => *x = st,
