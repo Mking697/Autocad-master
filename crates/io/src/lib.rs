@@ -114,14 +114,12 @@ pub fn write_with(d: &Drawing, name: &str, opts: &SaveOptions) -> Result<Vec<u8>
     match ext(name).as_str() {
         // R12 predates the AC1013 structure break (subclass markers, mandatory handles, the
         // OBJECTS/CLASSES sections) every other version shares, so it has its own writer rather
-        // than a version gate inside `dxf_write` (see its module doc comment). Binary R12 DXF
-        // (the pre-R13 binary DXF layout, distinct from the one `write_binary` writes) isn't
-        // implemented yet; that is reported rather than silently writing the wrong bytes.
+        // than a version gate inside `dxf_write` (see its module doc comment). Binary DXF is an
+        // orthogonal concern (the group-code/value byte encoding, not the section/entity
+        // structure), so the same `write_binary` encoder every other version uses wraps this
+        // writer's logical R12 output when binary is asked for.
         "dxf" | "" if version == Version::R12 => {
-            if opts.binary {
-                return Err(IoError::Format("binary R12 DXF isn't implemented yet; save as ASCII R12, or binary at 2000 or later".into()));
-            }
-            Ok(dxf_write_r12::write_r12(d).into_bytes())
+            Ok(if opts.binary { dxf_write_r12::write_r12_binary(d) } else { dxf_write_r12::write_r12(d).into_bytes() })
         }
         "dxf" | "" => {
             let tags = dxf_write::tags(d, version);
