@@ -957,14 +957,20 @@ pub fn clipped(src: &DisplayList, poly: &clip::PolyClip) -> DisplayList {
 /// source's plot style end/join/fill pen (the same pen the whole, unclipped primitive would
 /// have carried), so [`pen::apply`] turns a clipped wide line or patterned fill into the right
 /// geometry once the final paper scale is known, exactly as it does for unclipped content.
-/// [`DisplayList::texts`] is still dropped: a clipped glyph's filled outline is split like any
-/// other fill, so by the time PDF export looks for a glyph's one unbroken outline it is already
-/// gone and the glyph draws as plain geometry (the same fallback already used for a glyph a
-/// viewport clip cuts, see [`PlotText::CLIPPED`]); closing that sub-item is left open, see
-/// `docs/gaps.md`'s F2 row.
+///
+/// A glyph's outline primitive ([`DisplayList::texts`]) keeps its entry (so PDF export still
+/// writes it as real, selectable text) when the clip left it as a single, unchanged piece —
+/// the same vertex count and bounds it was drawn with; any other outcome (cut into geometry by
+/// the boundary, or dropped outside it) degrades to plain filled geometry, same as a glyph a
+/// viewport clip cuts ([`PlotText::CLIPPED`], [`take_viewport_layers`]). This mirrors that
+/// function's whole/cut test rather than reimplementing it: both compare a clipped primitive's
+/// resulting vertex count and bounds against the glyph's own, recorded when it was drawn.
 fn append_insert_clipped(dst: &mut DisplayList, src: &DisplayList, poly: &clip::PolyClip) {
     let tracked = !src.prim_layers.is_empty();
     let has_pens = !src.pens.is_empty();
+    // Glyph outline primitives, by their index in `src.prims`, in the ascending order they were
+    // drawn (and so pushed to `src.texts`).
+    let mut glyphs = src.texts.iter().filter(|t| t.prim != PlotText::NONE && t.prim != PlotText::CLIPPED).peekable();
     for (i, p) in src.prims.iter().enumerate() {
         let pts = src.points(p);
         let Some(kind) = image::rebase(dst, src, p) else { continue };
@@ -999,6 +1005,27 @@ fn append_insert_clipped(dst: &mut DisplayList, src: &DisplayList, poly: &clip::
         // pen the whole primitive had; `dst.pens` stays index-parallel to `dst.prims` (missing
         // trailing entries meaning "use object", as elsewhere).
         let added = dst.prims.len().saturating_sub(before);
+        // `i` is a glyph's outline primitive: keep it as real text when the clip left exactly
+        // one piece, the same shape it was drawn with (whole); any other outcome (cut, dropped)
+        // leaves no `dst.texts` entry, so the piece(s) above draw as plain geometry instead.
+        while glyphs.peek().is_some_and(|t| (t.prim as usize) < i) {
+            glyphs.next();
+        }
+        if glyphs.peek().is_some_and(|t| t.prim as usize == i)
+            && let Some(t) = glyphs.next()
+        {
+            let whole = added == 1
+                && dst.prims.get(before).is_some_and(|np| {
+                    np.kind == Kind::Tris && np.len == t.verts && {
+                        let bounds = Bounds2::from_points(dst.points(np).iter().copied());
+                        let same = |a: Vec2, b: Vec2| a.dist(b) <= 1e-9 * (1.0 + a.len());
+                        same(bounds.min, t.bounds.min) && same(bounds.max, t.bounds.max)
+                    }
+                });
+            if whole {
+                dst.texts.push(PlotText { prim: u32::try_from(before).unwrap_or(PlotText::NONE), ..t.clone() });
+            }
+        }
         if has_pens && added > 0 {
             let pen = src.pens.get(i).copied().unwrap_or_default();
             dst.pens.resize(before, Pen::default());

@@ -5,8 +5,8 @@
 //!
 //! The fonts are tiny synthetic TrueType files built here (no font files in the repository).
 
-use cadcraft_doc::{Common, Drawing, EntityKind, Space, Text, TextStyle, Viewport};
-use cadcraft_geom::{Vec2, Vec3};
+use cadcraft_doc::{Block, Common, Drawing, Entity, EntityKind, Handle, Insert, InsertClip, LwPolyline, Space, Text, TextStyle, Viewport};
+use cadcraft_geom::{PolyVertex, Vec2, Vec3};
 use cadcraft_io::plot;
 use serde_json::json;
 
@@ -437,4 +437,121 @@ fn hostile_text_never_panics() {
     }
     pdf(&d, &Space::Model, json!({}));
     pdf(&d, &Space::Model, json!({"compress": true}));
+}
+
+// ---------- F2 (gaps.md): real text glyphs inside XCLIP'd block references ----------
+
+fn poly_vertex(x: f64, y: f64) -> PolyVertex {
+    PolyVertex::new(Vec2::new(x, y))
+}
+
+/// A closed rectangle boundary from `(x0, y0)` to `(x1, y1)`.
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> LwPolyline {
+    LwPolyline {
+        vertices: vec![poly_vertex(x0, y0), poly_vertex(x1, y0), poly_vertex(x1, y1), poly_vertex(x0, y1)],
+        closed: true,
+        const_width: 0.0,
+        elevation: 0.0,
+        plinegen: false,
+    }
+}
+
+/// A block holding one `"Real"`-styled text entity at the origin, inserted at identity (so
+/// world coordinates equal the block's own), optionally with an XCLIP boundary.
+fn insert_text_block(d: &mut Drawing, value: &str, clip: Option<InsertClip>) {
+    let mut blk = Block::new("xclip-text");
+    let t = Text {
+        insert: Vec3::new(0.0, 0.0, 0.0),
+        align_pt: None,
+        height: 10.0,
+        value: value.into(),
+        rotation: 0.0,
+        width_factor: 1.0,
+        oblique: 0.0,
+        style: "Real".into(),
+        halign: Default::default(),
+        valign: Default::default(),
+    };
+    blk.entities.push(Entity::new(Handle(1), EntityKind::Text(t)));
+    d.blocks.insert("xclip-text".into(), std::sync::Arc::new(blk));
+    let ins = Insert {
+        block: "xclip-text".into(),
+        insert: Vec3::ZERO,
+        scale: Vec3::new(1.0, 1.0, 1.0),
+        rotation: 0.0,
+        attribs: vec![],
+        cols: 1,
+        rows: 1,
+        col_spacing: 0.0,
+        row_spacing: 0.0,
+        clip,
+    };
+    d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
+}
+
+/// The world-space bounds of a lone `"Real"`-styled glyph drawn the same way `insert_text_block`
+/// draws it, to build a boundary that is known to fully contain, or genuinely cut, it.
+fn glyph_bounds(value: &str) -> cadcraft_geom::Bounds2 {
+    let mut probe = drawing();
+    text(&mut probe, &Space::Model, "Real", (0.0, 0.0), value, (0.0, 1.0, 0.0));
+    let list = cadcraft_render::build_plot(&probe, &Space::Model, &cadcraft_render::Options::default());
+    list.texts.first().expect("synthetic glyph metadata").bounds
+}
+
+#[test]
+fn whole_glyph_inside_an_xclipped_block_reference_stays_real_text() {
+    let bounds = glyph_bounds("A");
+    let pad = (bounds.max.x - bounds.min.x).max(bounds.max.y - bounds.min.y).max(1.0);
+    let mut d = drawing();
+    insert_text_block(
+        &mut d,
+        "A",
+        Some(InsertClip {
+            boundary: rect(bounds.min.x - pad, bounds.min.y - pad, bounds.max.x + pad, bounds.max.y + pad),
+            on: true,
+            inverted: false,
+            front: None,
+            back: None,
+        }),
+    );
+    let p = pdf(&d, &Space::Model, json!({}));
+    assert_eq!(pdf_read::count(p.content(), "Tj"), 1, "an uncut glyph inside an XCLIP boundary stays real text: {}", p.content());
+    assert_eq!(fills(&p), 0, "no outline fallback when the clip left the glyph whole: {}", p.content());
+}
+
+#[test]
+fn glyph_straddling_the_xclip_boundary_still_degrades_to_geometry() {
+    let bounds = glyph_bounds("A");
+    let mid_x = (bounds.min.x + bounds.max.x) / 2.0;
+    let pad = (bounds.max.y - bounds.min.y).max(1.0);
+    let mut d = drawing();
+    insert_text_block(
+        &mut d,
+        "A",
+        Some(InsertClip {
+            boundary: rect(bounds.min.x - pad, bounds.min.y - pad, mid_x, bounds.max.y + pad),
+            on: true,
+            inverted: false,
+            front: None,
+            back: None,
+        }),
+    );
+    let p = pdf(&d, &Space::Model, json!({}));
+    assert_eq!(pdf_read::count(p.content(), "Tj"), 0, "a glyph the clip boundary cuts is not written as text: {}", p.content());
+    assert!(fills(&p) > 0, "the cut glyph still draws as outline geometry: {}", p.content());
+}
+
+#[test]
+fn hostile_xclip_boundary_with_text_never_panics() {
+    // A zero-area (fully degenerate) boundary: `insert_clip_poly` rejects it, falling back to
+    // drawing the block's contents in full rather than losing or crashing on them.
+    let mut d = drawing();
+    insert_text_block(&mut d, "A", Some(InsertClip { boundary: rect(0.0, 0.0, 0.0, 0.0), on: true, inverted: false, front: None, back: None }));
+    pdf(&d, &Space::Model, json!({}));
+    // A too-short, collinear boundary (not a usable polygon either).
+    let mut d2 = drawing();
+    let degenerate =
+        LwPolyline { vertices: vec![poly_vertex(0.0, 0.0), poly_vertex(1.0, 0.0)], closed: true, const_width: 0.0, elevation: 0.0, plinegen: false };
+    insert_text_block(&mut d2, "A", Some(InsertClip { boundary: degenerate, on: true, inverted: false, front: None, back: None }));
+    pdf(&d2, &Space::Model, json!({}));
 }
