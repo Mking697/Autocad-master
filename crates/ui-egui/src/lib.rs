@@ -56,6 +56,7 @@ pub mod palettes;
 pub mod parametric;
 pub mod plotstyles;
 pub mod plottermanager;
+pub mod profiles;
 pub mod quick;
 pub mod ribbon;
 pub mod shortcut_menus;
@@ -323,6 +324,8 @@ pub struct CadApp {
     pub bedit: bedit::State,
     /// Named UI layouts, persisted separately from drawing and transient editor state.
     pub workspaces: workspaces::Registry,
+    /// Named OPTIONS profiles ([`profiles`]), persisted with [`options::CadApp::profile_json`].
+    pub profiles: profiles::Registry,
     /// QuickCalc's expression, history and variables ([`palettes::quickcalc`]); the history and
     /// variables survive restarts through [`options::CadApp::profile_json`].
     pub quickcalc: palettes::quickcalc::State,
@@ -389,6 +392,7 @@ impl CadApp {
             hatch_dlg: None,
             bedit: bedit::State::default(),
             workspaces: workspaces::Registry::default(),
+            profiles: profiles::Registry::default(),
             quickcalc: palettes::quickcalc::State::default(),
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: updates_ui::Runtime::default(),

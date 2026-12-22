@@ -562,7 +562,26 @@ fn preferences(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>
     hint(ui, crate::tl!("Turned off, a right-click while a command runs always opens the shortcut menu."));
 }
 
-fn profiles(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
+/// Form state for the named-profile list, kept across frames while the dialog is open.
+#[derive(Clone, Default)]
+struct ProfileForm {
+    name: String,
+    selected: Option<String>,
+    confirm_delete: bool,
+    error: Option<String>,
+    info: Option<String>,
+    /// An import that collided with an existing name, waiting for the user to overwrite it or
+    /// pick another name; the file stays picked (no need to ask for it again).
+    pending_import: Option<PendingImport>,
+}
+
+#[derive(Clone)]
+struct PendingImport {
+    path: String,
+    rename: String,
+}
+
+fn profiles(app: &mut CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
     ui.label(crate::tl!(
         "CADCraft keeps these preferences, object snap modes and drafting toggles for your user account and restores them when it starts."
     ));
@@ -576,4 +595,178 @@ fn profiles(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
         }
     });
     hint(ui, crate::tl!("Reset keeps the interface language."));
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+
+    let id = egui::Id::unique("cc_options_profiles_form");
+    let listing = app.run("ui.profile.list", json!({})).unwrap_or_default();
+    let names: Vec<String> =
+        listing.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_owned).collect();
+    let current = listing.get("current").and_then(Value::as_str);
+    let mut form = ui.ctx().data_mut(|d| d.get_temp::<ProfileForm>(id)).unwrap_or_default();
+    if form.selected.as_ref().is_some_and(|n| !names.contains(n)) {
+        form.selected = None;
+        form.confirm_delete = false;
+    }
+
+    ui.label(RichText::new(format!("{} {}", crate::tl!("Named profiles:"), current.unwrap_or(crate::tl!("none saved yet")))).strong());
+    hint(ui, crate::tl!("Save the settings above under a name, switch between named profiles, and export one to share with another machine."));
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical().max_height(90.0).id_salt("cc_profiles_list").show(ui, |ui| {
+        for name in &names {
+            let selected = form.selected.as_deref() == Some(name.as_str());
+            if ui.selectable_label(selected, name).clicked() {
+                form.selected = Some(name.clone());
+                form.confirm_delete = false;
+                form.error = None;
+                form.info = None;
+            }
+        }
+        if names.is_empty() {
+            ui.label(crate::tl!("No named profiles yet."));
+        }
+    });
+    ui.horizontal(|ui| {
+        let name_label = ui.label(crate::tl!("Profile name"));
+        ui.add(egui::TextEdit::singleline(&mut form.name).char_limit(64).desired_width(200.0)).labelled_by(name_label.id);
+        if ui.button(crate::tl!("Save As New Profile")).clicked() && !form.name.trim().is_empty() {
+            match app.run("ui.profile.save", json!({"name": form.name.trim(), "replace": false})) {
+                Ok(_) => {
+                    form.selected = Some(form.name.trim().to_owned());
+                    form.error = None;
+                    form.info = None;
+                }
+                Err(e) => form.error = Some(e),
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let has_selection = form.selected.is_some();
+        if ui.add_enabled(has_selection, egui::Button::new(crate::tl!("Set Current"))).clicked()
+            && let Some(name) = form.selected.clone()
+        {
+            match app.run("ui.profile.switch", json!({"name": name})) {
+                Ok(_) => {
+                    form.error = None;
+                    form.info = None;
+                }
+                Err(e) => form.error = Some(e),
+            }
+        }
+        if ui.add_enabled(has_selection, egui::Button::new(crate::tl!("Update Selected"))).clicked()
+            && let Some(name) = form.selected.clone()
+        {
+            match app.run("ui.profile.save", json!({"name": name, "replace": true})) {
+                Ok(_) => {
+                    form.error = None;
+                    form.info = None;
+                }
+                Err(e) => form.error = Some(e),
+            }
+        }
+        if ui.add_enabled(has_selection, egui::Button::new(crate::tl!("Delete"))).clicked() {
+            form.confirm_delete = true;
+        }
+        if ui.button(crate::tl!("Export...")).clicked() {
+            if let Some(name) = form.selected.clone() {
+                if let Some(pick) = app.services.pick_save.as_ref() {
+                    if let Some(path) = pick(&format!("{name}.json")) {
+                        match app.run("ui.profile.export", json!({"name": name, "path": path})) {
+                            Ok(_) => {
+                                form.info = Some(format!("{} {}", crate::tl!("Exported to"), path));
+                                form.error = None;
+                            }
+                            Err(e) => form.error = Some(e),
+                        }
+                    }
+                } else {
+                    form.error = Some(crate::tl!("There is no file dialog here.").to_string());
+                }
+            } else {
+                form.error = Some(crate::tl!("Select a saved profile to export first.").to_string());
+            }
+        }
+        if ui.button(crate::tl!("Import...")).clicked() {
+            if let Some(pick) = app.services.pick_open.as_ref() {
+                if let Some(path) = pick() {
+                    match app.run("ui.profile.import", json!({"path": path})) {
+                        Ok(r) => {
+                            form.selected = r.get("imported").and_then(Value::as_str).map(str::to_owned);
+                            form.info = Some(crate::tl!("Profile imported.").to_string());
+                            form.error = None;
+                            form.pending_import = None;
+                        }
+                        Err(e) => {
+                            if e.contains("already exists") {
+                                form.pending_import = Some(PendingImport { path, rename: String::new() });
+                            }
+                            form.error = Some(e);
+                        }
+                    }
+                }
+            } else {
+                form.error = Some(crate::tl!("There is no file dialog here.").to_string());
+            }
+        }
+    });
+    if form.confirm_delete {
+        ui.label(crate::tl!("Delete the selected saved profile? The current settings are kept."));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(crate::tl!("Confirm Delete")).clicked() {
+                if let Some(name) = form.selected.clone() {
+                    match app.run("ui.profile.delete", json!({"name": name})) {
+                        Ok(_) => {
+                            form.selected = None;
+                            form.error = None;
+                        }
+                        Err(e) => form.error = Some(e),
+                    }
+                }
+                form.confirm_delete = false;
+            }
+            if ui.button(crate::tl!("Keep Profile")).clicked() {
+                form.confirm_delete = false;
+            }
+        });
+    }
+    if let Some(pending) = form.pending_import.clone() {
+        ui.add_space(4.0);
+        ui.label(crate::tl!("That profile name already exists. Overwrite it, or import under a new name:"));
+        let mut rename = pending.rename.clone();
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut rename).char_limit(64).desired_width(200.0));
+            if ui.button(crate::tl!("Overwrite Existing")).clicked() {
+                match app.run("ui.profile.import", json!({"path": pending.path, "overwrite": true})) {
+                    Ok(r) => {
+                        form.selected = r.get("imported").and_then(Value::as_str).map(str::to_owned);
+                        form.info = Some(crate::tl!("Profile imported.").to_string());
+                        form.error = None;
+                        form.pending_import = None;
+                    }
+                    Err(e) => form.error = Some(e),
+                }
+            }
+            if ui.add_enabled(!rename.trim().is_empty(), egui::Button::new(crate::tl!("Import As New Name"))).clicked() {
+                match app.run("ui.profile.import", json!({"path": pending.path, "name": rename.trim(), "overwrite": false})) {
+                    Ok(r) => {
+                        form.selected = r.get("imported").and_then(Value::as_str).map(str::to_owned);
+                        form.info = Some(crate::tl!("Profile imported.").to_string());
+                        form.error = None;
+                        form.pending_import = None;
+                    }
+                    Err(e) => form.error = Some(e),
+                }
+            }
+        });
+        if let Some(p) = form.pending_import.as_mut() {
+            p.rename = rename;
+        }
+    }
+    if let Some(error) = form.error.clone() {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    } else if let Some(info) = form.info.clone() {
+        ui.colored_label(Tokens::get().text_dim, info);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, form));
 }
