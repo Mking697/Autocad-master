@@ -1353,7 +1353,13 @@ fn selection_area_fill(s: &cadcraft_engine::Settings, crossing: bool) -> Option<
     s.selectionarea.then(|| Color32::from_rgb(c.0, c.1, c.2).gamma_multiply(f32::from(s.selectionareaopacity.min(100)) / 100.0))
 }
 
-fn draw_snap_marker(p: &egui::Painter, at: Pos2, hit: &SnapHit) {
+/// The AutoSnap tooltip's text for a snap hit, or `None` when the AutoSnap tooltip toggle
+/// (AUTOSNAP bit 4) is off: the marker still draws, but no text label names the snap mode.
+fn snap_tooltip_label(show_tooltip: bool, hit: &SnapHit) -> Option<&'static str> {
+    show_tooltip.then_some(hit.name)
+}
+
+fn draw_snap_marker(p: &egui::Painter, at: Pos2, hit: &SnapHit, show_tooltip: bool) {
     let t = Tokens::get();
     let s = crate::theme::snap_marker_half();
     let st = Stroke::new(2.0, t.snap);
@@ -1409,13 +1415,26 @@ fn draw_snap_marker(p: &egui::Painter, at: Pos2, hit: &SnapHit) {
             p.line(vec![at + vec2(-s, -s), at + vec2(s, -s), at + vec2(-s, s), at + vec2(s, s), at + vec2(-s, -s)], st);
         }
     }
-    p.text(at + vec2(12.0, 12.0), egui::Align2::LEFT_TOP, crate::i18n::t(hit.name), crate::theme::small(), Color32::BLACK);
-    let galley = p.layout_no_wrap(crate::i18n::t(hit.name).to_string(), crate::theme::small(), Color32::BLACK);
+    let Some(name) = snap_tooltip_label(show_tooltip, hit) else { return };
+    let text = crate::i18n::t(name);
+    p.text(at + vec2(12.0, 12.0), egui::Align2::LEFT_TOP, text, crate::theme::small(), Color32::BLACK);
+    let galley = p.layout_no_wrap(text.to_string(), crate::theme::small(), Color32::BLACK);
     let r = Rect::from_min_size(at + vec2(10.0, 10.0), galley.size() + vec2(6.0, 2.0));
     p.rect_filled(r, 2.0, Color32::from_rgb(0xff, 0xff, 0xe1));
     p.galley(r.min + vec2(3.0, 1.0), galley, Color32::BLACK);
 }
 
+#[cfg(test)]
+mod autosnap_tooltip_tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_toggle_decides_whether_a_label_is_drawn() {
+        let hit = SnapHit { point: Vec2::ZERO, mode: snap::mode::END, name: "Endpoint", viewport: None, deferred: None };
+        assert_eq!(snap_tooltip_label(true, &hit), Some("Endpoint"), "tooltip on: the snap mode is named");
+        assert_eq!(snap_tooltip_label(false, &hit), None, "tooltip off: nothing is drawn, even though the marker still shows the hit");
+    }
+}
 /// Acquired tracking points (small `+`, `//` for a Parallel line), the dotted paths the cursor
 /// is on and the tooltip naming them ("Endpoint: 5.0000 < 90°").
 fn draw_tracking(p: &egui::Painter, xf: &Xf, acquired: &[snap::tracking::Acquired], track: Option<&snap::tracking::Track>, far: f64) {
@@ -2339,7 +2358,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         draw_tracking(&painter, &xf, &app.session.tracking.acquired, app.canvas.track.as_ref(), view.height * 4.0);
     }
     if let (Some(hit), Some(_)) = (app.canvas.snap, app.canvas.cursor) {
-        draw_snap_marker(&painter, xf.to_screen(hit.point), &hit);
+        draw_snap_marker(&painter, xf.to_screen(hit.point), &hit, app.session.settings.osnaptooltip);
     }
     draw_tiles(app, ui, &tiles);
     // UCS icon, ViewCube and viewport label.

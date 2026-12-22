@@ -332,6 +332,20 @@ fn drafting(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>, s
         ui.end_row();
     });
     hint(ui, crate::tl!("The aperture is how near the cursor must come to a point for an object snap to find it."));
+    ui.add_space(6.0);
+    let bits = cadcraft_engine::sysvars::autosnap_bits(&app.session.settings);
+    let mut magnet = app.session.settings.osnapmagnet;
+    if ui
+        .checkbox(&mut magnet, crate::tl!("Magnet"))
+        .on_hover_text(crate::tl!("A pick inside the aperture locks onto the snap point instead of using the raw cursor position."))
+        .changed()
+    {
+        changes.insert("AUTOSNAP".into(), json!(if magnet { bits | 2 } else { bits & !2 }));
+    }
+    let mut tooltip = app.session.settings.osnaptooltip;
+    if ui.checkbox(&mut tooltip, crate::tl!("Display AutoSnap tooltip")).changed() {
+        changes.insert("AUTOSNAP".into(), json!(if tooltip { bits | 4 } else { bits & !4 }));
+    }
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.label(crate::tl!("Snap, grid, polar tracking and Dynamic Input:"));

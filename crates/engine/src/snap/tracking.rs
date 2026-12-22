@@ -804,7 +804,10 @@ impl crate::Session {
         let wait = self.tracking.hover(cand, q.now, cfg.shift_acquire, q.shift);
         if let Some(h) = hit {
             self.tracking.last = None;
-            return CursorSnap { point: h.point, snap: Some(h), track: None, wait };
+            // AUTOSNAP magnet bit (2): off, a pick inside the aperture keeps the raw cursor
+            // position instead of locking onto the candidate (the marker still shows it).
+            let point = if self.settings.osnapmagnet { h.point } else { raw };
+            return CursorSnap { point, snap: Some(h), track: None, wait };
         }
         // Isometric snap (SNAPSTYL 1): its lattice in place of the rectangular grid.
         let (raw, s) = super::iso::grid_snap(&doc, s, raw);
