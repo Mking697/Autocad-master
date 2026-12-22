@@ -275,22 +275,24 @@ pub fn space_width(font: &TextFont, height: f64, width_factor: f64) -> f64 {
                 return w;
             }
         }
-        TextFont::Shx(f) => return shx::width(f, " ", height, width_factor),
+        TextFont::Shx(f, big) => return shx::width(f, big.as_deref(), " ", height, width_factor),
         TextFont::Stroke => {}
     }
     stroke_advance(' ', height, width_factor) + stroke::GAP / stroke::CAP * height * width_factor
 }
 
 /// The font a piece of text is set in: the built-in stroke font, an installed TrueType /
-/// OpenType face (outlines), or a user-supplied SHX font ([`shx`]). Either way, characters the
-/// font lacks come from a fallback font (SHX: the stroke font's missing-glyph box only — see
-/// the [`shx`] module doc for what else an SHX style doesn't fall back to).
+/// OpenType face (outlines), or a user-supplied SHX font ([`shx`]) with an optional linked big
+/// font (a style's `BIGFONT`, consulted only for a character the primary SHX font doesn't
+/// define). Either way, characters the font lacks come from a fallback font (SHX: the big
+/// font when linked and it has the character, else the stroke font's missing-glyph box only —
+/// see the [`shx`] module doc for what else an SHX style doesn't fall back to).
 #[derive(Clone, Debug, Default)]
 pub enum TextFont {
     #[default]
     Stroke,
     Outline(ttf::Face),
-    Shx(std::sync::Arc<ShxFont>),
+    Shx(std::sync::Arc<ShxFont>, Option<std::sync::Arc<ShxFont>>),
 }
 
 impl TextFont {
@@ -298,8 +300,18 @@ impl TextFont {
     /// `.shx`/`.shp` file ([`shx::find`]) when the name ends with one of those extensions and
     /// such a file is configured and parses; else, for a font we can't find or draw (an SHX
     /// file not configured/unreadable, a missing TTF), the FONTALT font ([`ttf::font_alt`])
-    /// when set; else the stroke font.
+    /// when set; else the stroke font. Equivalent to [`TextFont::resolve_with_big_font`] with
+    /// no big font.
     pub fn resolve(name: &str) -> TextFont {
+        Self::resolve_with_big_font(name, "")
+    }
+    /// As [`TextFont::resolve`], but when `name` resolves to an SHX font, also resolves
+    /// `big_font` (a text style's `BIGFONT` field) the same way ([`shx::find`]) and links it:
+    /// a character the primary font doesn't define is then drawn/measured from the big font
+    /// before falling back to the missing-glyph box (see [`shx::shape`]/[`shx::width`]). An
+    /// empty, not-found or unparseable `big_font` simply leaves no big font linked, the same
+    /// as [`TextFont::resolve`] already does for an unusable primary font.
+    pub fn resolve_with_big_font(name: &str, big_font: &str) -> TextFont {
         if let Some(f) = ttf::find(name) {
             return TextFont::Outline(f);
         }
@@ -311,7 +323,9 @@ impl TextFont {
         if (lower.ends_with(".shx") || lower.ends_with(".shp"))
             && let Some(f) = shx::find(n)
         {
-            return TextFont::Shx(f);
+            let big_name = big_font.trim();
+            let big = if big_name.is_empty() { None } else { shx::find(big_name) };
+            return TextFont::Shx(f, big);
         }
         ttf::find(&ttf::font_alt()).map(TextFont::Outline).unwrap_or(TextFont::Stroke)
     }
@@ -321,7 +335,7 @@ impl TextFont {
     /// Whether this is a user-supplied SHX font, drawn and measured from its own real glyph
     /// shapes rather than a fallback (see the [`shx`] module doc for its disclosed limits).
     pub fn is_shx(&self) -> bool {
-        matches!(self, TextFont::Shx(_))
+        matches!(self, TextFont::Shx(..))
     }
 }
 
@@ -446,7 +460,7 @@ pub fn shape_line(font: &TextFont, s: &str, height: f64, width_factor: f64, obli
                 return sh;
             }
         }
-        TextFont::Shx(f) => return shx::shape(f, s, height, width_factor, oblique),
+        TextFont::Shx(f, big) => return shx::shape(f, big.as_deref(), s, height, width_factor, oblique),
         TextFont::Stroke => {}
     }
     shape_stroke(s, height, width_factor, oblique)
@@ -460,7 +474,7 @@ pub fn text_width(font: &TextFont, s: &str, height: f64, width_factor: f64) -> f
                 return w;
             }
         }
-        TextFont::Shx(f) => return shx::width(f, s, height, width_factor),
+        TextFont::Shx(f, big) => return shx::width(f, big.as_deref(), s, height, width_factor),
         TextFont::Stroke => {}
     }
     line_width(s, height, width_factor)
@@ -933,5 +947,74 @@ mod shx_wiring_tests {
         let font2 = TextFont::resolve("cadcraft-wiring-test-hostile.shx");
         assert!(!font2.is_shx());
         let _ = shape_line(&font2, "ABC", 1.0, 1.0, 0.0);
+    }
+
+    /// A tiny, self-authored synthetic "AutoCAD-86 bigfont 1.0" font (never a real Autodesk
+    /// file): cap height ("above") 8, one glyph at the 2-byte extended code `code`, a single
+    /// 4-unit vector in X.
+    fn synth_wiring_bigfont(code: u16) -> Vec<u8> {
+        let mut rec0 = b"0\0".to_vec();
+        rec0.extend_from_slice(&[8, 2]);
+        let mut rec1 = b"BF\0".to_vec();
+        rec1.extend_from_slice(&[0x40, 0]); // +4 in X.
+
+        let mut out = b"AutoCAD-86 bigfont 1.0\r\n".to_vec();
+        out.push(0x1A);
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let table_start = out.len() + 2 * 8;
+        let off0 = table_start;
+        let off1 = off0 + rec0.len();
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(rec0.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(off0 as u32).to_le_bytes());
+        out.extend_from_slice(&code.to_le_bytes());
+        out.extend_from_slice(&(rec1.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(off1 as u32).to_le_bytes());
+        out.extend_from_slice(&rec0);
+        out.extend_from_slice(&rec1);
+        out
+    }
+
+    #[test]
+    fn style_with_a_linked_big_font_draws_a_character_the_primary_shx_font_lacks() {
+        // The primary font (synth_wiring_font) draws only 'A' and 'W'; a CJK character (U+4E2D,
+        // "中") is linked through a big font instead of falling back to the missing-glyph box.
+        shx::register("cadcraft-bigfont-wiring-primary.shx", &synth_wiring_font()).expect("registers");
+        let cjk = '\u{4E2D}';
+        shx::register("cadcraft-bigfont-wiring-big.shx", &synth_wiring_bigfont(u32::from(cjk) as u16)).expect("registers");
+
+        let font = TextFont::resolve_with_big_font("cadcraft-bigfont-wiring-primary.shx", "cadcraft-bigfont-wiring-big.shx");
+        assert!(font.is_shx());
+
+        // The primary font's own character still draws from the primary font (4 units, cap
+        // height 10 → scale 0.4).
+        let a_width = text_width(&font, "A", 10.0, 1.0);
+        assert!((a_width - 4.0).abs() < 1e-9, "expected the primary font's own 4-unit advance, got {a_width}");
+
+        // The CJK character, absent from the primary font, draws a real stroke from the big
+        // font (its own 4-unit vector, scaled by the big font's own cap height of 8, not the
+        // missing-glyph box).
+        let cjk_s = cjk.to_string();
+        let sh = shape_line(&font, &cjk_s, 10.0, 1.0, 0.0);
+        assert_eq!(sh.strokes.len(), 1, "expected one real stroke, not the 5-point missing-glyph box");
+        assert_eq!(sh.strokes[0].len(), 2);
+        let cjk_width = text_width(&font, &cjk_s, 10.0, 1.0);
+        assert!((cjk_width - 5.0).abs() < 1e-9, "4 units at the big font's own cap height 8, scaled to text height 10: {cjk_width}");
+        assert!((sh.width - cjk_width).abs() < 1e-9);
+
+        // A character neither font defines still falls back to the missing-glyph box, not a
+        // panic and not a silent drop.
+        let sh_missing = shape_line(&font, "Z", 10.0, 1.0, 0.0);
+        assert!(!sh_missing.strokes.is_empty(), "missing-glyph box expected");
+    }
+
+    #[test]
+    fn a_big_font_name_that_cannot_be_found_or_parsed_never_panics() {
+        shx::register("cadcraft-bigfont-wiring-primary2.shx", &synth_wiring_font()).expect("registers");
+        let font = TextFont::resolve_with_big_font("cadcraft-bigfont-wiring-primary2.shx", "cadcraft-bigfont-wiring-does-not-exist.shx");
+        assert!(font.is_shx(), "the primary font alone is still a usable SHX style");
+        let _ = shape_line(&font, "A\u{4E2D}", 10.0, 1.0, 0.0);
     }
 }

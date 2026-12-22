@@ -209,7 +209,7 @@ fn wrapped_cell_height(d: &Drawing, cs: &CellStyle, text: &str, height: f64, wid
     let ts = crate::text_style(d, &cs.text_style);
     let mp = cadcraft_fonts::MTextParams {
         attach: 1,
-        font: cadcraft_fonts::TextFont::resolve(&ts.font),
+        font: cadcraft_fonts::TextFont::resolve_with_big_font(&ts.font, &ts.big_font),
         width_factor: ts.width_factor,
         oblique: ts.oblique,
         width,
@@ -434,7 +434,7 @@ pub(crate) fn draw(b: &mut Builder, ctx: &Ctx, t: &Table, rgb: Ink, lw: f32) {
     }
     for tx in &g.texts {
         let ts = crate::text_style(ctx.d, &tx.style);
-        let font = cadcraft_fonts::TextFont::resolve(&ts.font);
+        let font = cadcraft_fonts::TextFont::resolve_with_big_font(&ts.font, &ts.big_font);
         // Cell content is MTEXT (`\P`, `{\Q15;…}`, `\F…;`): laid out as such, at the cell's
         // alignment point (its numbering is MTEXT's attachment), wrapped to the room its column
         // leaves inside the cell's margins.
