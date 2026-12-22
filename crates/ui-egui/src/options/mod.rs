@@ -321,7 +321,7 @@ impl CadApp {
     /// ([`CadApp::prefs_json`]) and the desktop workspace file (panels, command line) do not
     /// already keep.
     pub fn profile_json(&self) -> String {
-        json!({
+        let mut v = json!({
             "version": 1,
             "sysvars": cadcraft_engine::cmd::options::profile(&self.session),
             "systemCursor": self.ui.system_cursor,
@@ -332,8 +332,11 @@ impl CadApp {
             "timeSensitiveRightClick": self.options.time_sensitive_right_click,
             "interfaceScale": self.options.interface_scale,
             "quickCalc": crate::palettes::quickcalc::profile_json(self),
-        })
-        .to_string()
+        });
+        if let Ok(Some(profiles)) = self.profiles.prefs() {
+            v["profiles"] = profiles;
+        }
+        v.to_string()
     }
 
     /// Restore a profile saved by [`Self::profile_json`]. Unknown, malformed or out-of-range
@@ -378,6 +381,11 @@ impl CadApp {
         }
         if let Some(qc) = v.get("quickCalc") {
             crate::palettes::quickcalc::load_profile(self, qc);
+        }
+        if let Some(profiles) = v.get("profiles")
+            && let Ok(registry) = crate::profiles::Registry::restore(profiles)
+        {
+            self.profiles = registry;
         }
     }
 }

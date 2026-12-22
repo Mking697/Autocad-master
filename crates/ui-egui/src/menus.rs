@@ -25,6 +25,14 @@ pub const UI_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     ("ui.workspace.save", "Save Workspace", &[], None),
     ("ui.workspace.switch", "Switch Workspace", &[], None),
     ("ui.workspace.delete", "Delete Workspace", &[], None),
+    ("ui.profile.list", "List Profiles", &[], None),
+    ("ui.profile.save", "Save Profile", &[], None),
+    ("ui.profile.switch", "Switch Profile", &[], None),
+    ("ui.profile.delete", "Delete Profile", &[], None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("ui.profile.export", "Export Profile", &[], None),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("ui.profile.import", "Import Profile", &[], None),
     ("ui.open", "Open...", &[], Some("Cmd+O")),
     ("ui.newtemplate", "New from Template...", &["File", "New from Template..."], None),
     ("ui.saveas", "Save As...", &[], None),
@@ -98,6 +106,9 @@ pub fn run_ui_command(app: &mut CadApp, id: &str, params: &Value) -> Option<Resu
 
 fn run_ui_command_inner(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if let Some(result) = crate::workspaces::route(app, id, params) {
+        return Some(result);
+    }
+    if let Some(result) = crate::profiles::route(app, id, params) {
         return Some(result);
     }
     if id == "ui.workspaces" {
