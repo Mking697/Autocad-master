@@ -20,6 +20,7 @@ mod break_join_locked_layers;
 mod break_keeps_z;
 mod burst;
 mod command_smoke_sweep;
+mod command_smoke_sweep2;
 mod compare_export;
 mod constraint_geometry;
 mod constraint_infer;
