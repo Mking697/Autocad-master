@@ -139,9 +139,17 @@ pub(crate) fn make_assoc(s: &mut Session, objs: &[Handle], base: Vec2, mut p: Ar
     let src_name = d.anonymous_block_name("*U");
     let mut src = Block::new(&src_name);
     let to_local = Mat3::translate(-base);
+    let mut remap: HashMap<Handle, Handle> = HashMap::new();
+    let mut cloned: Vec<Entity> = Vec::with_capacity(ents.len());
     for mut e in ents {
+        let old = e.handle;
         e.handle = d.new_handle();
+        remap.insert(old, e.handle);
         e.kind.transform(&to_local);
+        cloned.push(e);
+    }
+    relink_moved_hatches(&mut cloned, &remap);
+    for e in cloned {
         src.entities.push(e);
     }
     d.blocks.insert(src_name.clone(), Arc::new(src));
@@ -169,6 +177,42 @@ pub(crate) fn make_assoc(s: &mut Session, objs: &[Handle], base: Vec2, mut p: Ar
         row_spacing: 0.0,
         clip: None,
     }))
+}
+
+/// When an associative hatch is moved into an array's source block together with the boundary
+/// object(s) its loops are made from (both selected for ARRAY/ARRAYRECT/ARRAYPOLAR/ARRAYPATH),
+/// the hatch's copy inside the source block should keep pointing at the boundary's own copy
+/// inside that same block, not at the handle the boundary had before the array was made
+/// (docs/gaps.md F13). This mirrors `cmd::modify::relink_copied_hatches`, but the array's
+/// associative path builds the source block by giving every selected entity a fresh handle up
+/// front (not through [`super::modify::transform_entities_mapped`]), so it needs its own small
+/// version of the same remap-and-rewrite step, run once over the block's own entities before
+/// they are inserted into the drawing. `entities` is every entity about to make up the source
+/// block (already carrying their new handles); `remap` is old handle → new handle for all of
+/// them. A loop source that was not itself part of this array's selection (so it has no entry
+/// in `remap`) is left pointing at the original, unselected object, same as COPY.
+fn relink_moved_hatches(entities: &mut [Entity], remap: &HashMap<Handle, Handle>) {
+    if remap.is_empty() {
+        return;
+    }
+    for e in entities.iter_mut() {
+        let EntityKind::Hatch(h) = &e.kind else { continue };
+        if !h.associative || h.loops.iter().all(|l| l.sources.is_empty()) {
+            continue;
+        }
+        let relinked = h.loops.iter().any(|l| l.sources.iter().any(|s| remap.contains_key(s)));
+        if !relinked {
+            continue;
+        }
+        let EntityKind::Hatch(h) = &mut e.kind else { continue };
+        for l in &mut h.loops {
+            for s in &mut l.sources {
+                if let Some(&mapped) = remap.get(s) {
+                    *s = mapped;
+                }
+            }
+        }
+    }
 }
 
 /// Create the array: associative (one block reference) or separate copies. Returns the JSON
