@@ -1770,6 +1770,12 @@ fn read_budgeted(bytes: &[u8], mut table_cells_left: usize) -> Result<Drawing> {
             d.bump_handseed(h);
         }
     }
+    // Every record's own current handle is captured, own file or foreign: a file CADCraft
+    // wrote itself may itself carry a handle this mechanism kept from a yet-earlier foreign
+    // save (its own next handle still numbers table records and objects above it on top of
+    // that, #495), and re-saving it must keep asking for that same handle every time, not
+    // only the first time it was foreign.
+    d.preserved_handles = preserved_record_handles(&secs);
     let mut skipped = std::collections::BTreeMap::new();
     count_skipped(&mut skipped, "(no section)", outside_sections(&tags));
     for s in &secs {
@@ -1809,6 +1815,75 @@ fn read_budgeted(bytes: &[u8], mut table_cells_left: usize) -> Result<Drawing> {
     crate::dxf_xclip::resolve(&mut d)?;
     d.skipped_records = skipped;
     Ok(d)
+}
+
+/// A dictionary's entries: (key, handle), from its `3`/`350`/`360` groups.
+fn dict_entries(tags: &[Tag]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut key: Option<String> = None;
+    for t in tags.iter().take_while(|t| t.code < 1000) {
+        match t.code {
+            3 => key = Some(t.str()),
+            350 | 360 => {
+                if let Some(k) = key.take() {
+                    out.push((k, t.str()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Handles of table records and well-known OBJECTS-section entries a foreign file had, by role
+/// (an upper-case kind and name): reused on save instead of a fresh counter (#1861, gaps FF7).
+/// `VPORT` (whose name can repeat for a tiled configuration) and unnamed STYLE records (shape
+/// files) are left out: there is no unique name to key them by, so they always get a freshly
+/// numbered handle instead of an arbitrarily-picked one.
+fn preserved_record_handles(secs: &[cadcraft_dxf::Section]) -> std::collections::BTreeMap<(String, String), Handle> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut put = |kind: &str, name: &str, h: Option<String>| {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(h) = h.and_then(|h| Handle::parse_hex(h.trim())) {
+            out.entry((kind.to_ascii_uppercase(), name.to_ascii_uppercase())).or_insert(h);
+        }
+    };
+    for s in secs.iter().filter(|s| s.name == "TABLES") {
+        for (kind, tg) in records(&s.tags) {
+            let t = T(&tg);
+            let h = t.s(5).or_else(|| t.s(105));
+            match kind.as_str() {
+                "TABLE" => put("TABLE", &t.s(2).unwrap_or_default(), h),
+                "ENDTAB" | "VPORT" => {}
+                _ => put(&kind, &t.s(2).unwrap_or_default(), h),
+            }
+        }
+    }
+    for s in secs.iter().filter(|s| s.name == "OBJECTS") {
+        let recs = records(&s.tags);
+        let by_handle: HashMap<String, &[Tag]> =
+            recs.iter().filter_map(|(_, tg)| Some((T(tg).s(5)?.trim().to_ascii_uppercase(), tg.as_slice()))).collect();
+        let Some((_, root_tags)) = recs.first().filter(|(k, _)| k == "DICTIONARY" || k == "ACDBDICTIONARYWDFLT") else { continue };
+        put("NOD", "ROOT", T(root_tags).s(5));
+        for (key, h) in dict_entries(root_tags) {
+            put("NOD", &key, Some(h.clone()));
+            let member_kind = match key.to_ascii_uppercase().as_str() {
+                "ACAD_GROUP" => "GROUP",
+                "ACAD_MLEADERSTYLE" => "MLEADERSTYLE",
+                "ACAD_TABLESTYLE" => "TABLESTYLE",
+                "ACAD_LAYOUT" => "LAYOUT",
+                _ => continue,
+            };
+            let Some(sub_tags) = by_handle.get(&h.trim().to_ascii_uppercase()) else { continue };
+            for (mname, mh) in dict_entries(sub_tags) {
+                put(member_kind, &mname, Some(mh));
+            }
+        }
+    }
+    out
 }
 
 /// Read the BLOCKS section: the xref paths of external blocks, then each block's entities.

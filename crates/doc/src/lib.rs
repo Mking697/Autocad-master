@@ -141,6 +141,15 @@ pub struct Drawing {
     /// by that line's handle (mirrors `Dimension::assoc` but as a side table, since `Line` is a
     /// shared entity used everywhere else as a plain line). See [`CenterAssoc`].
     pub center_assoc: BTreeMap<Handle, CenterAssoc>,
+    /// Handles table records and well-known OBJECTS-section entries (dictionaries, groups,
+    /// multileader/table styles, layouts) had in a file CADCraft did not write itself, by role
+    /// (an upper-case kind, e.g. `LAYER` or `GROUP`, and an upper-case name); reused on save
+    /// instead of renumbering them from a fresh counter (#1861, gaps FF7). Entity handles are
+    /// kept through [`Entity::handle`] instead, not here. Roles whose name can repeat in one
+    /// file (VPORT; a STYLE record with no name, an unnamed shape-file style) are left out, so
+    /// those always get a freshly numbered handle. Never written to a file directly: it only
+    /// guides which handle a written record asks for.
+    pub preserved_handles: BTreeMap<(String, String), Handle>,
 }
 
 impl PartialEq for Drawing {
@@ -173,6 +182,7 @@ impl PartialEq for Drawing {
             && self.refedit == other.refedit
             && self.skipped_records == other.skipped_records
             && self.center_assoc == other.center_assoc
+            && self.preserved_handles == other.preserved_handles
     }
 }
 
@@ -235,6 +245,7 @@ impl Drawing {
             refedit: None,
             skipped_records: BTreeMap::new(),
             center_assoc: BTreeMap::new(),
+            preserved_handles: BTreeMap::new(),
         }
     }
 

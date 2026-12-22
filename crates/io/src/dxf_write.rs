@@ -22,6 +22,13 @@ struct W {
     /// Persistent reactors of boundary objects: each source object of an associative hatch →
     /// the hatches (groups `{ACAD_REACTORS 330 …}`), from [`hatch_reactors`].
     reactors: HashMap<Handle, Vec<String>>,
+    /// Handles a foreign file's table records and named OBJECTS-section entries had, by role
+    /// (see [`cadcraft_doc::Drawing::preserved_handles`]), as hex text.
+    preserved: HashMap<(String, String), String>,
+    /// Every handle already handed out (fresh or reused from `preserved`), so a source file
+    /// with two records that collided on the same original handle never writes it twice: the
+    /// second asker falls back to a fresh one instead (hostile input, never a silent duplicate).
+    used: std::collections::HashSet<String>,
 }
 
 impl W {
@@ -44,9 +51,39 @@ impl W {
         self.f(c + 10, p.y);
     }
     fn h(&mut self) -> String {
-        let h = format!("{:X}", self.next);
-        self.next = self.next.saturating_add(1);
-        h
+        // The counter must skip any value `h_named` already handed out by reusing a source
+        // file's original handle (those aren't necessarily above `next`'s starting point once
+        // a record's original handle keeps getting reused across repeated saves) — otherwise
+        // two different records could silently end up sharing one handle. Bounded by the
+        // number of handles ever preserved, plus one, so a hostile file can't hang this in a
+        // loop; if that many collisions still happen (impossible except by `next` wrapping at
+        // u64::MAX) the last value is used as is rather than looping forever.
+        let mut tries = self.preserved.len().saturating_add(1);
+        loop {
+            let h = format!("{:X}", self.next);
+            self.next = self.next.saturating_add(1);
+            if self.used.insert(h.clone()) || tries == 0 {
+                return h;
+            }
+            tries -= 1;
+        }
+    }
+    /// A handle for a named table record or OBJECTS-section entry: the one it had in the
+    /// source file when that is known and not already spoken for (a hostile file can have two
+    /// records sharing one handle; the second one falls back to a fresh handle rather than
+    /// duplicating it), else a fresh one. `name` empty always gets a fresh handle (there is no
+    /// identity to key it by, e.g. an unnamed shape-file STYLE record).
+    fn h_named(&mut self, kind: &str, name: &str) -> String {
+        let name = name.trim();
+        if !name.is_empty() {
+            let key = (kind.to_ascii_uppercase(), name.to_ascii_uppercase());
+            if let Some(h) = self.preserved.get(&key).cloned()
+                && self.used.insert(h.clone())
+            {
+                return h;
+            }
+        }
+        self.h()
     }
     /// A `102 {NAME` … `102 }` group of handles.
     fn group(&mut self, name: &str, code: i32, handles: &[&str]) {
@@ -204,7 +241,15 @@ fn annotative_xdata(w: &mut W) {
 
 /// Override (`ACAD` DSTYLE) and associativity (`CADCRAFT` ASSOC) xdata of a dimension.
 fn dim_xdata(w: &mut W, dm: &Dimension, cx: &Ctx) {
-    let mut ov = W { t: Vec::new(), next: 0, pstyles: HashMap::new(), layers: HashMap::new(), reactors: HashMap::new() };
+    let mut ov = W {
+        t: Vec::new(),
+        next: 0,
+        pstyles: HashMap::new(),
+        layers: HashMap::new(),
+        reactors: HashMap::new(),
+        preserved: HashMap::new(),
+        used: std::collections::HashSet::new(),
+    };
     let mut sah = false;
     for (k, v) in &dm.overrides {
         let Some(field) = DimStyle::field_name(k) else { continue };
@@ -1760,7 +1805,7 @@ fn vport_table(w: &mut W, d: &Drawing, ext: Bounds2) {
     let th = table_head(w, "VPORT", records.len());
     let finite = |p: Vec2, or: Vec2| if p.is_finite() { p } else { or };
     for (name, t) in records {
-        record_head(w, "VPORT", &th, "AcDbViewportTableRecord");
+        record_head(w, "VPORT", &th, "AcDbViewportTableRecord", name);
         w.s(2, name);
         w.i(70, 0);
         w.p2(10, finite(t.min, Vec2::ZERO));
@@ -1781,7 +1826,7 @@ fn vport_table(w: &mut W, d: &Drawing, ext: Bounds2) {
 }
 
 fn table_head(w: &mut W, name: &str, count: usize) -> String {
-    let h = w.h();
+    let h = w.h_named("TABLE", name);
     w.s(0, "TABLE");
     w.s(2, name);
     w.s(5, h.clone());
@@ -1791,8 +1836,8 @@ fn table_head(w: &mut W, name: &str, count: usize) -> String {
     h
 }
 
-fn record_head(w: &mut W, kind: &str, owner: &str, subclass: &str) -> String {
-    let h = w.h();
+fn record_head(w: &mut W, kind: &str, owner: &str, subclass: &str, name: &str) -> String {
+    let h = w.h_named(kind, name);
     w.s(0, kind);
     w.s(if kind == "DIMSTYLE" { 105 } else { 5 }, h.clone());
     w.s(330, owner);
@@ -1845,10 +1890,12 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
         pstyles: HashMap::new(),
         layers: HashMap::new(),
         reactors: hatch_reactors(d),
+        preserved: d.preserved_handles.iter().map(|((k, n), h)| ((k.clone(), n.clone()), h.hex())).collect(),
+        used: std::collections::HashSet::new(),
     };
     // Pre-allocate handles for block records.
     let paper_layouts = d.paper_space_layouts();
-    let ms_br = w.h();
+    let ms_br = w.h_named("BLOCK_RECORD", "*Model_Space");
     // Xrefs are saved as references: without their objects and the symbols that came with them.
     let saved_view = crate::dxf_xref::saved_view(d);
     let d = saved_view.as_ref().unwrap_or(d);
@@ -1857,7 +1904,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
         .enumerate()
         .map(|(i, l)| (if i == 0 { "*Paper_Space".to_string() } else { format!("*Paper_Space{}", i - 1) }, String::new(), *l))
         .collect();
-    let ps_brs: Vec<(String, String, &Layout)> = ps_brs.into_iter().map(|(n, _, l)| (n, w.h(), l)).collect();
+    let ps_brs: Vec<(String, String, &Layout)> = ps_brs.into_iter().map(|(n, _, l)| (n.clone(), w.h_named("BLOCK_RECORD", &n), l)).collect();
     let dim_plan = dim_block_plan(d);
     let mut user_blocks: Vec<(String, String, &Block)> = d
         .blocks
@@ -1866,7 +1913,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
         .map(|b| (b.name.clone(), String::new(), b.as_ref()))
         .collect();
     user_blocks.iter_mut().for_each(|b| b.1 = format!("{:X}", 0));
-    let user_blocks: Vec<(String, String, &Block)> = user_blocks.into_iter().map(|(n, _, b)| (n, w.h(), b)).collect();
+    let user_blocks: Vec<(String, String, &Block)> = user_blocks.into_iter().map(|(n, _, b)| (n.clone(), w.h_named("BLOCK_RECORD", &n), b)).collect();
     let mut cx = Ctx { paper_views: paper_views(d), target, ..Ctx::default() };
     cx.block_records = user_blocks.iter().map(|(n, h, _)| (n.to_ascii_uppercase(), h.clone())).collect();
     // Dimension blocks.
@@ -1990,14 +2037,14 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     }
     let default_table_style = [TableStyle::default()];
     let table_styles: &[TableStyle] = if d.table_styles.is_empty() { &default_table_style } else { &d.table_styles };
-    cx.table_styles = table_styles.iter().map(|s| (s.name.clone(), w.h())).collect();
+    cx.table_styles = table_styles.iter().map(|s| (s.name.clone(), w.h_named("TABLESTYLE", &s.name))).collect();
     let default_mleader_style = [MLeaderStyle::default()];
     let mleader_styles: &[MLeaderStyle] = if d.mleader_styles.is_empty() { &default_mleader_style } else { &d.mleader_styles };
-    cx.mleader_styles = mleader_styles.iter().map(|s| (s.name.clone(), w.h())).collect();
-    let root_dict = w.h();
-    let group_dict = w.h();
-    let layout_dict = w.h();
-    let table_style_dict = w.h();
+    cx.mleader_styles = mleader_styles.iter().map(|s| (s.name.clone(), w.h_named("MLEADERSTYLE", &s.name))).collect();
+    let root_dict = w.h_named("NOD", "ROOT");
+    let group_dict = w.h_named("NOD", "ACAD_GROUP");
+    let layout_dict = w.h_named("NOD", "ACAD_LAYOUT");
+    let table_style_dict = w.h_named("NOD", "ACAD_TABLESTYLE");
     // CADCraft data in XRECORDs of the named object dictionary: (key, handle, text chunks).
     let mut xrecords: Vec<(&str, String, Vec<String>)> = Vec::new();
     // The drawing's own next handle: table records and objects are numbered above it, so
@@ -2025,10 +2072,10 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
         xrecords.push((dxf_ext::ANNOTATION_KEY, w.h(), chunks));
     }
     // The annotation scale list: the ACAD_SCALELIST dictionary of SCALE objects.
-    let scale_dict = w.h();
+    let scale_dict = w.h_named("NOD", "ACAD_SCALELIST");
     let scales: Vec<(&cadcraft_doc::AnnoScale, String)> = d.scales.iter().filter(|s| s.is_valid()).map(|s| (s, w.h())).collect();
     // Plot style names used by layers and objects (Normal always), each a placeholder object.
-    let pstyle_dict = w.h();
+    let pstyle_dict = w.h_named("NOD", dxf_ext::PLOT_STYLE_NAMES_KEY);
     let mut pstyle_names: Vec<String> = vec![cadcraft_doc::NORMAL_STYLE.to_string()];
     let named = d.layers.iter().map(|l| l.plot_style.as_str()).chain(every.iter().map(|e| e.common.plot_style.as_str()));
     for n in named {
@@ -2040,8 +2087,8 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     }
     let pstyles: Vec<(String, String)> = pstyle_names.into_iter().map(|n| (n, w.h())).collect();
     w.pstyles = pstyles.iter().map(|(n, h)| (n.to_ascii_uppercase(), h.clone())).collect();
-    let model_layout = w.h();
-    let layout_handles: Vec<String> = ps_brs.iter().map(|_| w.h()).collect();
+    let model_layout = w.h_named("LAYOUT", "Model");
+    let layout_handles: Vec<String> = ps_brs.iter().map(|(_, _, l)| w.h_named("LAYOUT", &l.name)).collect();
 
     // ---------------- HEADER ----------------
     w.s(0, "SECTION");
@@ -2118,7 +2165,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     let mut ltype_style_refs: Vec<(usize, Option<String>, bool)> = Vec::new();
     let th = table_head(&mut w, "LTYPE", d.linetypes.len());
     for lt in &d.linetypes {
-        let h = record_head(&mut w, "LTYPE", &th, "AcDbLinetypeTableRecord");
+        let h = record_head(&mut w, "LTYPE", &th, "AcDbLinetypeTableRecord", &lt.name);
         ltype_handles.entry(lt.name.to_ascii_uppercase()).or_insert(h.clone());
         cx.ltypes.entry(lt.name.to_ascii_uppercase()).or_insert(h);
         w.s(2, &lt.name);
@@ -2156,7 +2203,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     // LAYER
     let th = table_head(&mut w, "LAYER", d.layers.len());
     for l in &d.layers {
-        let lh = record_head(&mut w, "LAYER", &th, "AcDbLayerTableRecord");
+        let lh = record_head(&mut w, "LAYER", &th, "AcDbLayerTableRecord", &l.name);
         w.layers.insert(l.name.to_ascii_uppercase(), lh);
         w.s(2, &l.name);
         // 16 | 32: an xref's layer (`xref|name`), externally dependent and resolved.
@@ -2202,7 +2249,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     }
     let th = table_head(&mut w, "STYLE", d.text_styles.len() + shape_files.len());
     for s in &d.text_styles {
-        let h = record_head(&mut w, "STYLE", &th, "AcDbTextStyleTableRecord");
+        let h = record_head(&mut w, "STYLE", &th, "AcDbTextStyleTableRecord", &s.name);
         cx.styles.entry(s.name.to_ascii_uppercase()).or_insert(h);
         w.s(2, &s.name);
         // 70 bit 4: vertical; 71 bits 2/4: backwards / upside down.
@@ -2228,7 +2275,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     }
     let mut shape_handles: HashMap<String, String> = HashMap::new();
     for f in &shape_files {
-        let h = record_head(&mut w, "STYLE", &th, "AcDbTextStyleTableRecord");
+        let h = record_head(&mut w, "STYLE", &th, "AcDbTextStyleTableRecord", "");
         shape_handles.insert(f.to_ascii_uppercase(), h);
         w.s(2, "");
         w.i(70, 1);
@@ -2253,7 +2300,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     // VIEW: named views (DXF Reference, VIEW). A view's layer state is CADCraft xdata.
     let th = table_head(&mut w, "VIEW", d.views.len());
     for v in &d.views {
-        record_head(&mut w, "VIEW", &th, "AcDbViewTableRecord");
+        record_head(&mut w, "VIEW", &th, "AcDbViewTableRecord", &v.name);
         w.s(2, &v.name);
         w.i(70, i64::from(v.layout.is_some()));
         w.f(40, v.height);
@@ -2283,7 +2330,7 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     // UCS: named user coordinate systems (DXF Reference, UCS).
     let th = table_head(&mut w, "UCS", d.ucss.len());
     for u in &d.ucss {
-        record_head(&mut w, "UCS", &th, "AcDbUCSTableRecord");
+        record_head(&mut w, "UCS", &th, "AcDbUCSTableRecord", &u.name);
         w.s(2, &u.name);
         w.i(70, 0);
         w.p(10, u.origin);
@@ -2296,14 +2343,14 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     let apps = ["ACAD", dxf_ext::APP, "AcadAnnotative", dxf_ext::LAYER_TRANSPARENCY_APP, dxf_ext::LAYER_DESCRIPTION_APP];
     let th = table_head(&mut w, "APPID", apps.len());
     for app in apps {
-        record_head(&mut w, "APPID", &th, "AcDbRegAppTableRecord");
+        record_head(&mut w, "APPID", &th, "AcDbRegAppTableRecord", app);
         w.s(2, app);
         w.i(70, 0);
     }
     w.s(0, "ENDTAB");
     // DIMSTYLE
     let th = {
-        let h = w.h();
+        let h = w.h_named("TABLE", "DIMSTYLE");
         w.s(0, "TABLE");
         w.s(2, "DIMSTYLE");
         w.s(5, h.clone());
@@ -2315,12 +2362,20 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
         h
     };
     for s in &d.dim_styles {
-        record_head(&mut w, "DIMSTYLE", &th, "AcDbDimStyleTableRecord");
+        record_head(&mut w, "DIMSTYLE", &th, "AcDbDimStyleTableRecord", &s.name);
         w.s(2, &s.name);
         w.i(70, 0);
         let v = serde_json::to_value(s).unwrap_or_default();
         let defaults = serde_json::to_value(DimStyle::default()).unwrap_or_default();
-        let mut newer = W { t: Vec::new(), next: 0, pstyles: HashMap::new(), layers: HashMap::new(), reactors: HashMap::new() };
+        let mut newer = W {
+            t: Vec::new(),
+            next: 0,
+            pstyles: HashMap::new(),
+            layers: HashMap::new(),
+            reactors: HashMap::new(),
+            preserved: HashMap::new(),
+            used: std::collections::HashSet::new(),
+        };
         for (field, code, kind) in dxf_ext::DIM_CODES {
             let Some(enc) = v.get(*field).and_then(|x| cx.encode(*kind, x)) else { continue };
             // DIMPOST is written even when empty: a reader that defaults a missing one to "<>"
@@ -2448,8 +2503,10 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     // Generated geometry entities (dimension, arrowhead and table blocks) need handles.
     for (_, _, ents) in dim_defs.iter_mut().chain(arrow_defs.iter_mut()).chain(table_defs.iter_mut()) {
         for e in ents.iter_mut().filter(|e| e.handle.0 == 0) {
-            e.handle = Handle(w.next);
-            w.next = w.next.saturating_add(1);
+            // Through `h()`, not `next` directly: a preserved handle `h_named` reused after
+            // `next` passed its position doesn't advance `next`, so it can still coincide with
+            // an already-used handle otherwise (#1861).
+            e.handle = Handle::parse_hex(&w.h()).unwrap_or_default();
         }
     }
     for (n, h, ents) in &dim_defs {
@@ -2480,8 +2537,8 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     // Groups (members that still exist) and multileader styles.
     let group_owner = group_dict.clone();
     let written: std::collections::HashSet<String> = w.t.iter().filter(|t| t.code == 5).map(Tag::str).collect();
-    let groups: Vec<(&Group, String)> = d.groups.iter().filter(|g| !g.name.is_empty()).map(|g| (g, w.h())).collect();
-    let mleader_dict = w.h();
+    let groups: Vec<(&Group, String)> = d.groups.iter().filter(|g| !g.name.is_empty()).map(|g| (g, w.h_named("GROUP", &g.name))).collect();
+    let mleader_dict = w.h_named("NOD", "ACAD_MLEADERSTYLE");
     let mleader_handles: Vec<String> = cx.mleader_styles.iter().map(|(_, h)| h.clone()).collect();
     w.s(0, "SECTION");
     w.s(2, "OBJECTS");
@@ -2748,7 +2805,10 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
     w.t.extend(crate::dxf_image::objects(&cx.images, &root_dict));
     w.s(0, "ENDSEC");
     w.s(0, "EOF");
-    let seed = format!("{:X}", w.next);
+    // A genuinely free handle, not just `w.next` as it stands: a preserved handle reused by
+    // `h_named` after `next` passed its position doesn't advance `next`, so `next` itself can
+    // coincide with an already-used handle (#1861).
+    let seed = w.h();
     if let Some(t) = w.t.get_mut(seed_pos + 1) {
         *t = Tag::s(5, seed);
     }
@@ -2977,6 +3037,8 @@ pub fn entity_groups(d: &Drawing, e: &Entity) -> (String, Vec<Tag>) {
         pstyles: HashMap::new(),
         layers: HashMap::new(),
         reactors: HashMap::new(),
+        preserved: HashMap::new(),
+        used: std::collections::HashSet::new(),
     };
     let cx = Ctx { target: Version::R2018, ..Ctx::default() };
     let paper = d.space_of(e.handle).is_some_and(|s| !matches!(s, cadcraft_doc::Space::Model));
