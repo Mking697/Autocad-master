@@ -202,6 +202,41 @@ fn xref_palette_background_menu() {
     assert!(!app.ui.docking.layout.contains(&cadcraft_ui_egui::docking::Panel::ExternalRefs), "Hide Palette actually closed the dock");
 }
 
+/// The Layers palette's background menu (closes part of #U7): Layer Properties Manager..., Show
+/// All Layers, Thaw All Layers and Previous Layer always offered, Unisolate All Layers disabled
+/// until LAYISO has something to restore, and Hide Palette. Choosing items runs the real commands.
+#[test]
+fn layer_palette_background_menu() {
+    let mut app = app();
+    app.run("layer.new", json!({ "name": "Walls" })).unwrap();
+    let line = app.run("line", json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+    app.run("select", json!({ "handles": [line["handles"][0].clone()] })).unwrap();
+
+    let g = sm::layer_palette_entries(&app);
+    for l in ["Layer Properties Manager...", "Show All Layers", "Thaw All Layers", "Previous Layer"] {
+        assert!(find(&g, l).is_some_and(|(_, e)| e), "{l} missing or disabled in {:?}", flatten(&g));
+    }
+    assert!(find(&g, "Unisolate All Layers").is_some_and(|(_, e)| !e), "nothing isolated yet");
+    assert!(find(&g, "Hide Palette").is_some_and(|(_, e)| e));
+
+    app.run("layer.set", json!({ "name": "Walls", "on": false })).unwrap();
+    choose(&mut app, &g, "Show All Layers");
+    let walls_on = |app: &CadApp| app.session.doc().unwrap().layers.iter().find(|l| l.name == "Walls").unwrap().on;
+    assert!(walls_on(&app), "the background menu's Show All Layers actually ran LAYON and turned Walls back on");
+
+    app.run("layiso", json!({ "handles": [line["handles"][0].clone()] })).unwrap();
+    let g = sm::layer_palette_entries(&app);
+    let (id, enabled) = find(&g, "Unisolate All Layers").unwrap();
+    assert!(enabled, "LAYISO left a snapshot to restore");
+    sm::choose(&mut app, &egui::Context::default(), &id);
+    assert!(walls_on(&app), "the background menu's Unisolate All Layers actually ran LAYUNISO and restored Walls");
+
+    assert!(app.ui.docking.layout.contains(&cadcraft_ui_egui::docking::Panel::Layers), "the Layers palette is docked by default");
+    let g = sm::layer_palette_entries(&app);
+    choose(&mut app, &g, "Hide Palette");
+    assert!(!app.ui.docking.layout.contains(&cadcraft_ui_egui::docking::Panel::Layers), "Hide Palette actually closed the dock");
+}
+
 #[test]
 fn every_id_is_a_command() {
     let mut app = app();
@@ -214,6 +249,7 @@ fn every_id_is_a_command() {
     all.extend(flatten(&sm::layer_entries(&app, "0")));
     all.extend(flatten(&sm::properties_entries(&app)));
     all.extend(flatten(&sm::xref_entries(&app)));
+    all.extend(flatten(&sm::layer_palette_entries(&app)));
     for (label, id, _) in &all {
         let command = id.strip_prefix("run:").and_then(|r| r.split_once(':')).map_or(id.as_str(), |(c, _)| c);
         let special = ["drawing:", "layout:", "cmdline:"].iter().any(|p| id.starts_with(p));

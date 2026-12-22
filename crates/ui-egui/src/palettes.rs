@@ -374,7 +374,7 @@ pub fn right_palettes(app: &mut CadApp, ui: &mut egui::Ui) {
     });
 }
 
-pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
+pub fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     section_header(ui, "Layers");
     // Layer tools row.

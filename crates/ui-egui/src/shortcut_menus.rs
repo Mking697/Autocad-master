@@ -156,6 +156,31 @@ pub fn layer_entries(app: &CadApp, name: &str) -> Vec<Vec<Entry>> {
     groups
 }
 
+/// The Layers palette's background menu: the Layer Properties Manager (its own New Layer tool,
+/// filters and layer states, none of which need a layer already selected), Show All Layers
+/// (LAYON + LAYTHW, undoing a stray Off/Freeze) and Previous Layer, Unisolate All Layers (enabled
+/// only once LAYISO left something to restore), and hiding the palette. Closes part of #U7: the
+/// palette's rows already had their own menu ([`layer_entries`], reached through
+/// [`crate::palettes::layers_section`]'s own `context_menu`); the empty area below them, or a
+/// drawing with nothing but layer 0, had none.
+pub fn layer_palette_entries(app: &CadApp) -> Vec<Vec<Entry>> {
+    let mut groups = Vec::new();
+    push(&mut groups, item(app, "ui.dialog.layers", Some("Layer Properties Manager...")).into_iter().collect());
+    push(
+        &mut groups,
+        [item(app, "layon", Some("Show All Layers")), item(app, "laythw", Some("Thaw All Layers")), item(app, "layerp", None)]
+            .into_iter()
+            .flatten()
+            .collect(),
+    );
+    let isolated = app.session.doc().is_ok_and(|d| !d.header.str("CADCRAFT_LAYISO", "").is_empty());
+    let uniso = item(app, "layuniso", Some("Unisolate All Layers"))
+        .map(|e| if let Entry::Item { label, id, shortcut, .. } = e { Entry::Item { label, id, shortcut, enabled: isolated } } else { e });
+    push(&mut groups, uniso.into_iter().collect());
+    push(&mut groups, run("Hide Palette", "ui.dock", json!({ "operation": "close", "panel": "layers" })).into_iter().collect());
+    groups
+}
+
 /// The Properties palette's menu: Quick Select, Select All, Deselect All, and hiding the palette.
 pub fn properties_entries(app: &CadApp) -> Vec<Vec<Entry>> {
     let mut groups = Vec::new();

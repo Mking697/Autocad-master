@@ -427,10 +427,9 @@ impl DockContent<Panel> for Panels<'_> {
                 });
             }
             Panel::Layers => {
-                egui::ScrollArea::vertical()
-                    .id_salt("dock-layers")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| crate::palettes::layers_section(app, ui));
+                egui::ScrollArea::vertical().id_salt("dock-layers").auto_shrink([false, false]).show(ui, |ui| {
+                    crate::shortcut_menus::palette(app, ui, crate::palettes::layers_section, crate::shortcut_menus::layer_palette_entries);
+                });
             }
             Panel::Properties => {
                 egui::ScrollArea::vertical().id_salt("dock-properties").auto_shrink([false, false]).show(ui, |ui| {
