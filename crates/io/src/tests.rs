@@ -2394,16 +2394,17 @@ fn svg_hidden_and_defs_subtrees_are_skipped() {
     assert_eq!(kinds(&d), ["Polyline"]);
 }
 
-/// #627: what the reader doesn't read yet (text, raster images, `<use>` copies, style sheets)
-/// is named in a read note instead of being left out silently; what isn't drawn
-/// (in `<defs>` or hidden) isn't counted.
+/// #627: what the reader doesn't read yet (text, raster images, unresolved `<use>` copies,
+/// style sheets) is named in a read note instead of being left out silently; what isn't
+/// drawn (in `<defs>` or hidden) isn't counted.
 #[test]
 fn svg_left_out_content_is_noted() {
     let svg = format!(
-        "{SVG_PAGE}<defs><style>.a {{ stroke: red }}</style><text>in defs</text><rect id=\"r\" width=\"1\" height=\"1\"/></defs>\
-         <text x=\"0\" y=\"5\">one</text><text x=\"0\" y=\"8\"><tspan>two</tspan></text><text display=\"none\">hidden</text>\
-         <image href=\"a.png\" width=\"2\" height=\"2\"/><use href=\"#r\"/><use href=\"#r\" x=\"3\"></use>\
-         <rect x=\"6\" y=\"1\" width=\"4\" height=\"3\"/></svg>"
+        "{SVG_PAGE}{}",
+        r##"<defs><style>.a { stroke: red }</style><text>in defs</text><rect id="r" width="1" height="1"/></defs>
+         <text x="0" y="5">one</text><text x="0" y="8"><tspan>two</tspan></text><text display="none">hidden</text>
+         <image href="a.png" width="2" height="2"/><use href="#missing"/><use xlink:href="other.svg#frag"></use>
+         <rect x="6" y="1" width="4" height="3"/></svg>"##
     );
     let d = read(svg.as_bytes(), "left-out.svg").unwrap();
     assert_eq!(kinds(&d), ["Polyline"]);
@@ -2414,6 +2415,63 @@ fn svg_left_out_content_is_noted() {
     );
     let plain = read(format!("{SVG_PAGE}<rect x=\"1\" y=\"1\" width=\"4\" height=\"3\"/></svg>").as_bytes(), "a.svg").unwrap();
     assert!(plain.read_notes.is_empty(), "{:?}", plain.read_notes);
+}
+
+/// FF14: `<use href="#id">` replays the referenced element's geometry at `x`/`y`, composed
+/// with the `<use>`'s own `transform` on top of whatever mapping already applies where the
+/// `<use>` itself sits (so a `<use>` inside a scaled/translated `<g>` scales and moves too).
+#[test]
+fn svg_use_copies_the_referenced_geometry_at_its_offset() {
+    let svg = format!("{SVG_PAGE}{}", r##"<defs><rect id="r" x="0" y="0" width="2" height="3"/></defs><use href="#r" x="5" y="1"/></svg>"##);
+    let d = read(svg.as_bytes(), "use.svg").unwrap();
+    assert!(d.read_notes.is_empty(), "{:?}", d.read_notes);
+    assert_eq!(kinds(&d), ["Polyline"]);
+    let r = first(&d, |k| if let EntityKind::LwPolyline(p) = k { Some(p.clone()) } else { None });
+    let got: Vec<Vec2> = r.vertices.iter().map(|v| v.p).collect();
+    // x=5 y=1 in a document with no viewBox maps 1:1 to user space before the Y flip.
+    let want = [Vec2::new(5.0, 9.0), Vec2::new(7.0, 9.0), Vec2::new(7.0, 6.0), Vec2::new(5.0, 6.0)];
+    for (g, w) in got.iter().zip(want.iter()) {
+        assert!((*g - *w).len() < 1e-9, "{g:?} vs {w:?}");
+    }
+}
+
+/// `xlink:href` (the pre-SVG2 attribute) resolves exactly like `href`, and a `<use>` can
+/// reference an element declared *after* it in document order, not only one above it.
+#[test]
+fn svg_use_accepts_xlink_href_and_forward_references() {
+    let svg = format!("{SVG_PAGE}{}", r##"<use xlink:href="#later"/><rect id="later" x="0" y="0" width="4" height="2"/></svg>"##);
+    let d = read(svg.as_bytes(), "fwd.svg").unwrap();
+    assert!(d.read_notes.is_empty(), "{:?}", d.read_notes);
+    // The `<use>` copy, plus `later` itself drawn where it sits (it isn't inside `<defs>`).
+    assert_eq!(kinds(&d), ["Polyline", "Polyline"]);
+}
+
+/// A cyclic `<use>` chain (`a` uses `b`, `b` uses `a`) never recurses forever: the repeat is
+/// detected and that copy is left out, exactly like an unresolved reference.
+#[test]
+fn svg_cyclic_use_chain_does_not_panic_or_hang() {
+    let svg = format!("{SVG_PAGE}{}", r##"<defs><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></defs><use href="#a"/></svg>"##);
+    let d = read(svg.as_bytes(), "cycle.svg").unwrap();
+    assert!(kinds(&d).is_empty(), "{:?}", kinds(&d));
+    assert_eq!(d.read_notes.len(), 1, "{:?}", d.read_notes);
+}
+
+/// A `<use>` chain nested deeper than CADCraft will follow is left out rather than walked
+/// indefinitely, and a `<use>` targeting a `<symbol>`/nested `<svg>` (its own viewport, not
+/// implemented) is left out too, never mis-rendered.
+#[test]
+fn svg_use_depth_guard_and_unsupported_targets_do_not_panic() {
+    let mut defs = String::new();
+    for i in 0..40 {
+        let body = if i == 0 { r##"<rect width="1" height="1"/>"##.to_string() } else { format!(r##"<use href="#g{}"/>"##, i - 1) };
+        defs.push_str(&format!(r##"<g id="g{i}">{body}</g>"##));
+    }
+    let svg = format!(
+        "{SVG_PAGE}<defs>{defs}{}",
+        r##"<symbol id="s"><rect width="1" height="1"/></symbol></defs><use href="#g39"/><use href="#s"/></svg>"##
+    );
+    let d = read(svg.as_bytes(), "deep.svg").unwrap();
+    assert!(kinds(&d).is_empty(), "too-deep and unsupported `<use>`s should both be left out: {:?}", kinds(&d));
 }
 
 #[test]

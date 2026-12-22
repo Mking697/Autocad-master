@@ -3,15 +3,19 @@
 //! Reads shapes (`rect` — including rounded corners via `rx`/`ry` — `circle`, `ellipse`,
 //! `line`, `polyline`, `polygon`), `path` outlines (`M L H V C S Q T A Z`, absolute and
 //! relative), `g` grouping with `transform` attributes, `viewBox` and unit-bearing
-//! `width`/`height`, and Inkscape layers (`inkscape:groupmode="layer"`). Geometry becomes
-//! centre-line entities in millimetres with the page's top-left corner at the origin and Y
-//! pointing up — where a laser or pen job wants it.
+//! `width`/`height`, Inkscape layers (`inkscape:groupmode="layer"`), and `<use>` elements
+//! that reference a `<defs>`-declared (or any `id`-bearing) element by `href`/`xlink:href`,
+//! with the `<use>`'s own `x`/`y`/`transform` composed on top of the referenced geometry's.
+//! A `<use>` that targets `<symbol>`/`<svg>` (its own nested viewport, not implemented),
+//! that cannot be resolved, or that would cycle or nest too deep is named in a read note
+//! instead. Geometry becomes centre-line entities in millimetres with the page's top-left
+//! corner at the origin and Y pointing up — where a laser or pen job wants it.
 //!
-//! Not read (each is a follow-up): CSS class rules (`<style>`), `use` references, fills,
-//! gradients and hatch patterns, text, embedded raster images, and elliptical arcs under
-//! non-uniform transforms (those are flattened into line segments instead of losing the
-//! shape). What the drawing shows of those (all but fills, gradients and patterns) is named
-//! in a read note, so it is never left out silently.
+//! Not read (each is a follow-up): CSS class rules (`<style>`), fills, gradients and hatch
+//! patterns, text, embedded raster images, and elliptical arcs under non-uniform transforms
+//! (those are flattened into line segments instead of losing the shape). What the drawing
+//! shows of those (all but fills, gradients and patterns) is named in a read note, so it is
+//! never left out silently.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -41,6 +45,17 @@ const MAX_ARC_CHORDS: usize = 10_000;
 /// Generated vertices retained across the whole document (all paths and shapes), so repeated
 /// arc/curve flattening cannot amplify a compact input into unbounded geometry.
 const MAX_TOTAL_VERTS: usize = 8_000_000;
+/// `<use>` resolution chain depth (also the cycle guard: a `<use>` already being expanded
+/// that appears again in its own chain stops instead of recursing forever).
+const MAX_USE_DEPTH: usize = 12;
+/// Distinct `id`-bearing elements remembered for `<use>` lookups.
+const MAX_DEFS: usize = 20_000;
+/// Total bytes of raw XML retained across all remembered `id`-bearing elements, so a single
+/// `id` on a huge subtree (or many `id`s) cannot retain the whole document many times over.
+const MAX_DEFS_BYTES: usize = MAX_DECOMPRESSED;
+/// Nesting depth the `id` pre-scan will follow before giving up on the rest of the document
+/// (a flat `Vec`-backed stack, not the call stack, so this bounds memory, not recursion).
+const MAX_DEFS_SCAN_DEPTH: usize = 20_000;
 
 /// Elements whose whole subtree is skipped (paint servers, text, raster images, metadata).
 const SKIP: &[&[u8]] = &[
@@ -137,6 +152,11 @@ struct Parser {
     skip: usize,
     /// What was left out, by kind ([`LeftOut`]).
     left_out: BTreeMap<LeftOut, usize>,
+    /// Every `id`-bearing element's raw XML, found by a pre-pass over the whole document
+    /// ([`collect_defs`]), so a `<use>` can resolve forward or backward references alike.
+    defs: BTreeMap<String, String>,
+    /// `id`s currently being expanded by a `<use>` chain (the cycle guard).
+    use_active: HashSet<String>,
 }
 
 /// Drawn content the reader leaves out, named in the drawing's read note.
@@ -182,6 +202,8 @@ impl Parser {
             verts_left: MAX_TOTAL_VERTS,
             skip: 0,
             left_out: BTreeMap::new(),
+            defs: BTreeMap::new(),
+            use_active: HashSet::new(),
         }
     }
 
@@ -199,6 +221,16 @@ impl Parser {
     }
 
     fn parse(&mut self, text: &str) -> Result<()> {
+        self.defs = collect_defs(text);
+        self.run_events(text)?;
+        self.drawing.read_notes.extend(self.note());
+        Ok(())
+    }
+
+    /// Run one document's worth of start/empty/end events through the dispatch methods.
+    /// Used both for the top-level document and, recursively, for a `<use>`'s resolved
+    /// fragment (the fragment is itself a balanced piece of XML captured by [`collect_defs`]).
+    fn run_events(&mut self, text: &str) -> Result<()> {
         let mut reader = Reader::from_str(text);
         reader.config_mut().trim_text(true);
         loop {
@@ -219,7 +251,6 @@ impl Parser {
                 _ => {}
             }
         }
-        self.drawing.read_notes.extend(self.note());
         Ok(())
     }
 
@@ -261,10 +292,7 @@ impl Parser {
             return Ok(());
         }
         match name {
-            b"use" => {
-                self.left_out(LeftOut::Use);
-                Ok(())
-            }
+            b"use" => self.use_ref(e),
             b"rect" => self.rect(e),
             b"circle" => self.circle(e),
             b"ellipse" => self.ellipse(e),
@@ -304,6 +332,52 @@ impl Parser {
         };
         self.stack.push(next);
         Ok(())
+    }
+
+    /// Resolve a `<use href="#id">` (or legacy `xlink:href`) against [`Parser::defs`],
+    /// applying the `<use>`'s own `x`/`y`/`transform` on top of the current mapping, then
+    /// replaying the referenced element exactly as if it appeared inline. Anything that
+    /// can't be resolved this way — a missing/external/malformed `href`, a cyclic or
+    /// too-deep chain, or a `<symbol>`/nested `<svg>` target (its own viewport, not
+    /// implemented) — is counted as left out instead of silently dropped or recursed
+    /// into forever.
+    fn use_ref(&mut self, e: &BytesStart) -> Result<()> {
+        let href = attr(e, b"href").or_else(|| attr(e, b"xlink:href"));
+        let id = href.as_deref().and_then(|h| h.strip_prefix('#')).filter(|id| !id.is_empty());
+        let expanded = match id {
+            Some(id) => self.resolve_use(id, e)?,
+            None => false,
+        };
+        if !expanded {
+            self.left_out(LeftOut::Use);
+        }
+        Ok(())
+    }
+
+    fn resolve_use(&mut self, id: &str, e: &BytesStart) -> Result<bool> {
+        if self.use_active.contains(id) || self.use_active.len() >= MAX_USE_DEPTH {
+            return Ok(false); // a cycle, or a chain nested deeper than we will follow
+        }
+        let Some(raw) = self.defs.get(id).cloned() else {
+            return Ok(false); // no element with that `id` was found anywhere in the document
+        };
+        if is_unsupported_use_target(&raw) {
+            return Ok(false); // `<symbol>`/`<svg>`: its own viewport, not implemented here
+        }
+        if self.stack.len() >= MAX_TRANSFORM_DEPTH {
+            return Err(IoError::Format(format!("SVG: more than {MAX_TRANSFORM_DEPTH} nested groups")));
+        }
+        let offset = Mat3::translate(Vec2::new(num(e, b"x", 0.0), num(e, b"y", 0.0)));
+        let local = match attr(e, b"transform").as_deref().and_then(parse_transform) {
+            Some(t) => t.then_before(offset),
+            None => offset,
+        };
+        self.stack.push(self.cur().then_before(local));
+        self.use_active.insert(id.to_string());
+        let result = self.run_events(&raw);
+        self.use_active.remove(id);
+        self.stack.pop();
+        result.map(|()| true)
     }
 
     fn set_layer(&mut self, raw: &str) {
@@ -577,6 +651,77 @@ impl Parser {
         }
         Ok(())
     }
+}
+
+/// Pre-pass over the whole document: every element with an `id` attribute, by its raw XML
+/// text (start tag through matching end tag, or the whole self-closing element). A `<use>`
+/// may reference an element declared anywhere in the document — commonly `<defs>`, but not
+/// only there, and the reference can point forward or backward — so this scan runs once,
+/// ahead of the streaming top-to-bottom parse that renders the visible content.
+///
+/// Bounded against hostile input: the scan gives up (keeping whatever it already found)
+/// past [`MAX_DEFS_SCAN_DEPTH`] levels of open-but-not-yet-closed elements, and stops
+/// remembering new `id`s once [`MAX_DEFS`] of them or [`MAX_DEFS_BYTES`] of raw XML have
+/// been kept — so a document crafted to retain its own content many times over (many `id`s,
+/// or a single `id` high up a huge subtree) cannot blow up memory here.
+fn collect_defs(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    let mut reader = Reader::from_str(text);
+    let mut stack: Vec<(u64, Option<String>)> = Vec::new();
+    loop {
+        let start = reader.buffer_position();
+        let event = match reader.read_event() {
+            Ok(ev) => ev,
+            Err(_) => break, // malformed; the real parse pass will surface the error
+        };
+        match event {
+            Event::Start(e) => {
+                if stack.len() >= MAX_DEFS_SCAN_DEPTH {
+                    break; // give up on the rest; what was already found still stands
+                }
+                stack.push((start, attr(&e, b"id")));
+            }
+            Event::End(_) => {
+                let Some((open, id)) = stack.pop() else { continue };
+                let end = reader.buffer_position();
+                if let Some(id) = id
+                    && map.len() < MAX_DEFS
+                    && end >= open
+                    && let Some(snippet) = text.get(open as usize..end as usize)
+                    && total_bytes.saturating_add(snippet.len()) <= MAX_DEFS_BYTES
+                {
+                    total_bytes += snippet.len();
+                    map.entry(id).or_insert_with(|| snippet.to_string());
+                }
+            }
+            Event::Empty(e) => {
+                let end = reader.buffer_position();
+                if let Some(id) = attr(&e, b"id")
+                    && map.len() < MAX_DEFS
+                    && end >= start
+                    && let Some(snippet) = text.get(start as usize..end as usize)
+                    && total_bytes.saturating_add(snippet.len()) <= MAX_DEFS_BYTES
+                {
+                    total_bytes += snippet.len();
+                    map.entry(id).or_insert_with(|| snippet.to_string());
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    map
+}
+
+/// A `<use>` target this importer won't expand: `<symbol>` and nested `<svg>` establish
+/// their own viewport (their own `width`/`height`/`viewBox`/overflow clipping), which is
+/// a different, not-yet-implemented mapping from the plain translate-and-copy every other
+/// element gets.
+fn is_unsupported_use_target(raw: &str) -> bool {
+    let after_lt = raw.trim_start().strip_prefix('<').unwrap_or("");
+    let name_end = after_lt.find(|c: char| c.is_whitespace() || c == '/' || c == '>').unwrap_or(after_lt.len());
+    matches!(after_lt.get(..name_end), Some("symbol") | Some("svg"))
 }
 
 /// The element is not rendered (`display="none"`, or a style that says so).
