@@ -450,6 +450,13 @@ pub struct Settings {
     /// 128 name).
     pub selectsimilarmode: u32,
     pub otrack: bool,
+    /// AUTOSNAP bit 2: object snap magnet — a pick inside the aperture locks onto the snap
+    /// candidate instead of using the raw cursor position (the marker still shows the candidate
+    /// either way; this only changes what a click or Enter actually picks).
+    pub osnapmagnet: bool,
+    /// AUTOSNAP bit 4: a small tooltip names the active object snap near the cursor
+    /// ("Endpoint", "Midpoint" …).
+    pub osnaptooltip: bool,
     /// PICKBOX in pixels.
     pub pickbox: f64,
     /// APERTURE in pixels.
@@ -553,6 +560,8 @@ impl Default for Settings {
             selection_cycling_display: 2,
             selectsimilarmode: 130,
             otrack: true,
+            osnapmagnet: true,
+            osnaptooltip: true,
             pickbox: 3.0,
             aperture: 10.0,
             pickfirst: true,

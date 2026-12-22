@@ -99,6 +99,41 @@ fn osnaphatch_geometry_is_not_used_for_tracking_extension() {
     assert!(matches!(s.tracking.acquired.first(), Some(Acquired::Point { ext: None, .. })));
 }
 
+/// AUTOSNAP magnet (bit 2): on (the default), a pick inside the aperture locks onto the
+/// candidate; off, the marker still shows the candidate but the pick keeps the raw cursor.
+#[test]
+fn magnet_off_leaves_the_raw_cursor_instead_of_locking_onto_the_candidate() {
+    let mut s = session(mode::END);
+    line(&mut s, (0.0, 0.0), (10.0, 0.0));
+    let raw = v(10.02, 0.03);
+
+    assert!(s.settings.osnapmagnet, "magnet is on by default");
+    let on = at(&mut s, raw, None);
+    assert_eq!(on.snap.map(|h| h.point), Some(v(10.0, 0.0)), "the marker shows the candidate");
+    assert!(on.point.near(v(10.0, 0.0), 1e-9), "magnet on: the pick locks onto it");
+
+    let bits = cadcraft_engine::sysvars::autosnap_bits(&s.settings);
+
+    setvar(&mut s, "AUTOSNAP", json!(bits & !2));
+    assert!(!s.settings.osnapmagnet);
+    let off = at(&mut s, raw, None);
+    assert_eq!(off.snap.map(|h| h.point), Some(v(10.0, 0.0)), "the marker still shows the candidate");
+    assert!(off.point.near(raw, 1e-9), "magnet off: the pick keeps the raw cursor, {:?}", off.point);
+}
+
+/// Hostile AUTOSNAP values (out of range, wrong type) are rejected, never panic, and leave the
+/// setting unchanged.
+#[test]
+fn hostile_autosnap_values_are_rejected_without_a_panic() {
+    let mut s = session(mode::END);
+    for bad in [json!(64), json!(-1), json!("nonsense"), json!(null), json!([1, 2]), json!(1e30)] {
+        let before = s.settings.clone();
+        assert!(s.execute("setvar", &json!({ "name": "AUTOSNAP", "value": bad })).is_err(), "{bad}");
+        assert_eq!(s.settings.osnapmagnet, before.osnapmagnet);
+        assert_eq!(s.settings.osnaptooltip, before.osnaptooltip);
+    }
+}
+
 /// Rest the cursor at `p` long enough to acquire (or release) what is there, then move off.
 fn rest(s: &mut Session, p: Vec2, base: Option<Vec2>) {
     s.snap_cursor(p, &query(base, 0.0));
@@ -344,10 +379,10 @@ fn sysvars_polarmode_polaraddang_autosnap() {
     assert_eq!(get(&s, "POLARMODE"), json!(6));
     setvar(&mut s, "POLARADDANG", json!("15;22.5"));
     assert_eq!(get(&s, "POLARADDANG"), json!("15;22.5"));
-    assert_eq!(get(&s, "AUTOSNAP"), json!(61));
+    assert_eq!(get(&s, "AUTOSNAP"), json!(63));
     s.execute("otrack", &json!({})).unwrap();
     assert!(!s.settings.otrack, "F11 toggles tracking");
-    assert_eq!(get(&s, "AUTOSNAP"), json!(45));
+    assert_eq!(get(&s, "AUTOSNAP"), json!(47));
     setvar(&mut s, "AUTOSNAP", json!(63));
     assert!(s.settings.otrack && s.settings.polarmode);
     for (n, bad) in [

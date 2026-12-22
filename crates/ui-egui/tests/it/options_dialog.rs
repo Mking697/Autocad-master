@@ -130,6 +130,36 @@ fn profile_survives_a_restart_and_keeps_the_prefs_format() {
 }
 
 #[test]
+fn autosnap_magnet_and_tooltip_toggles_affect_behavior_and_survive_a_restart() {
+    let mut a = app();
+    assert!(a.session.settings.osnapmagnet && a.session.settings.osnaptooltip, "both on by default");
+
+    // Drafting tab offers both checkboxes.
+    let ctx = egui::Context::default();
+    a.ui.dialog = Some("options:drafting".into());
+    let text = render(&mut a, &ctx);
+    assert!(text.contains("Magnet"), "{text}");
+    assert!(text.contains("Display AutoSnap tooltip"), "{text}");
+
+    // Turning magnet off through AUTOSNAP clears only that bit, keeping the tooltip bit.
+    let bits = a.run("options", json!({})).unwrap()["AUTOSNAP"].as_u64().unwrap();
+    a.run("options", json!({"AUTOSNAP": bits & !2})).unwrap();
+    assert!(!a.session.settings.osnapmagnet);
+    assert!(a.session.settings.osnaptooltip, "the tooltip bit is untouched");
+
+    a.run("options", json!({"AUTOSNAP": bits & !2 & !4})).unwrap();
+    assert!(!a.session.settings.osnaptooltip);
+
+    // Both settings survive a restart (profile_json -> load_profile), like the other drafting
+    // toggles this row already covers.
+    let saved = a.profile_json();
+    let mut b = app();
+    b.load_profile(&saved);
+    assert!(!b.session.settings.osnapmagnet);
+    assert!(!b.session.settings.osnaptooltip);
+}
+
+#[test]
 fn hostile_saved_profiles_are_ignored() {
     let defaults = app().run("options", json!({})).unwrap();
     for bad in [
