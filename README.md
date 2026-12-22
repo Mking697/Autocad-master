@@ -112,8 +112,8 @@ numbers):
 | Modify | ERASE, MOVE, COPY, ROTATE, SCALE, MIRROR, STRETCH, OFFSET, TRIM, EXTEND, FILLET, CHAMFER, BREAK, JOIN, EXPLODE, rectangular/polar ARRAY, draw order, OVERKILL |
 | Precision | Object snaps (endpoint, midpoint, center, geometric center, node, quadrant, intersection, insertion, perpendicular, tangent, nearest; deferred tangent/perpendicular for the first point of a line, e.g. belt lines tangent to two circles), polar tracking, ortho, grid snap |
 | Layers & properties | Layers palette and Layer Properties Manager (on/off, freeze, lock, plot, colour, linetype), layer tools (isolate, freeze, off, lock, match, previous), Properties palette with per-object editing, linetypes, lineweights, colour index and true colour |
-| Annotation | All DIM* commands with full DIMSTYLE variables, overrides and every arrowhead, associative dimensions that follow geometry, MLEADER, TABLE, TrueType fonts (`.ttf`, `.otf`, `.ttc` collections), MTEXT formatting codes (fonts, heights, colours, stacked fractions), our own single-stroke drafting font |
-| Hatch & blocks | Pick-point hatch boundaries with islands, pattern, solid and gradient fills from our own pattern library, BLOCK/INSERT, attributes and nested blocks |
+| Annotation | All DIM* commands with full DIMSTYLE variables, overrides and every arrowhead, a Dimension Style Manager dialog (AutoCAD's own 7-tab layout), associative dimensions that follow geometry, MLEADER, TABLE (with FIELD-backed formula cells), TrueType fonts (`.ttf`, `.otf`, `.ttc` collections), user-supplied SHX fonts, MTEXT formatting codes (fonts, heights, colours, stacked fractions), our own single-stroke drafting font |
+| Hatch & blocks | Pick-point hatch boundaries with islands, MPOLYGON, pattern/solid/gradient fills from our own 107-pattern library, associative hatch-boundary links that survive COPY/MOVE/ROTATE/SCALE/MIRROR/ARRAY, BLOCK/INSERT, attributes, nested blocks and dynamic blocks (parameters, actions, canvas grips) |
 | Files | DXF read (R12–2018, ASCII and binary) and write (R2000), including dimension styles, associativity, tables and constraints; DWG read (via the acadrust library) and write (R2000); PDF plotting, SVG and PNG export. Entities CADCraft doesn't model yet are not kept on save: see [file-format parity](docs/file-format-parity.md) |
 | Layouts & plotting | Paper-space layouts, viewports (scale, lock, per-viewport layer freeze), MSPACE/PSPACE through viewports, page setups, PLOT and EXPORTPDF |
 | Parametric | Geometric and dimensional constraints, AUTOCONSTRAIN, PARAMETERS with expressions, conflict detection; constraints re-solve after every edit |
@@ -150,19 +150,21 @@ input (`CRAFT_FONTS_DIR=<absolute path to a checkout> cargo build --release`) al
 fonts: BIZ UDPGothic, BIZ UDMincho and Shippori Mincho (Japanese) and Noto Sans Arabic (the web
 build, which has no system fonts, only BIZ UDPGothic Regular and Noto Sans Arabic). A text style
 can use them by family name, and they draw characters a text's font lacks when no installed
-wide-coverage CJK font has them. Without `CRAFT_FONTS_DIR` nothing is embedded. SHX
-fonts (including big fonts such as `chineset.shx`) aren't read yet: text in an SHX style is drawn
-with our own stroke font, and any character a text's font lacks (CJK, for example) is drawn from
-an installed font that has it, preferring wide-coverage fonts such as Noto Sans CJK, Source Han
-Sans, WenQuanYi, PingFang or Microsoft JhengHei. Two settings, set with `SETVAR` or (for every
-run) an environment variable, steer this:
+wide-coverage CJK font has them. Without `CRAFT_FONTS_DIR` nothing is embedded. SHX fonts are
+read (`CADCRAFT_SHX_DIRS` points at your own `.shx`/`.shp` files; CADCraft ships none itself) and
+drawn as real vector/arc glyph outlines, not just measured — big fonts (CJK `.shx`, e.g.
+`chineset.shx`) aren't parsed yet, so a big-font style still draws from an installed TTF/OTF font
+the same way a missing TTF does: an installed wide-coverage font such as Noto Sans CJK, Source Han
+Sans, WenQuanYi, PingFang or Microsoft JhengHei, or your own `FONTFALLBACK`.
 
 | Variable | Environment | Meaning |
 |---|---|---|
 | `FONTALT` | `CADCRAFT_FONTALT` | Font used instead of a text style font that can't be found (an SHX file, a missing TTF), by file or family name, e.g. `Noto Sans CJK TC`. Empty (default) = our stroke font. |
 | `FONTFALLBACK` | `CADCRAFT_FONTFALLBACK` | Fonts tried first for characters a text's font lacks, comma-separated, e.g. `Noto Sans CJK TC, msjh.ttc`. |
 
-`.` clears either one.
+`.` clears either one. `CADCRAFT_SHX_DIRS` (comma-separated directories, no `SETVAR` equivalent)
+is where a text style's `.shx`/`.shp` file name is looked up; set it to a folder containing your
+own SHX files to have them actually drawn instead of falling back to `FONTALT`/the stroke font.
 
 **Your own fonts.** Any `.ttf`, `.otf` or `.ttc` font works: install it in the system font folder
 (Windows `C:\Windows\Fonts` or per-user fonts, macOS `/Library/Fonts` or `~/Library/Fonts`,
