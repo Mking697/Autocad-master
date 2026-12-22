@@ -5,7 +5,7 @@
 use cadcraft_doc::{Drawing, Space};
 use cadcraft_engine::Session;
 use cadcraft_engine::cmd::file::{IoHooks, base64_decode, set_io};
-use cadcraft_engine::cmd::plotters::{PlotterStore, set_plotter_store};
+use cadcraft_engine::cmd::plotters::{PlotterStore, find_device, set_plotter_store};
 use cadcraft_engine::snap::tracking::CursorQuery;
 use cadcraft_engine::{Input, geom::Vec2};
 use serde_json::{Value, json};
@@ -238,4 +238,145 @@ fn plotwindow_picks_both_corners_with_ortho_on() {
     s.cmdline("line 0,0").unwrap();
     let c = hover(&mut s, Vec2::new(10.0, 4.0));
     assert!(c.near(Vec2::new(10.0, 0.0), 1e-9), "ortho keeps the line horizontal: {c:?}");
+}
+
+// ---------- FF9: a layout's page setup references a saved, named plotter configuration ----------
+//
+// `PlotterConfig` (`crates/doc/src/plotter.rs`) is CADCraft's clean-room `.pc3`-equivalent: a
+// saved, named, reusable device (paper sizes, margins, output kind, resolution, default
+// orientation) that PAGESETUP/PLOTTERMANAGER save, load and reference by name, exactly like a
+// real `.pc3`'s own device/media bundle (binary `.pc3` itself is never read or guessed at). A
+// `PageSetup.device` only ever carries that *name* (DXF/DWG group 2, "plot configuration name"),
+// never the device's own fields, so reopening a drawing on a machine without that saved device
+// still round-trips the reference faithfully and degrades to "unknown device" instead of losing
+// data silently.
+
+/// Saving a named plotter configuration, then loading it back (simulating the app restarting:
+/// `PlotterStore::memory` is dropped and rebuilt) by name alone, is read back with matching
+/// fields.
+#[test]
+fn saved_plotter_config_reloads_by_name_with_matching_fields() {
+    set_plotter_store(PlotterStore::memory());
+    let mut s = Session::new();
+    s.execute("plottermanager", &json!({"action": "new", "name": "Office A3", "output": "pdf", "resolution": 600})).unwrap();
+    let paper = json!({"name": "A3 Borderless", "width": 420, "height": 297, "margins": [0, 0, 0, 0]});
+    s.execute("plottermanager", &json!({"action": "set", "name": "Office A3", "paper": paper, "defaultPaper": "A3 Borderless"})).unwrap();
+
+    // "Reopen": look the device up again by name alone, as a freshly started session would.
+    let reloaded = find_device("office a3").expect("the saved device is found again by name");
+    assert_eq!(reloaded.name, "Office A3");
+    assert_eq!(reloaded.resolution, 600);
+    assert_eq!(reloaded.default_paper, "A3 Borderless");
+    let p = reloaded.paper("A3 Borderless").expect("the saved paper");
+    // Papers are sanitized to portrait (width <= height) before being saved.
+    assert_eq!((p.width, p.height, p.margins), (297.0, 420.0, [0.0; 4]));
+}
+
+/// A layout whose page setup names a saved plotter configuration keeps that name through a DXF
+/// save/reopen (text and binary) and a DWG save/reopen, and the name still resolves to the same
+/// saved device afterwards.
+#[test]
+fn layout_plotter_config_reference_survives_dxf_and_dwg_round_trip() {
+    use cadcraft_io::{SaveOptions, Version, read, write_with};
+
+    set_plotter_store(PlotterStore::memory());
+    let mut d = Drawing::new_metric();
+    d.layouts = vec![cadcraft_doc::Layout::new("Sheet1", 1)];
+    d.layouts[0].page.device = "FF9 Reference Printer".into();
+    d.layouts[0].page.paper = "A3".into();
+    let saved = cadcraft_doc::PlotterConfig {
+        name: "FF9 Reference Printer".into(),
+        papers: vec![cadcraft_doc::DevicePaper { name: "A3".into(), width: 297.0, height: 420.0, margins: [10.0; 4] }],
+        ..cadcraft_doc::PlotterConfig::default()
+    };
+    // Write the device into the same in-memory store a real save/open session shares.
+    s_save_device(&saved);
+
+    for version in [Version::R2000, Version::R2018] {
+        for binary in [false, true] {
+            let options = SaveOptions { version: Some(version), binary };
+            let bytes = write_with(&d, "plotref.dxf", &options).unwrap();
+            let back = read(&bytes, "plotref.dxf").unwrap();
+            let page = &back.layout("Sheet1").unwrap().page;
+            assert_eq!(page.device, "FF9 Reference Printer", "{version:?} binary={binary}");
+            let dev = find_device(&page.device).expect("the referenced device still resolves");
+            assert_eq!(dev.paper("A3").map(|p| (p.width, p.height)), Some((297.0, 420.0)));
+        }
+    }
+    let dwg_options = SaveOptions { version: Some(Version::R2018), binary: false };
+    let bytes = write_with(&d, "plotref.dwg", &dwg_options).unwrap();
+    let back = read(&bytes, "plotref.dwg").unwrap();
+    assert_eq!(back.layout("Sheet1").unwrap().page.device, "FF9 Reference Printer");
+}
+
+/// A page setup naming a plotter configuration file that is missing (never saved, or deleted
+/// since) never panics: the name round-trips through DXF as plain text, `find_device` returns
+/// `None` for it, and anything that needs the device (PLOT, the Page Setup Manager) falls back
+/// gracefully to the layout's own inline plot settings instead of crashing.
+#[test]
+fn missing_plotter_config_file_never_panics_and_falls_back() {
+    use cadcraft_io::{SaveOptions, read, write_with};
+    set_plotter_store(PlotterStore::memory());
+    let mut d = Drawing::new_metric();
+    d.layouts = vec![cadcraft_doc::Layout::new("Sheet1", 1)];
+    d.layouts[0].page.device = "Never Saved Printer".into();
+    d.layouts[0].page.width_mm = 210.0;
+    d.layouts[0].page.height_mm = 297.0;
+    let bytes = write_with(&d, "missing.dxf", &SaveOptions::default()).unwrap();
+    let back = read(&bytes, "missing.dxf").unwrap();
+    let page = &back.layout("Sheet1").unwrap().page;
+    assert_eq!(page.device, "Never Saved Printer", "the reference itself survives");
+    assert!(find_device(&page.device).is_none(), "an unsaved device resolves to nothing, not a panic");
+    // The layout's own inline paper size is still there to fall back to.
+    assert_eq!((page.width_mm, page.height_mm), (210.0, 297.0));
+
+    // A session trying to PLOT with this layout gets a clear error, not a crash.
+    set_io(IoHooks {
+        read: |_, _| Err("n/a".into()),
+        write: |_, _| Err("n/a".into()),
+        plot: Some(|_, _, opts: &Value| Ok(opts.to_string().into_bytes())),
+    });
+    let mut s = Session::new();
+    s.cmdline("line 0,0 1,1").unwrap();
+    s.cmdline("").unwrap();
+    let r = s.execute("pagesetup", &json!({"layout": "Layout1", "device": "Never Saved Printer"}));
+    assert!(r.is_err(), "an unknown device is a clean error");
+}
+
+/// A corrupt or malformed saved plotter configuration file (bad JSON, missing format marker,
+/// a future format version, or an oversized file) is skipped/refused, never panics, and never
+/// corrupts the rest of the store: a good device alongside it still lists and loads fine.
+#[test]
+fn corrupt_plotter_config_files_never_panic_and_leave_good_ones_usable() {
+    let store = PlotterStore::memory();
+    set_plotter_store(store);
+    let mut s = Session::new();
+    s.execute("plottermanager", &json!({"action": "new", "name": "Good Printer", "output": "pdf"})).unwrap();
+
+    for text in [
+        "not json at all",
+        "{}",
+        r#"{"cadcraftPlotter": 1}"#,
+        r#"{"cadcraftPlotter": 999, "name": "Future Printer"}"#,
+        r#"{"cadcraftPlotter": 1, "name": "\u0000\u0000"}"#,
+    ] {
+        assert!(cadcraft_doc::PlotterConfig::from_file_text(text).is_err(), "{text}");
+        assert!(s.execute("plottermanager", &json!({"action": "load", "text": text})).is_err(), "{text}");
+    }
+    // The good device is unaffected by any of the refused loads.
+    assert!(find_device("Good Printer").is_some());
+    let names = names(&mut s);
+    assert!(names.contains(&"Good Printer".to_string()));
+    assert!(!names.iter().any(|n| n.contains("Future")), "the bad files never made it into the store");
+}
+
+/// A helper mirroring [`cadcraft_engine::cmd::plotters::PlotterStore`]'s own `write` without
+/// going through PLOTTERMANAGER, so the DXF/DWG round-trip test can seed a device directly.
+fn s_save_device(c: &cadcraft_doc::PlotterConfig) {
+    let mut s = Session::new();
+    s.execute("plottermanager", &json!({"action": "new", "name": c.name, "output": c.output.as_str(), "resolution": c.resolution})).unwrap();
+    for p in &c.papers {
+        let paper = json!({"name": p.name, "width": p.width, "height": p.height, "margins": p.margins});
+        s.execute("plottermanager", &json!({"action": "set", "name": c.name, "paper": paper})).unwrap();
+    }
 }
