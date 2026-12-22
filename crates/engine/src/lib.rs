@@ -670,22 +670,21 @@ pub struct MLeaderOptions {
     pub landing: bool,
     /// Ask for multiline text content (Content type None turns it off).
     pub content: bool,
-    /// Leader lines: straight, spline, or none (content only).
-    pub leader_type: LeaderType,
+    /// Leader lines: straight, spline, or none (content only). `None` here means the Options
+    /// prompt hasn't explicitly chosen one this session, so the next MLEADER falls back to the
+    /// current style's `leader_type` (`cadcraft_doc::MLeaderStyle::leader_type`); `Some(t)` is a
+    /// remembered explicit choice, kept across invocations as AutoCAD remembers Options.
+    pub leader_type: Option<LeaderType>,
     /// The content is a block (`LastUsed::mleader_block`) instead of multiline text.
     pub block: bool,
     /// The block's extents centre (not its insertion point) sits at the end of the landing.
     pub block_center: bool,
 }
 
-/// MLEADER's leader line type (Options > Leader type).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LeaderType {
-    #[default]
-    Straight,
-    Spline,
-    None,
-}
+/// MLEADER's leader line type (Options > Leader type). The same type as
+/// `cadcraft_doc::MLeaderStyle::leader_type`: it is the per-style default, which this per-instance
+/// Options choice may override.
+pub use cadcraft_doc::LeaderType;
 
 impl Default for MLeaderOptions {
     fn default() -> Self {
@@ -695,7 +694,7 @@ impl Default for MLeaderOptions {
             angles: [0.0; 2],
             landing: true,
             content: true,
-            leader_type: LeaderType::Straight,
+            leader_type: None,
             block: false,
             block_center: true,
         }

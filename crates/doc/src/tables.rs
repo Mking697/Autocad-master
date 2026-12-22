@@ -663,6 +663,9 @@ pub struct MLeaderStyle {
     pub block_center: bool,
     /// Default values for nonconstant block attributes, keyed by case-insensitive tag.
     pub block_attribs: std::collections::BTreeMap<String, String>,
+    /// Leader line type (straight/spline/none) new multileaders of this style start with, unless
+    /// MLEADER's own Options prompt overrides it for one instance.
+    pub leader_type: LeaderType,
 }
 
 impl Default for MLeaderStyle {
@@ -679,8 +682,22 @@ impl Default for MLeaderStyle {
             block_scale: 1.0,
             block_center: true,
             block_attribs: Default::default(),
+            leader_type: LeaderType::Straight,
         }
     }
+}
+
+/// MLEADERSTYLE/MLEADER's leader line type (AutoCAD's MLeaderStyle.LeaderLineType /
+/// MLEADER Options > Leader type): straight segments, a spline curve, or no leader line at all
+/// (content only). Shared by the per-style default (`MLeaderStyle::leader_type`) and the
+/// interactive `mleader` command's own per-instance prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LeaderType {
+    #[default]
+    Straight,
+    Spline,
+    None,
 }
 
 impl MLeaderStyle {

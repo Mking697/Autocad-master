@@ -33,6 +33,22 @@ fn new_metric_drawing_has_metric_multileader_and_table_styles() {
     assert_eq!((i.mleader_styles[0].text_height, i.table_styles[0].text_height), (0.18, 0.18));
 }
 
+/// F10: `leader_type` is new, but its default is `Straight` — the behaviour every drawing already
+/// had before this field existed (MLEADERSTYLE always wrote DXF group 173 as 1, and MLEADER's own
+/// hardcoded default was Straight). A drawing/style record saved before this field existed, or
+/// one whose JSON omits `leaderType` entirely, must come back byte-identical to a style built
+/// with today's `MLeaderStyle::default()`.
+#[test]
+fn mleader_style_leader_type_defaults_to_straight_for_backward_compatibility() {
+    assert_eq!(MLeaderStyle::default().leader_type, LeaderType::Straight);
+    assert_eq!(MLeaderStyle::metric().leader_type, LeaderType::Straight);
+    // Pre-existing serialized styles (saved before `leaderType` existed) have no such key.
+    let old_json = serde_json::json!({ "name": "Callout", "arrowSize": 0.3 });
+    let revived: MLeaderStyle = serde_json::from_value(old_json).unwrap();
+    assert_eq!(revived.leader_type, LeaderType::Straight);
+    assert_eq!(revived, MLeaderStyle { name: "Callout".into(), arrow_size: 0.3, ..MLeaderStyle::default() });
+}
+
 #[test]
 fn add_and_extents() {
     let mut d = Drawing::new_imperial();

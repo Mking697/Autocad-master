@@ -1839,6 +1839,9 @@ struct MLeaderM {
     landing: bool,
     content: bool,
     leader_type: crate::LeaderType,
+    /// `leader_type` was chosen explicitly (remembered session override or this Options menu),
+    /// rather than inherited from the current style's default.
+    leader_type_explicit: bool,
     /// Block content: the block (`block_name`) instead of text.
     block: bool,
     block_name: String,
@@ -1862,7 +1865,8 @@ impl MLeaderM {
             angles: o.angles,
             landing: o.landing,
             content: style_block.is_some() || o.content,
-            leader_type: o.leader_type,
+            leader_type: o.leader_type.unwrap_or(st.leader_type),
+            leader_type_explicit: o.leader_type.is_some(),
             // A style's block default takes precedence over remembered command options.
             block: style_block.is_some() || (o.block && s.doc().is_ok_and(|d| d.block(&s.last_used.mleader_block).is_some())),
             block_name: style_block.cloned().unwrap_or_else(|| s.last_used.mleader_block.clone()),
@@ -1877,7 +1881,7 @@ impl MLeaderM {
             angles: self.angles,
             landing: self.landing,
             content: self.content,
-            leader_type: self.leader_type,
+            leader_type: self.leader_type_explicit.then_some(self.leader_type),
             block: self.block,
             block_center: self.block_center,
         };
@@ -1971,6 +1975,7 @@ impl MLeaderM {
                     "None" => crate::LeaderType::None,
                     _ => crate::LeaderType::Straight,
                 };
+                self.leader_type_explicit = true;
                 Some(Menu)
             }
             (Landing, Input::Keyword(k)) => {

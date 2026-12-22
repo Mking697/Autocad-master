@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use cadcraft_doc::{Entity, EntityKind, Handle, Insert, MLeaderStyle};
+use cadcraft_doc::{Entity, EntityKind, Handle, Insert, LeaderType, MLeaderStyle};
 use cadcraft_geom::{Vec2, Vec3};
 use serde_json::Value;
 
 use super::{bad, str_param};
-use crate::{EngineError, LeaderType, Result, Session};
+use crate::{EngineError, Result, Session};
 
 #[path = "mleader_block_attrs.rs"]
 mod block_attrs;
@@ -63,6 +63,18 @@ pub(super) fn style_block_fields(s: &Session, p: &Value) -> Result<(Option<Optio
         .transpose()?;
     let center = p.get("blockCenter").map(|v| v.as_bool().ok_or_else(|| bad("mleaderstyle", "`blockCenter` must be boolean"))).transpose()?;
     Ok((block, scale, center))
+}
+
+/// Parse `leaderType` ("straight" | "spline" | "none") for MLEADERSTYLE, if given.
+pub(super) fn style_leader_type(p: &Value) -> Result<Option<LeaderType>> {
+    p.get("leaderType")
+        .map(|v| match v.as_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("straight") => Ok(LeaderType::Straight),
+            Some("spline") => Ok(LeaderType::Spline),
+            Some("none") => Ok(LeaderType::None),
+            _ => Err(bad("mleaderstyle", "`leaderType` must be \"straight\", \"spline\" or \"none\"")),
+        })
+        .transpose()
 }
 
 /// Apply the leader type and block content to a multileader from `mleader_kind`.
@@ -132,13 +144,14 @@ pub(super) fn apply(s: &Session, k: EntityKind, c: &Content) -> Result<EntityKin
 /// `leaderType` ("straight" | "spline" | "none"), `block` (a block name) and `blockAttach`
 /// ("center" | "insertion") from the JSON form.
 pub(super) fn json_content(s: &Session, p: &Value) -> Result<Content> {
+    let st = current_style(s)?;
     let leader = match str_param(p, "leaderType").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("straight") => LeaderType::Straight,
+        None => st.leader_type,
+        Some("straight") => LeaderType::Straight,
         Some("spline") => LeaderType::Spline,
         Some("none") => LeaderType::None,
         Some(_) => return Err(bad("mleader", "`leaderType` must be \"straight\", \"spline\" or \"none\"")),
     };
-    let st = current_style(s)?;
     let chosen = match p.get("block") {
         None => st.block.as_deref(),
         Some(Value::Null) => None,
