@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::curves::KW;
 use super::helpers::v3;
 use super::machines::{SelOutcome, SelectPhase, number};
-use super::{CommandSpec, bad, bool_or, size_param, str_param, targets};
+use super::{CommandSpec, always, bad, bool_or, size_param, str_param, targets};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -26,6 +26,13 @@ pub fn specs() -> Vec<CommandSpec> {
                  spacing? (line spacing factor used when uniform_spacing is true; default 1.0, must be positive)} → {handles}",
             )
             .interactive(|s| Ok(Box::new(Txt2MtxtM::new(s)))),
+        CommandSpec::new("txt2mtxt.settings", "Convert Text to Mtext Settings", run_txt2mtxt_settings)
+            .params(
+                "{combine?, topDown?, wrap?, uniformSpacing?, spacing? (positive)} (default: report current; partial update of typed TXT2MTXT's \
+                 session-only Settings, the same state its Settings keyword reads and writes) → {combine, topDown, wrap, uniformSpacing, spacing}",
+            )
+            .enabled(always)
+            .noundo(),
     ]
 }
 
@@ -200,6 +207,46 @@ fn locked_note(n: usize) -> Option<String> {
     (n > 0).then(|| format!("{n} object(s) on a locked layer."))
 }
 
+/// A line spacing factor TXT2MTXT's `spacing`/Settings accepts: finite and positive. Shared by
+/// the command-line Settings sub-prompt, the JSON command and `txt2mtxt.settings`, so the dialog
+/// never duplicates a weaker copy of this check.
+fn spacing_ok(v: f64) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+/// TXT2MTXT's current session-only settings as `txt2mtxt.settings` and its dialog report them.
+fn settings_json(o: &Txt2MtxtOptions) -> Value {
+    json!({ "combine": o.combine, "topDown": o.top_down, "wrap": o.wrap, "uniformSpacing": o.uniform_spacing, "spacing": o.spacing })
+}
+
+/// TXT2MTXT Settings, read or changed without a running TXT2MTXT (`Session.last_used.txt2mtxt`,
+/// the same state the typed command's Settings sub-prompt reads and writes): with no fields,
+/// reports the current settings; any field given updates only that one. This is what the
+/// Convert Text to Mtext Settings dialog calls — a thin front-end, no new engine logic.
+fn run_txt2mtxt_settings(s: &mut Session, p: &Value) -> Result<Value> {
+    if !p.is_null() && !p.is_object() {
+        return Err(bad("txt2mtxt.settings", "parameters must be an object"));
+    }
+    let mut o = s.last_used.txt2mtxt.clone();
+    if let Some(v) = p.get("combine") {
+        o.combine = v.as_bool().ok_or_else(|| bad("txt2mtxt.settings", "`combine` must be true or false"))?;
+    }
+    if let Some(v) = p.get("topDown") {
+        o.top_down = v.as_bool().ok_or_else(|| bad("txt2mtxt.settings", "`topDown` must be true or false"))?;
+    }
+    if let Some(v) = p.get("wrap") {
+        o.wrap = v.as_bool().ok_or_else(|| bad("txt2mtxt.settings", "`wrap` must be true or false"))?;
+    }
+    if let Some(v) = p.get("uniformSpacing") {
+        o.uniform_spacing = v.as_bool().ok_or_else(|| bad("txt2mtxt.settings", "`uniformSpacing` must be true or false"))?;
+    }
+    if let Some(v) = p.get("spacing") {
+        o.spacing = v.as_f64().filter(|x| spacing_ok(*x)).ok_or_else(|| bad("txt2mtxt.settings", "`spacing` must be a positive number"))?;
+    }
+    s.last_used.txt2mtxt = o;
+    Ok(settings_json(&s.last_used.txt2mtxt))
+}
+
 fn run_txt2mtxt(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
     let top_down = match str_param(p, "sort") {
@@ -350,7 +397,7 @@ impl Interactive for Txt2MtxtM {
                 match &i {
                     Input::Text(t) => {
                         self.opts.spacing =
-                            number(t).filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| EngineError::Other("Requires a positive value.".into()))?;
+                            number(t).filter(|v| spacing_ok(*v)).ok_or_else(|| EngineError::Other("Requires a positive value.".into()))?;
                     }
                     _ if i == Input::Enter => {}
                     _ => return Ok(Step::Continue),
