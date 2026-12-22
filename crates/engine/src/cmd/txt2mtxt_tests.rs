@@ -164,6 +164,67 @@ fn hostile_spacing_value_is_rejected_not_panicking() {
     assert!(s.prompt_text().contains("Line spacing factor"), "still asking: {}", s.prompt_text());
 }
 
+#[test]
+fn settings_command_reads_and_writes_the_same_state_as_the_typed_settings_prompt() {
+    let mut s = Session::new();
+    // Default settings, reported without changing anything.
+    let r = s.execute("txt2mtxt.settings", &json!({})).unwrap();
+    assert_eq!(r, json!({"combine": true, "topDown": true, "wrap": false, "uniformSpacing": false, "spacing": 1.0}));
+
+    // A partial update changes only the named fields and is remembered.
+    let r = s.execute("txt2mtxt.settings", &json!({"wrap": true, "uniformSpacing": true, "spacing": 2.5})).unwrap();
+    assert_eq!(r, json!({"combine": true, "topDown": true, "wrap": true, "uniformSpacing": true, "spacing": 2.5}));
+    assert_eq!(s.last_used.txt2mtxt.spacing, 2.5);
+    assert!(s.last_used.txt2mtxt.uniform_spacing);
+
+    // Starting TXT2MTXT and reading Settings there reflects the same session state.
+    s.start("txt2mtxt").unwrap();
+    s.cmdline("se").unwrap();
+    assert!(s.prompt_text().contains("Combine text into a single MTEXT? [Yes/No] <Yes>"), "{}", s.prompt_text());
+    s.cmdline("").unwrap();
+    assert!(s.prompt_text().contains("Sort text top-down? [Yes/No] <Yes>"), "{}", s.prompt_text());
+    s.cmdline("").unwrap();
+    assert!(s.prompt_text().contains("Word-wrap text? [Yes/No] <Yes>"), "started with the dialog's wrap setting: {}", s.prompt_text());
+    s.cmdline("").unwrap();
+    assert!(s.prompt_text().contains("Use uniform line spacing? [Yes/No] <Yes>"), "{}", s.prompt_text());
+    s.cmdline("").unwrap();
+    assert!(s.prompt_text().contains("Line spacing factor <2.5000>"), "{}", s.prompt_text());
+    // Changing it through the typed Settings prompt is read back by the settings command too.
+    s.cmdline("4").unwrap();
+    s.cmdline("").unwrap(); // end selection with nothing picked, ending the command
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+    assert_eq!(s.execute("txt2mtxt.settings", &json!({})).unwrap()["spacing"], json!(4.0));
+}
+
+#[test]
+fn hostile_settings_command_input_is_rejected_without_changing_state() {
+    let mut s = Session::new();
+    let initial = s.execute("txt2mtxt.settings", &json!({})).unwrap();
+    for p in [
+        json!(null),
+        json!({}),
+        json!({"combine": "nope"}),
+        json!({"topDown": 1}),
+        json!({"wrap": "yes"}),
+        json!({"uniformSpacing": []}),
+        json!({"spacing": "nope"}),
+        json!({"spacing": 0}),
+        json!({"spacing": -1.0}),
+        json!({"spacing": f64::NAN}),
+    ] {
+        let p_is_valid_passthrough = matches!(p, serde_json::Value::Null) || p == json!({});
+        let r = s.execute("txt2mtxt.settings", &p);
+        if p_is_valid_passthrough {
+            assert_eq!(r.unwrap(), initial, "{p}");
+        } else {
+            assert!(r.is_err(), "{p}");
+        }
+        assert_eq!(s.execute("txt2mtxt.settings", &json!({})).unwrap(), initial, "rejected input never partially applies: {p}");
+    }
+    // Not an object and not null is refused too.
+    assert!(s.execute("txt2mtxt.settings", &json!([1, 2])).is_err());
+}
+
 /// The vertical extent of each group of strokes that overlap vertically: one per line of
 /// capitals, top line first.
 fn line_extents(strokes: &[Vec<cadcraft_geom::Vec2>]) -> Vec<f64> {

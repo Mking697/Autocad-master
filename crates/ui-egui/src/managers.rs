@@ -27,6 +27,7 @@ mod matchprop;
 /// `RoomSpec` from typed dimensions (no drawing entities needed) and runs it through `boqpuf`,
 /// same live preview + CSV/XLSX export pattern as `boq`/`boqpuf`.
 mod quick_room_boq;
+mod txt2mtxt;
 
 /// Open the dialog for a typed or menu-invoked command. `None` if `id` has no dialog here or the
 /// call carries parameters.
@@ -83,6 +84,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
         "pagesetup" => page_setup(app, ctx, open),
         "csettings" => constraint_settings(app, ctx, open),
         "matchprop" => matchprop::dialog(app, ctx, open),
+        "txt2mtxt" => txt2mtxt::dialog(app, ctx, open),
         "boq" => boq::dialog(app, ctx, open),
         "boqpuf" => boqpuf::dialog(app, ctx, open),
         "quickroomboq" => quick_room_boq::dialog(app, ctx, open),
