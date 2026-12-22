@@ -7,6 +7,12 @@
 //! merely omitting a few groups would still emit `100` subclass markers and `330` owner-handle
 //! groups no R12 reader expects.
 //!
+//! The *binary* DXF encoding (group code + value as bytes instead of text pairs) is a separate
+//! concern from this structural break: both pre- and post-R13 binary DXF wrap the same flat
+//! group-code/value stream [`cadcraft_dxf::write_binary`] already encodes for every other
+//! version, so [`write_r12_binary`] reuses it directly over this writer's logical R12 output
+//! rather than a second, duplicated encoder.
+//!
 //! # What this writer supports
 //! - Entities: LINE, POINT, CIRCLE, ARC, TEXT, POLYLINE (model space only) and INSERT, with their
 //!   referenced block definitions (bounded, cycle-safe traversal).
@@ -61,8 +67,13 @@ impl W {
     }
 }
 
-/// The drawing as genuine R12 ASCII DXF (`$ACADVER` `AC1009`).
-pub fn write_r12(d: &Drawing) -> String {
+/// The drawing's genuine R12 structure as a flat DXF group-code stream, before it is encoded
+/// either as ASCII text pairs ([`write_r12`]) or as binary DXF bytes ([`write_r12_binary`]): R12
+/// predates the AC1013 structure break but not the binary DXF *encoding* itself (DXF Reference,
+/// "Binary DXF Files" — the group-code/value byte layout, not the section/entity structure, is
+/// what differs between binary and ASCII). Both callers share this one logical builder so the
+/// two encodings can never drift apart entity-by-entity.
+fn tags(d: &Drawing) -> Vec<Tag> {
     let mut w = W { t: Vec::new() };
     header(&mut w, d);
     tables(&mut w, d);
@@ -75,7 +86,20 @@ pub fn write_r12(d: &Drawing) -> String {
     }
     w.s(0, "ENDSEC");
     w.s(0, "EOF");
-    cadcraft_dxf::write_ascii(&w.t)
+    w.t
+}
+
+/// The drawing as genuine R12 ASCII DXF (`$ACADVER` `AC1009`).
+pub fn write_r12(d: &Drawing) -> String {
+    cadcraft_dxf::write_ascii(&tags(d))
+}
+
+/// The drawing as genuine R12 *binary* DXF (`$ACADVER` `AC1009`): the same logical
+/// section/entity stream as [`write_r12`], encoded with [`cadcraft_dxf::write_binary`]'s
+/// group-code/value byte layout instead of ASCII text pairs. R12 predates UTF-8 text in DXF
+/// (introduced R2007), so text is always escaped (`utf8=false`), exactly as [`write_r12`] does.
+pub fn write_r12_binary(d: &Drawing) -> Vec<u8> {
+    cadcraft_dxf::write_binary(&tags(d), false)
 }
 
 fn header(w: &mut W, d: &Drawing) {

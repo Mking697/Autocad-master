@@ -205,12 +205,59 @@ fn r12_dxf_is_genuine_pre_r13_structure() {
     assert!(text.contains("SEQEND"), "{text}");
 }
 
-/// Binary R12 DXF (a distinct pre-R13 binary layout) isn't implemented: asking for it is an
-/// error, not silently wrong bytes.
+/// Binary R12 DXF round-trips the same core entity set the ASCII R12 writer covers
+/// (LINE/POINT/CIRCLE/ARC/TEXT/LWPOLYLINE-as-POLYLINE/INSERT/BLOCKS, #FF13): the file is a
+/// genuine `AC1009` binary DXF (sentinel, `$ACADVER` `AC1009`, no `100`/`5` groups — same logical
+/// structure as the ASCII writer, just binary-encoded), and reading it back gives the same
+/// entity count and geometry as the ASCII R12 file.
 #[test]
-fn binary_r12_dxf_is_rejected_not_silently_wrong() {
-    let e = write_with(&legacy_sample(), "x.dxf", &opts(Version::R12, true)).unwrap_err().to_string();
-    assert!(e.to_ascii_lowercase().contains("r12"), "{e}");
+fn binary_r12_dxf_round_trips() {
+    let d = legacy_sample();
+    let bytes = write_with(&d, "x.dxf", &opts(Version::R12, true)).unwrap();
+    assert!(cadcraft_dxf::is_binary(&bytes), "must be real binary DXF, not text");
+    assert_eq!(acadver(&bytes), "AC1009");
+    let back = read(&bytes, "x.dxf").unwrap();
+    assert_eq!(save_version(&back), Version::R12);
+    assert_eq!(back.model.len(), d.model.len());
+    assert_eq!(first_text(&back).as_deref(), Some(INTL));
+    assert!(back.model.iter().any(|e| matches!(e.kind, EntityKind::Line(_))));
+    assert!(back.model.iter().any(|e| matches!(e.kind, EntityKind::Circle(_))));
+    // LWPOLYLINE degrades to classic POLYLINE/VERTEX/SEQEND in R12, same as the ASCII writer,
+    // and still reads back as an LwPolyline (the reader re-promotes it).
+    assert!(back.model.iter().any(|e| matches!(e.kind, EntityKind::LwPolyline(_))));
+    let ascii_bytes = write_with(&d, "x.dxf", &opts(Version::R12, false)).unwrap();
+    let ascii_back = read(&ascii_bytes, "x.dxf").unwrap();
+    assert_eq!(back.model.len(), ascii_back.model.len(), "binary and ASCII R12 agree on content");
+}
+
+/// Entities R12 (ASCII or binary) can't represent (MTEXT, DIMENSION, HATCH: same documented
+/// limitation as the ASCII writer) are left out of binary R12 output too, never panicking and
+/// never silently forwarded as some other type.
+#[test]
+fn binary_r12_dxf_drops_unrepresentable_entities_without_panicking() {
+    let mut d = legacy_sample();
+    d.add(
+        &Space::Model,
+        Common::default(),
+        EntityKind::MText(MText {
+            insert: Vec3::ZERO,
+            height: 1.0,
+            width: 0.0,
+            attach: 1,
+            rotation: 0.0,
+            style: "Standard".into(),
+            contents: "hi".into(),
+            line_spacing: 1.0,
+            line_spacing_exact: false,
+            columns: None,
+        }),
+    )
+    .unwrap();
+    d.model.push(Entity::new(Handle(9_999), EntityKind::Unknown(cadcraft_doc::Unknown { dxf_type: "HATCH".into(), tags: vec![], native_dwg: None })));
+    let bytes = write_with(&d, "x.dxf", &opts(Version::R12, true)).unwrap(); // must not panic
+    let back = read(&bytes, "x.dxf").unwrap();
+    assert!(!back.model.iter().any(|e| matches!(e.kind, EntityKind::MText(_))), "MTEXT postdates R12");
+    assert!(back.model.iter().any(|e| matches!(e.kind, EntityKind::Line(_))), "supported entities still land");
 }
 
 /// R12 DWG isn't implemented yet: asking for it is an explicit error, never some other version
