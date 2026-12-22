@@ -30,13 +30,45 @@
 //!   (an Autodesk Forums thread and `file-extensions.org`'s SHX page). No GPL/LGPL/AGPL source
 //!   (LibreCAD, QCAD, LibreDWG or similar) was read for this module.
 //!
-//! Three container formats exist; the fourth (`AutoCAD-86 bigfont 1.0`, "big fonts" for CJK) is
-//! not implemented and [`parse`] reports it as [`ShxError::Unsupported`].
+//! A fourth container, `AutoCAD-86 bigfont 1.0` ("big fonts", used to add CJK glyphs beyond a
+//! primary SHX font's own table), is also parsed ([`parse_bigfont`]): a lead-byte range table
+//! (kept only for information — see below) followed by an index of `(code, byte_len,
+//! absolute_offset)` triples, each pointing at a NUL-terminated name and its shape byte-code
+//! program, exactly like [`parse_old`]'s and [`parse_unifont`]'s records. [`ShxFont::parse`]
+//! makes no format-specific distinction once parsed: a big font is read into the very same
+//! [`ShxFont`] (its `0`-numbered record is still the header, as it is for a plain shapes file),
+//! so [`ShxFont::glyph_outline`]/[`ShxFont::advance_width`] and the shape byte-code interpreter
+//! below never needed a separate code path for it. A style's *big* font ([`crate::TextFont::Shx`]'s
+//! second field, resolved by [`crate::TextFont::resolve_with_big_font`]) is only ever consulted
+//! for a character the primary SHX font doesn't define, the same chokepoint
+//! ([`shape`]/[`width`]) every other SHX character already goes through.
+//!
+//! Cross-checked, since the format isn't described at this byte level in Autodesk's published
+//! Customization Guide (which documents only the plain-text `.shp` source a `BIGFONT`-linked
+//! font compiles from — "About Defining a Big Font", "About Defining an Extended Big Font
+//! File") and `ezdxf`'s `shapefile.py` explicitly declines to parse it ("BIGFONT shapes are not
+//! supported yet"): against independent, mutually consistent, non-GPL/LGPL/AGPL third-party
+//! descriptions of the same byte layout (an index entry size of 8, a `u16` record count, a
+//! `u16` lead-byte-range count, then that many 2-`u16` ranges, then that many 8-byte
+//! `(u16 code, u16 length, u32 offset)` entries) — the same kind of public corroboration this
+//! module already leans on for the other three containers' index-table shape.
 //!
 //! ## What this wiring does *not* cover
 //! Disclosed explicitly, rather than left to be discovered as a bug:
-//! - **Big fonts** (CJK multi-byte shape lookup, `AutoCAD-86 bigfont 1.0`) are not parsed at
-//!   all (see above); a text style naming one falls back like a font this module can't find.
+//! - **Code-page translation**: a big font's characters are looked up by the drawn character's
+//!   own Unicode code point (the same convention [`parse_unifont`] already uses for its shape
+//!   numbers), not by first re-encoding it into the double-byte code page (GB2312, Big5, KSC
+//!   5601, Shift-JIS…) a real CJK big font's codes are actually numbered in. A synthetic big
+//!   font built with Unicode-valued codes (this module's own tests) round-trips exactly; a real
+//!   DBCS-numbered big font's glyphs for characters above the ranges it declares (ASCII-range
+//!   codes, typically) won't line up without that translation, so they draw like a character
+//!   neither font defines (the missing-glyph box) rather than the wrong glyph.
+//! - **Composite ("extended") big-font characters**, whose shapes combine scaled, positioned
+//!   *primitives* via a `code,0,primitive#,basepoint-x,basepoint-y,width,height` form of
+//!   subshape call (Autodesk's "About Defining an Extended Big Font File"), are not specially
+//!   interpreted: only the plain subshape call (code 7, a 2-byte reference, matching
+//!   [`parse_unifont`]'s convention) is read, so an extended composite character whose first
+//!   code happens to be 7 may call the wrong subshape or draw with the wrong placement/scale.
 //! - **Embedded font linking** (one SHX "extending" another's shape table for accented/extra
 //!   glyphs) is not implemented: only shapes the file defines itself are drawn.
 //! - **Vertical text** (code 14's flag, Asian vertical-writing SHX fonts) is not laid out
@@ -69,7 +101,10 @@ pub enum ShxError {
     Truncated,
     /// Doesn't start with a known SHX signature.
     BadSignature,
-    /// A known but unsupported signature (big fonts: CJK multi-byte shape lookup).
+    /// A recognised signature whose specific index layout this reader doesn't know: currently
+    /// only a big font ([`parse_bigfont`]) whose declared index-entry size isn't the `8` bytes
+    /// every cross-checked example uses, since that would mean a revision this module can't
+    /// safely assume the rest of the layout for.
     Unsupported,
     /// The index table or a record size doesn't fit inside the file.
     Malformed,
@@ -83,6 +118,15 @@ const BIGFONT_SIGNATURE: &[u8] = b"AutoCAD-86 bigfont 1.0";
 const OLD_HEADER_LEN: usize = 0x17;
 /// Where the unifont header ends and the `0x1A` sentinel + font definition start.
 const UNIFONT_HEADER_LEN: usize = 0x18;
+/// Where the bigfont header ends and the `0x1A` sentinel + range/index tables start: the
+/// signature text is the same length as the unifont one, so the sentinel lands at the same
+/// offset.
+const BIGFONT_HEADER_LEN: usize = UNIFONT_HEADER_LEN;
+
+/// Bound on the bigfont range/index table entry counts this reader will walk: each entry is a
+/// `u16` count field, so this is already the most a well-formed file could claim; checked
+/// before trusting it as an allocation/loop bound (CWE-400).
+const MAX_BIGFONT_ENTRIES: usize = u16::MAX as usize;
 
 /// Bounds against a crafted or truncated file turning parsing into unbounded work: a shape
 /// program longer than this, prouder recursion, or a push/pop stack deeper than this, is
@@ -132,7 +176,7 @@ pub fn parse(data: &[u8]) -> Result<ShxFont, ShxError> {
     } else if data.starts_with(UNIFONT_SIGNATURE) {
         parse_unifont(data)
     } else if data.starts_with(BIGFONT_SIGNATURE) {
-        Err(ShxError::Unsupported)
+        parse_bigfont(data)
     } else {
         Err(ShxError::BadSignature)
     }
@@ -140,6 +184,10 @@ pub fn parse(data: &[u8]) -> Result<ShxFont, ShxError> {
 
 fn u16_at(data: &[u8], i: usize) -> Option<u16> {
     Some(u16::from(*data.get(i)?) | (u16::from(*data.get(i + 1)?) << 8))
+}
+
+fn u32_at(data: &[u8], i: usize) -> Option<u32> {
+    Some(u32::from(*data.get(i)?) | (u32::from(*data.get(i + 1)?) << 8) | (u32::from(*data.get(i + 2)?) << 16) | (u32::from(*data.get(i + 3)?) << 24))
 }
 
 /// The two 1.0/1.1 "old" formats: a `0x1A` sentinel, `first`/`last`/`count` shape numbers, a
@@ -201,6 +249,68 @@ fn parse_unifont(data: &[u8]) -> Result<ShxFont, ShxError> {
         let name_len = rec.iter().position(|&b| b == 0).ok_or(ShxError::Malformed)?;
         shapes.insert(number, rec[name_len + 1..].to_vec());
         pos += byte_len;
+    }
+    Ok(ShxFont { above, below, shapes, wide_subshapes: true })
+}
+
+/// The `bigfont 1.0` format: a `0x1A` sentinel, then `u16` index-entry size (must be `8`, the
+/// only size cross-checked examples use), `u16` record count, `u16` lead-byte-range count, that
+/// many `(u16 first, u16 last)` ranges (kept only as data — a character is looked up by its own
+/// code point, not by re-deriving a code page's lead/trail split; see the module doc), then
+/// `count` 8-byte `(u16 code, u16 byte_len, u32 absolute_offset)` index entries, each pointing
+/// elsewhere in the file at a NUL-terminated name followed by `byte_len - name_len - 1` program
+/// bytes. Record `0`'s program carries the font's own `above`/`below`, exactly as [`parse_old`]
+/// and [`parse_unifont`] do for theirs.
+fn parse_bigfont(data: &[u8]) -> Result<ShxFont, ShxError> {
+    if data.get(BIGFONT_HEADER_LEN).copied() != Some(0x1A) {
+        return Err(ShxError::Truncated);
+    }
+    let mut pos = BIGFONT_HEADER_LEN + 1;
+    let entry_size = usize::from(u16_at(data, pos).ok_or(ShxError::Truncated)?);
+    let count = usize::from(u16_at(data, pos + 2).ok_or(ShxError::Truncated)?);
+    let range_count = usize::from(u16_at(data, pos + 4).ok_or(ShxError::Truncated)?);
+    pos += 6;
+    if range_count > MAX_BIGFONT_ENTRIES {
+        return Err(ShxError::Malformed);
+    }
+    let ranges_end = pos.checked_add(range_count.checked_mul(4).ok_or(ShxError::Malformed)?).ok_or(ShxError::Malformed)?;
+    if ranges_end > data.len() {
+        return Err(ShxError::Malformed);
+    }
+    pos = ranges_end;
+    // An index-entry size other than 8 bytes is a bigfont revision this reader doesn't know
+    // the rest of the layout for (reported distinctly from a merely malformed table).
+    if entry_size != 8 {
+        return Err(ShxError::Unsupported);
+    }
+    if count > MAX_BIGFONT_ENTRIES {
+        return Err(ShxError::Malformed);
+    }
+    let table_end = pos.checked_add(count.checked_mul(entry_size).ok_or(ShxError::Malformed)?).ok_or(ShxError::Malformed)?;
+    if table_end > data.len() {
+        return Err(ShxError::Malformed);
+    }
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let e = pos + i * entry_size;
+        let code = u16_at(data, e).ok_or(ShxError::Malformed)?;
+        let len = usize::from(u16_at(data, e + 2).ok_or(ShxError::Malformed)?);
+        let off = u32_at(data, e + 4).ok_or(ShxError::Malformed)?;
+        entries.push((u32::from(code), len, usize::try_from(off).map_err(|_| ShxError::Malformed)?));
+    }
+    let mut shapes = BTreeMap::new();
+    let mut above = 0u8;
+    let mut below = 0u8;
+    for (code, len, off) in entries {
+        let rec = data.get(off..off.checked_add(len).ok_or(ShxError::Malformed)?).ok_or(ShxError::Malformed)?;
+        let name_len = rec.iter().position(|&b| b == 0).ok_or(ShxError::Malformed)?;
+        let body = rec.get(name_len + 1..).ok_or(ShxError::Malformed)?;
+        if code == 0 {
+            above = *body.first().unwrap_or(&0);
+            below = *body.get(1).unwrap_or(&0);
+        } else {
+            shapes.insert(code, body.to_vec());
+        }
     }
     Ok(ShxFont { above, below, shapes, wide_subshapes: true })
 }
@@ -812,16 +922,44 @@ pub fn register(name: &str, bytes: &[u8]) -> Result<(), ShxError> {
     Ok(())
 }
 
+/// Draws (into `out`) and returns the advance of character `number` from `font` at `scale`
+/// (font units to drawing units), if `font` defines it; `None` when it doesn't, so a caller can
+/// fall back to another font (a linked big font) or the missing-glyph box. Shared by [`shape`]'s
+/// primary-font and big-font lookups so neither duplicates the stroke-placement arithmetic.
+fn draw_shx_char(out: &mut crate::Shaped, font: &ShxFont, number: u32, x: f64, scale: f64, wf: f64, shear: f64) -> Option<f64> {
+    if !font.has_shape(number) {
+        return None;
+    }
+    if let Some(g) = font.glyph_outline(number) {
+        for st in g.strokes {
+            let pts: Vec<cadcraft_geom::Vec2> = st
+                .iter()
+                .map(|&(gx, gy)| {
+                    let gy = gy * scale;
+                    cadcraft_geom::Vec2::new(x + gx * scale * wf + gy * shear, gy)
+                })
+                .collect();
+            if pts.len() > 1 {
+                out.strokes.push(pts);
+            }
+        }
+    }
+    Some(font.advance_width(number).map(|a| a * scale * wf).unwrap_or(0.0))
+}
+
 /// Shape one line in an SHX font: open vector/arc strokes (never filled, the same single-stroke
 /// convention as the built-in stroke font), baseline at y = 0, x from 0, using the file's own
 /// real glyph shapes and (through [`ShxFont::advance_width`]) its own real advance widths. A
-/// character the font doesn't define draws as the stroke font's missing-glyph box (see the
-/// module doc for what else isn't covered).
-pub fn shape(font: &ShxFont, s: &str, height: f64, width_factor: f64, oblique: f64) -> crate::Shaped {
+/// character the primary font doesn't define is drawn from `big` (a text style's linked
+/// `BIGFONT`, looked up by the character's own Unicode code point — see the module doc's
+/// disclosed code-page-translation limitation) when it has one, else as the stroke font's
+/// missing-glyph box (see the module doc for what else isn't covered).
+pub fn shape(font: &ShxFont, big: Option<&ShxFont>, s: &str, height: f64, width_factor: f64, oblique: f64) -> crate::Shaped {
     let h = if height.is_finite() && height > 0.0 { height } else { 1.0 };
     let wf = if width_factor.is_finite() && width_factor.abs() > 1e-6 { width_factor } else { 1.0 };
     let shear = oblique.tan().clamp(-10.0, 10.0);
     let scale = h / f64::from(font.above).max(1.0);
+    let big_scale = big.map(|b| h / f64::from(b.above).max(1.0));
     let mut out = crate::Shaped::default();
     let mut spans = Vec::new();
     let mut x = 0.0;
@@ -830,28 +968,16 @@ pub fn shape(font: &ShxFont, s: &str, height: f64, width_factor: f64, oblique: f
             continue;
         }
         let number = u32::from(c);
-        let adv = if font.has_shape(number) {
-            if let Some(g) = font.glyph_outline(number) {
-                for st in g.strokes {
-                    let pts: Vec<cadcraft_geom::Vec2> = st
-                        .iter()
-                        .map(|&(gx, gy)| {
-                            let gy = gy * scale;
-                            cadcraft_geom::Vec2::new(x + gx * scale * wf + gy * shear, gy)
-                        })
-                        .collect();
-                    if pts.len() > 1 {
-                        out.strokes.push(pts);
-                    }
+        let adv = draw_shx_char(&mut out, font, number, x, scale, wf, shear)
+            .or_else(|| big.zip(big_scale).and_then(|(b, bs)| draw_shx_char(&mut out, b, number, x, bs, wf, shear)))
+            .unwrap_or_else(|| {
+                if c.is_whitespace() {
+                    crate::char_advance(c) * h * wf
+                } else {
+                    crate::missing_glyph_box(&mut out, x, h, scale * wf);
+                    crate::char_advance(c) * h * wf
                 }
-            }
-            font.advance_width(number).map(|a| a * scale * wf).unwrap_or(0.0)
-        } else if c.is_whitespace() {
-            crate::char_advance(c) * h * wf
-        } else {
-            crate::missing_glyph_box(&mut out, x, h, scale * wf);
-            crate::char_advance(c) * h * wf
-        };
+            });
         spans.push((x, x + adv, under, over));
         x += adv;
     }
@@ -861,15 +987,23 @@ pub fn shape(font: &ShxFont, s: &str, height: f64, width_factor: f64, oblique: f
 }
 
 /// Width of one line set in an SHX font, from its own real advance widths
-/// ([`ShxFont::advance_width`]) without building its outlines.
-pub fn width(font: &ShxFont, s: &str, height: f64, width_factor: f64) -> f64 {
+/// ([`ShxFont::advance_width`]) without building its outlines. As [`shape`], a character the
+/// primary font doesn't define is measured from `big` when it has one.
+pub fn width(font: &ShxFont, big: Option<&ShxFont>, s: &str, height: f64, width_factor: f64) -> f64 {
     let h = if height.is_finite() && height > 0.0 { height } else { 1.0 };
     let wf = if width_factor.is_finite() && width_factor.abs() > 1e-6 { width_factor } else { 1.0 };
     let scale = h / f64::from(font.above).max(1.0);
+    let big_scale = big.map(|b| h / f64::from(b.above).max(1.0));
     crate::decode_controls(s)
         .iter()
         .filter(|(c, _, _)| !crate::bidi::is_format_control(*c))
-        .map(|(c, _, _)| font.advance_width(u32::from(*c)).map(|a| a * scale * wf).unwrap_or_else(|| crate::char_advance(*c) * h * wf))
+        .map(|(c, _, _)| {
+            let number = u32::from(*c);
+            font.advance_width(number)
+                .map(|a| a * scale * wf)
+                .or_else(|| big.zip(big_scale).and_then(|(b, bs)| b.advance_width(number).map(|a| a * bs * wf)))
+                .unwrap_or_else(|| crate::char_advance(*c) * h * wf)
+        })
         .sum()
 }
 
@@ -908,8 +1042,137 @@ mod tests {
     }
 
     #[test]
-    fn bigfont_is_reported_unsupported_not_guessed() {
-        assert_eq!(parse(b"AutoCAD-86 bigfont 1.0\r\n"), Err(ShxError::Unsupported));
+    fn bigfont_header_without_the_sentinel_is_truncated_not_guessed() {
+        // A bare signature, with no `0x1A` sentinel/table following it, is reported as
+        // truncated, the same as a handful of bytes of any other container: it is never
+        // guessed into a (wrong) font.
+        assert_eq!(parse(b"AutoCAD-86 bigfont 1.0\r\n"), Err(ShxError::Truncated));
+    }
+
+    /// Builds a minimal, synthetic "AutoCAD-86 bigfont 1.0" file (never a real Autodesk one):
+    /// one lead-byte range (informational only), shape 0 (font header: above=6, below=2) and
+    /// one glyph at the 2-byte extended code `code`, whose program is `codes`.
+    fn synth_bigfont(code: u16, codes: &[u8]) -> Vec<u8> {
+        let mut rec0 = b"0\0".to_vec();
+        rec0.extend_from_slice(&[6, 2]);
+        let mut rec1 = b"BF\0".to_vec();
+        rec1.extend_from_slice(codes);
+
+        let mut out = b"AutoCAD-86 bigfont 1.0\r\n".to_vec();
+        out.push(0x1A);
+        out.extend_from_slice(&8u16.to_le_bytes()); // index entry size.
+        out.extend_from_slice(&2u16.to_le_bytes()); // record count (header + one glyph).
+        out.extend_from_slice(&1u16.to_le_bytes()); // one lead-byte range.
+        out.extend_from_slice(&0xA1u16.to_le_bytes());
+        out.extend_from_slice(&0xFEu16.to_le_bytes());
+        // Records sit right after the two 8-byte index entries about to be written.
+        let table_start = out.len() + 2 * 8;
+        let off0 = table_start;
+        let off1 = table_start + rec0.len();
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(rec0.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(off0 as u32).to_le_bytes());
+        out.extend_from_slice(&code.to_le_bytes());
+        out.extend_from_slice(&(rec1.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(off1 as u32).to_le_bytes());
+        out.extend_from_slice(&rec0);
+        out.extend_from_slice(&rec1);
+        out
+    }
+
+    #[test]
+    fn bigfont_round_trips_a_synthetic_cjk_glyph() {
+        // A +4-unit-in-X vector at the double-byte code 0xA1A1 (a plausible GB2312/Big5-range
+        // code, never a real Autodesk shape): header metrics and the glyph's real outline and
+        // advance must come from the file, not a guess or an empty/fallback glyph.
+        let data = synth_bigfont(0xA1A1, &[0x40, 0]);
+        let font = parse(&data).expect("parses");
+        assert_eq!(font.above, 6);
+        assert_eq!(font.below, 2);
+        assert!(font.has_shape(0xA1A1));
+        assert!(!font.has_shape(0xA1A2));
+        let g = font.glyph_outline(0xA1A1).expect("has an outline");
+        assert_eq!(g.strokes, vec![vec![(0.0, 0.0), (4.0, 0.0)]]);
+        assert_eq!(font.advance_width(0xA1A1), Some(4.0));
+    }
+
+    #[test]
+    fn bigfont_subshape_reference_is_followed() {
+        // A big font's subshape references are 2 bytes wide (`wide_subshapes`), like a
+        // unifont's: code 7 followed by the little-endian subshape code, here calling a
+        // +4-in-X subshape at code 2.
+        let mut rec0 = b"0\0".to_vec();
+        rec0.extend_from_slice(&[6, 2]);
+        let mut sub = b"s\0".to_vec();
+        sub.extend_from_slice(&[0x40, 0]);
+        let mut main = b"A\0".to_vec();
+        main.extend_from_slice(&[7, 2, 0, 0]); // subshape 2 (2 bytes, little-endian), then end.
+
+        let mut out = b"AutoCAD-86 bigfont 1.0\r\n".to_vec();
+        out.push(0x1A);
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let table_start = out.len() + 3 * 8;
+        let off0 = table_start;
+        let off1 = off0 + rec0.len();
+        let off2 = off1 + sub.len();
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(rec0.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(off0 as u32).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&(sub.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(off1 as u32).to_le_bytes());
+        out.extend_from_slice(&0xA1A1u16.to_le_bytes());
+        out.extend_from_slice(&(main.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(off2 as u32).to_le_bytes());
+        out.extend_from_slice(&rec0);
+        out.extend_from_slice(&sub);
+        out.extend_from_slice(&main);
+
+        let font = parse(&out).expect("parses");
+        assert_eq!(font.advance_width(0xA1A1), Some(4.0));
+    }
+
+    #[test]
+    fn bigfont_hostile_truncated_bytes_never_panic() {
+        let full = synth_bigfont(0xA1A1, &[0x40, 0]);
+        for n in 0..full.len() {
+            let _ = parse(&full[..n]);
+        }
+        for n in 0..10 {
+            let _ = parse(&vec![0u8; n]);
+        }
+    }
+
+    #[test]
+    fn bigfont_hostile_unknown_entry_size_is_unsupported_not_guessed() {
+        let mut data = synth_bigfont(0xA1A1, &[0x40, 0]);
+        // The entry-size field sits right after the sentinel (signature header + 1 byte).
+        let pos = BIGFONT_HEADER_LEN + 1;
+        data[pos..pos + 2].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(parse(&data), Err(ShxError::Unsupported));
+    }
+
+    #[test]
+    fn bigfont_hostile_oversized_count_is_rejected_not_allocated() {
+        let mut out = b"AutoCAD-86 bigfont 1.0\r\n".to_vec();
+        out.push(0x1A);
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes()); // claims 65535 index entries.
+        out.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(parse(&out), Err(ShxError::Malformed));
+    }
+
+    #[test]
+    fn bigfont_hostile_out_of_bounds_offset_never_panics() {
+        let mut data = synth_bigfont(0xA1A1, &[0x40, 0]);
+        // Corrupt the first index entry's absolute offset (code, len, then the u32 offset) to
+        // point far past the end of the file.
+        let table_start = BIGFONT_HEADER_LEN + 1 + 6 + 4; // header fields + one range.
+        let off_pos = table_start + 4;
+        data[off_pos..off_pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse(&data), Err(ShxError::Malformed));
     }
 
     #[test]
@@ -1153,14 +1416,14 @@ mod tests {
         data.extend_from_slice(b"EOF");
         let font = parse(&data).expect("parses");
 
-        let sh = shape(&font, "A", 8.0, 1.0, 0.0);
+        let sh = shape(&font, None, "A", 8.0, 1.0, 0.0);
         assert_eq!(sh.strokes, vec![vec![cadcraft_geom::Vec2::new(0.0, 0.0), cadcraft_geom::Vec2::new(4.0, 0.0)]]);
         assert!((sh.width - 4.0).abs() < 1e-9);
-        assert!((width(&font, "A", 8.0, 1.0) - sh.width).abs() < 1e-9);
+        assert!((width(&font, None, "A", 8.0, 1.0) - sh.width).abs() < 1e-9);
 
         // A character this font doesn't define draws the stroke font's missing-glyph box, not
         // nothing: real fallback geometry, never a silent drop.
-        let sh2 = shape(&font, "Z", 8.0, 1.0, 0.0);
+        let sh2 = shape(&font, None, "Z", 8.0, 1.0, 0.0);
         assert!(!sh2.strokes.is_empty(), "missing-glyph box expected");
     }
 
