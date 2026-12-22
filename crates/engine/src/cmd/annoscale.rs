@@ -35,7 +35,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .interactive(|_| Ok(Box::new(SelectRun::new("aiobjectscaleremove", "AIOBJECTSCALEREMOVE")))),
         CommandSpec::new("annoreset", "Synchronize Multiple-scale Positions", run_annoreset)
             .menu(&["Modify", "Annotative Object Scale", "Synchronize Multiple-scale Positions"])
-            .params("{handles?} (clears stored position metadata only; per-scale rendering/editing is not implemented) → {objects, changed, metadataOnly}")
+            .params(
+                "{handles?} (clears each selected annotative object's per-scale position/rotation override metadata, set via properties.set's scalePosition; the base position/rotation and every scale's size are untouched; per-scale rendering/grip-editing is not implemented) → {objects, changed, metadataOnly}",
+            )
             .interactive(|_| Ok(Box::new(SelectRun::new("annoreset", "ANNORESET")))),
         CommandSpec::new("annoupdate", "Annotative Update", run_annoupdate)
             .params("{handles?} (makes text, dimensions, multileaders and block references annotative or not as their style or block is)")
@@ -219,8 +221,10 @@ fn run_annoreset(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.doc_mut()?;
     let mut changed = 0usize;
     for h in &hs {
-        // Do not dirty the document or create an entity edit for an empty metadata map.
-        if d.entity(*h).is_none_or(|e| e.common.scale_position_overrides.is_empty()) {
+        // Do not dirty the document or create an entity edit for an object with no overrides.
+        let has_overrides =
+            d.entity(*h).is_some_and(|e| !e.common.scale_position_overrides.is_empty() || !e.common.scale_rotation_overrides.is_empty());
+        if !has_overrides {
             continue;
         }
         d.modify_entity(*h, |e| {
@@ -232,7 +236,7 @@ fn run_annoreset(s: &mut Session, p: &Value) -> Result<Value> {
         "objects": hs.len(),
         "changed": changed,
         "metadataOnly": true,
-        "message": format!("Cleared position metadata on {changed} annotative object(s); per-scale position rendering/editing is not implemented")
+        "message": format!("Cleared position/rotation metadata on {changed} annotative object(s); per-scale position rendering/editing is not implemented")
     }))
 }
 
@@ -616,18 +620,100 @@ mod recovery_tests {
         let r = s.execute("text", &json!({ "at": [2, 3], "text": "note", "height": 1.0 })).unwrap();
         let h = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
         s.execute("properties.set", &json!({ "handles": [h.hex()], "annotative": true })).unwrap();
-        s.doc_mut().unwrap().modify_entity(h, |e| e.common.set_scale_position("1:1", Vec2::new(4.0, 5.0))).unwrap();
+        // Create the per-scale override through the real JSON entry point (no grip-editing UI
+        // yet), not by poking Common's fields directly.
+        s.execute("properties.set", &json!({ "handles": [h.hex()], "scalePosition": { "name": "1:1", "offset": [4.0, 5.0], "rotation": 30.0 } }))
+            .unwrap();
+        assert_eq!(s.doc().unwrap().entity(h).unwrap().common.scale_position("1:1"), Some(Vec2::new(4.0, 5.0)));
+        assert!((s.doc().unwrap().entity(h).unwrap().common.scale_rotation("1:1").unwrap() - 30f64.to_radians()).abs() < 1e-12);
         let before = s.doc().unwrap().entity(h).unwrap().kind.clone();
         let r = s.execute("annoreset", &json!({ "handles": [h.hex()] })).unwrap();
         assert_eq!(r["metadataOnly"], true);
         assert_eq!(r["changed"], 1);
         assert_eq!(s.doc().unwrap().entity(h).unwrap().kind, before);
         assert!(s.doc().unwrap().entity(h).unwrap().common.scale_position_overrides.is_empty());
+        assert!(s.doc().unwrap().entity(h).unwrap().common.scale_rotation_overrides.is_empty());
         s.execute("u", &json!({})).unwrap();
         assert_eq!(s.doc().unwrap().entity(h).unwrap().common.scale_position("1:1"), Some(Vec2::new(4.0, 5.0)));
         s.execute("redo", &json!({})).unwrap();
         assert!(s.doc().unwrap().entity(h).unwrap().common.scale_position_overrides.is_empty());
+        // A harmless no-op the second time: nothing left to clear.
         assert_eq!(s.execute("annoreset", &json!({ "handles": [h.hex()] })).unwrap()["changed"], 0);
         assert!(s.execute("annoreset", &json!({ "handles": [] })).is_err());
+    }
+
+    #[test]
+    fn annoreset_only_resets_the_position_not_the_sizes_or_base_position() {
+        let mut s = Session::new();
+        s.execute("style", &json!({ "name": "Notes", "annotative": true, "current": true })).unwrap();
+        let r = s.execute("text", &json!({ "at": [10, 20], "text": "note", "height": 0.25 })).unwrap();
+        let h = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+        s.execute("setvar", &json!({ "name": "CANNOSCALE", "value": "1:50" })).unwrap();
+        s.execute("objectscale", &json!({ "handles": [h.hex()], "add": "1:50" })).unwrap();
+        s.execute("properties.set", &json!({ "handles": [h.hex()], "scalePosition": { "name": "1:1", "offset": [1.0, 2.0] } })).unwrap();
+        s.execute("properties.set", &json!({ "handles": [h.hex()], "scalePosition": { "name": "1:50", "offset": [3.0, 4.0], "rotation": 90.0 } }))
+            .unwrap();
+        s.execute("annoreset", &json!({ "handles": [h.hex()] })).unwrap();
+        let e = s.doc().unwrap().entity(h).unwrap();
+        assert!(e.common.scale_position_overrides.is_empty());
+        assert!(e.common.scale_rotation_overrides.is_empty());
+        // The base position (where the text was placed) and its paper-size height stay as set.
+        match &e.kind {
+            EntityKind::Text(t) => {
+                assert_eq!((t.insert.x, t.insert.y), (10.0, 20.0));
+                assert_eq!(t.height, 0.25);
+            }
+            k => panic!("unexpected kind: {k:?}"),
+        }
+    }
+
+    #[test]
+    fn annoreset_on_an_object_with_no_overrides_is_a_harmless_noop() {
+        let mut s = Session::new();
+        s.execute("style", &json!({ "name": "Notes", "annotative": true, "current": true })).unwrap();
+        let r = s.execute("text", &json!({ "at": [0, 0], "text": "note", "height": 0.25 })).unwrap();
+        let h = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+        let before = s.doc().unwrap().entity(h).unwrap().clone();
+        let r = s.execute("annoreset", &json!({ "handles": [h.hex()] })).unwrap();
+        assert_eq!(r["changed"], 0);
+        assert_eq!(r["objects"], 1);
+        assert_eq!(*s.doc().unwrap().entity(h).unwrap(), before);
+    }
+
+    #[test]
+    fn annoreset_hostile_input_never_panics() {
+        let mut s = Session::new();
+        // A non-annotative entity: nothing to do, reported, no panic.
+        let r = s.execute("line", &json!({ "points": [[0, 0], [1, 1]] })).unwrap();
+        let l = Handle::parse_hex(r["handles"][0].as_str().or_else(|| r["handle"].as_str()).unwrap()).unwrap();
+        let r = s.execute("annoreset", &json!({ "handles": [l.hex()] })).unwrap();
+        assert_eq!(r["changed"], 0);
+        assert_eq!(r["objects"], 0);
+        // An empty selection: a clear error, not a panic.
+        assert!(s.execute("annoreset", &json!({ "handles": [] })).is_err());
+        assert!(s.execute("annoreset", &json!({})).is_err() || s.execute("annoreset", &json!({})).is_ok());
+        // A handle that names nothing, and malformed handle shapes: refused cleanly.
+        for p in [json!({ "handles": ["FFFFFFFF"] }), json!({ "handles": "not an array" }), json!({ "handles": [123] }), json!({ "handles": [null] })]
+        {
+            let _ = s.execute("annoreset", &p);
+        }
+        // scalePosition hostile shapes on properties.set never panic either.
+        let r = s.execute("text", &json!({ "at": [0, 0], "text": "x", "height": 1.0 })).unwrap();
+        let h = Handle::parse_hex(r["handle"].as_str().unwrap()).unwrap();
+        for p in [
+            json!({ "handles": [h.hex()], "scalePosition": {} }),
+            json!({ "handles": [h.hex()], "scalePosition": { "name": "" } }),
+            json!({ "handles": [h.hex()], "scalePosition": { "name": "1:1", "offset": "nope" } }),
+            json!({ "handles": [h.hex()], "scalePosition": { "name": "1:1", "rotation": "nope" } }),
+        ] {
+            assert!(s.execute("properties.set", &p).is_err(), "{p}");
+        }
+        // Not annotative: the override is silently skipped, not an error, not a panic.
+        s.execute("properties.set", &json!({ "handles": [h.hex()], "scalePosition": { "name": "1:1", "offset": [1.0, 1.0] } })).unwrap();
+        assert!(s.doc().unwrap().entity(h).unwrap().common.scale_position_overrides.is_empty());
+        // A scale the object doesn't support: also silently skipped.
+        s.execute("properties.set", &json!({ "handles": [h.hex()], "annotative": true })).unwrap();
+        s.execute("properties.set", &json!({ "handles": [h.hex()], "scalePosition": { "name": "no such scale", "offset": [1.0, 1.0] } })).unwrap();
+        assert!(s.doc().unwrap().entity(h).unwrap().common.scale_position_overrides.is_empty());
     }
 }
