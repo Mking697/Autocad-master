@@ -30,6 +30,44 @@ enum Kind {
     Point,
     /// A DXF code page name (e.g. `ANSI_1252`) `cadcraft_dxf::decode_code_page` recognizes.
     CodePage,
+    /// An existing, unfrozen layer name (CLAYER); canonicalized to the layer's own stored case.
+    Layer,
+    /// A named table entry (linetype, text/dim/table/mleader/mline style) already in the drawing;
+    /// looked up the same way the entry's own "make current" command already validates it,
+    /// canonicalized to its stored name. `None` means no such entry.
+    Ref(fn(&cadcraft_doc::Drawing, &str) -> Option<String>),
+}
+
+/// CELTYPE: "ByLayer", "ByBlock", or a loaded linetype — the same check `props::run_celtype` (the
+/// `linetype` command's `current` option) already makes before writing the header field.
+fn celtype_lookup(d: &cadcraft_doc::Drawing, name: &str) -> Option<String> {
+    if name.eq_ignore_ascii_case("bylayer") {
+        return Some("ByLayer".to_string());
+    }
+    if name.eq_ignore_ascii_case("byblock") {
+        return Some("ByBlock".to_string());
+    }
+    d.linetype(name).map(|l| l.name.clone())
+}
+/// TEXTSTYLE: an existing text style, as `style.current` already requires.
+fn textstyle_lookup(d: &cadcraft_doc::Drawing, name: &str) -> Option<String> {
+    d.text_style(name).map(|t| t.name.clone())
+}
+/// DIMSTYLE: an existing dimension style, as DIMSTYLE's own Restore option already requires.
+fn dimstyle_lookup(d: &cadcraft_doc::Drawing, name: &str) -> Option<String> {
+    d.dim_style(name).map(|s| s.name.clone())
+}
+/// CMLSTYLE: an existing multiline style, as MLSTYLE's own Load/current option already requires.
+fn cmlstyle_lookup(d: &cadcraft_doc::Drawing, name: &str) -> Option<String> {
+    d.mline_style(name).map(|s| s.name.clone())
+}
+/// CTABLESTYLE: an existing table style.
+fn ctablestyle_lookup(d: &cadcraft_doc::Drawing, name: &str) -> Option<String> {
+    d.table_styles.iter().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.name.clone())
+}
+/// CMLEADERSTYLE: an existing multileader style.
+fn cmleaderstyle_lookup(d: &cadcraft_doc::Drawing, name: &str) -> Option<String> {
+    d.mleader_styles.iter().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.name.clone())
 }
 
 /// A default that may depend on the drawing's units (MEASUREMENT 1 = metric).
@@ -58,8 +96,24 @@ const HEADER: &[(&str, Kind, Def)] = &[
     // Legacy screen-blip marker toggle; harmless either way in CADCraft but kept for script compatibility.
     ("BLIPMODE", Kind::Choice(&[0, 1]), Def::Int(0)),
     ("CENTEREXE", Kind::Real { min: 0.0, strict: false }, Def::Units(0.12, 3.5)),
+    // The current layer new objects go on; `layer.current` makes the same check (exists, not
+    // frozen) before writing the header field, read everywhere a new entity picks up its layer.
+    ("CLAYER", Kind::Layer, Def::Str("0")),
+    // New objects' linetype: "ByLayer" (default), "ByBlock" or a loaded linetype name, the same
+    // check the `linetype` command's `current` option already makes.
+    ("CELTYPE", Kind::Ref(celtype_lookup), Def::Str("ByLayer")),
     // New objects' lineweight: ByLayer (-1, default), ByBlock (-2), Default (-3), or a standard value.
     ("CELWEIGHT", Kind::Choice(&CELWEIGHTS), Def::Int(-1)),
+    // The current dimension style; DIMSTYLE's Restore/SAVe already require it to exist.
+    ("DIMSTYLE", Kind::Ref(dimstyle_lookup), Def::Str("Standard")),
+    // The current text style new text, dimensions and attributes use when none is given.
+    ("TEXTSTYLE", Kind::Ref(textstyle_lookup), Def::Str("Standard")),
+    // The current multiline style MLINE uses for a new multiline.
+    ("CMLSTYLE", Kind::Ref(cmlstyle_lookup), Def::Str("STANDARD")),
+    // The current table style TABLE uses for a new table.
+    ("CTABLESTYLE", Kind::Ref(ctablestyle_lookup), Def::Str("Standard")),
+    // The current multileader style MLEADER uses for a new leader.
+    ("CMLEADERSTYLE", Kind::Ref(cmleaderstyle_lookup), Def::Str("Standard")),
     // New objects' linetype scale factor (ltscale in Common), applied when CELTSCALE isn't 1.
     ("CELTSCALE", Kind::Real { min: 0.0, strict: true }, Def::Real(1.0)),
     ("CHAMFERA", Kind::Real { min: 0.0, strict: false }, Def::Real(0.0)),
@@ -106,6 +160,9 @@ const HEADER: &[(&str, Kind, Def)] = &[
     ("HPSCALE", Kind::Real { min: 0.0, strict: true }, Def::Real(1.0)),
     // HATCH's SEparate option default (one hatch per picked point/object instead of one for all).
     ("HPSEPARATE", Kind::Choice(&[0, 1]), Def::Int(0)),
+    // Current image frame display/plot: 0 off, 1 (default) on, 2 on but not plotted; the renderer
+    // already reads it (`cadcraft_render::image` draws it).
+    ("IMAGEFRAME", Kind::Choice(&[0, 1, 2]), Def::Int(1)),
     ("INSNAME", Kind::Name, Def::Str("")),
     // UNITS' own drawing-units code (0 unitless .. 24), used when inserting blocks/images/xrefs.
     ("INSUNITS", Kind::Int(0, 24), Def::Int(1)),
@@ -119,6 +176,11 @@ const HEADER: &[(&str, Kind, Def)] = &[
     ("LTSCALE", Kind::Real { min: 0.0, strict: true }, Def::Real(1.0)),
     // Mirrored text keeps reading left to right (0, default) instead of flipping (1).
     ("MIRRTEXT", Kind::Choice(&[0, 1]), Def::Int(0)),
+    // UNITS' own metric/imperial flag, read everywhere a hatch pattern, mline default scale or
+    // revcloud/centremark/circlerad default size depends on units (`library.rs`, `mline.rs`,
+    // `annoscale.rs`, `view.rs`, template creation); always set at drawing creation (imperial 0,
+    // metric 1), but the header's own default (`MEASUREMENT` of 0) covers a drawing with none.
+    ("MEASUREMENT", Kind::Choice(&[0, 1]), Def::Int(0)),
     // Negative: Through (OFFSET picks a point).
     ("OFFSETDIST", Kind::AnyReal, Def::Real(-1.0)),
     ("OFFSETERASE", Kind::Choice(&[0, 1]), Def::Int(0)),
@@ -299,6 +361,22 @@ fn set_header(s: &mut Session, name: &str, kind: Kind, v: &Value, bad: impl Fn(S
             s.doc_mut()?.header.set_str(name, p);
         }
         Kind::ReadOnlyStr => return Err(EngineError::BadParams { cmd: "setvar".into(), msg: format!("{name} is read-only") }),
+        Kind::Layer => {
+            let t = v.as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("a layer name".into()))?;
+            let d = s.doc()?;
+            let l = d.layer(t).ok_or_else(|| bad(format!("no layer `{t}`")))?;
+            if l.frozen {
+                return Err(bad(format!("layer `{}` is frozen", l.name)));
+            }
+            let canon = l.name.clone();
+            s.doc_mut()?.header.set_str(name, &canon);
+        }
+        Kind::Ref(lookup) => {
+            let t = v.as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("an existing name".into()))?;
+            let d = s.doc()?;
+            let canon = lookup(d, t).ok_or_else(|| bad(format!("no such entry `{t}`")))?;
+            s.doc_mut()?.header.set_str(name, &canon);
+        }
     }
     Ok(())
 }
@@ -586,8 +664,90 @@ mod tests {
             assert!(s.execute("setvar", &json!({"name": name, "value": bad})).is_err(), "{name} should reject {bad}");
         }
         // Huge but finite / non-finite values must not panic either way.
-        let _ = s.execute("setvar", &json!({"name": "FACETRES", "value": 1e300}));
-        let _ = s.execute("setvar", &json!({"name": "FACETRES", "value": f64::NAN}));
-        let _ = s.execute("setvar", &json!({"name": "ISOLINES", "value": f64::INFINITY}));
+        let _ = s.execute("setvar", &json!({"name": "LTSCALE", "value": 1e300}));
+        let _ = s.execute("setvar", &json!({"name": "TEXTSIZE", "value": f64::NAN}));
+        let _ = s.execute("setvar", &json!({"name": "SNAPANG", "value": f64::INFINITY}));
+    }
+
+    #[test]
+    fn u10_batch3_imageframe_and_measurement_roundtrip() {
+        let mut s = Session::new();
+        // IMAGEFRAME: a real render-time toggle (`cadcraft_render`'s image drawing already reads it).
+        assert_eq!(get(&s, "IMAGEFRAME"), Some(json!(1)));
+        s.execute("setvar", &json!({"name": "IMAGEFRAME", "value": 0})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("IMAGEFRAME", 1), 0);
+        s.execute("setvar", &json!({"name": "IMAGEFRAME", "value": 2})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("IMAGEFRAME", 1), 2);
+
+        // MEASUREMENT: always set at drawing creation (imperial 0, metric 1); read by the hatch
+        // library, mline/revcloud/centremark defaults and the DXF reader's unit heuristics.
+        assert_eq!(get(&s, "MEASUREMENT"), Some(json!(0)));
+        s.execute("setvar", &json!({"name": "MEASUREMENT", "value": 1})).unwrap();
+        assert_eq!(s.doc().unwrap().header.i64("MEASUREMENT", 0), 1);
+    }
+
+    #[test]
+    fn u10_batch3_current_name_variables_validate_and_canonicalize() {
+        let mut s = Session::new();
+        // CLAYER: an existing, unfrozen layer, canonicalized to its own stored case (same check
+        // `layer.current` already makes, minus its unfreeze side effect).
+        s.execute("layer.new", &json!({"name": "Walls"})).unwrap();
+        s.execute("setvar", &json!({"name": "CLAYER", "value": "walls"})).unwrap();
+        assert_eq!(s.doc().unwrap().header.str("CLAYER", "0"), "Walls");
+        assert!(s.execute("setvar", &json!({"name": "CLAYER", "value": "NoSuchLayer"})).is_err());
+        s.execute("layer.current", &json!({"name": "0"})).unwrap();
+        s.execute("layer.set", &json!({"name": "Walls", "frozen": true})).unwrap();
+        assert!(s.execute("setvar", &json!({"name": "CLAYER", "value": "Walls"})).is_err(), "a frozen layer is refused");
+
+        // CELTYPE: ByLayer/ByBlock (any case) or a loaded linetype name.
+        s.execute("setvar", &json!({"name": "CELTYPE", "value": "bylayer"})).unwrap();
+        assert_eq!(s.doc().unwrap().header.str("CELTYPE", ""), "ByLayer");
+        s.execute("setvar", &json!({"name": "CELTYPE", "value": "continuous"})).unwrap();
+        assert_eq!(s.doc().unwrap().header.str("CELTYPE", ""), "Continuous");
+        assert!(s.execute("setvar", &json!({"name": "CELTYPE", "value": "NotLoaded"})).is_err());
+
+        // TEXTSTYLE/DIMSTYLE: an existing style, as `style.current`/DIMSTYLE Restore already require.
+        s.execute("setvar", &json!({"name": "TEXTSTYLE", "value": "standard"})).unwrap();
+        assert_eq!(s.doc().unwrap().header.str("TEXTSTYLE", ""), "Standard");
+        assert!(s.execute("setvar", &json!({"name": "TEXTSTYLE", "value": "NoSuchStyle"})).is_err());
+        s.execute("setvar", &json!({"name": "DIMSTYLE", "value": "standard"})).unwrap();
+        assert_eq!(s.doc().unwrap().header.str("DIMSTYLE", ""), "Standard");
+        assert!(s.execute("setvar", &json!({"name": "DIMSTYLE", "value": "NoSuchStyle"})).is_err());
+
+        // CMLSTYLE/CTABLESTYLE/CMLEADERSTYLE: likewise their own loaded style tables.
+        s.execute("setvar", &json!({"name": "CMLSTYLE", "value": "standard"})).unwrap();
+        assert_eq!(s.doc().unwrap().header.str("CMLSTYLE", ""), "STANDARD");
+        assert!(s.execute("setvar", &json!({"name": "CMLSTYLE", "value": "NoSuchStyle"})).is_err());
+        s.execute("setvar", &json!({"name": "CTABLESTYLE", "value": "standard"})).unwrap();
+        assert_eq!(s.doc().unwrap().header.str("CTABLESTYLE", ""), "Standard");
+        assert!(s.execute("setvar", &json!({"name": "CTABLESTYLE", "value": "NoSuchStyle"})).is_err());
+        s.execute("setvar", &json!({"name": "CMLEADERSTYLE", "value": "standard"})).unwrap();
+        assert_eq!(s.doc().unwrap().header.str("CMLEADERSTYLE", ""), "Standard");
+        assert!(s.execute("setvar", &json!({"name": "CMLEADERSTYLE", "value": "NoSuchStyle"})).is_err());
+    }
+
+    #[test]
+    fn u10_batch3_hostile_values_never_panic() {
+        let mut s = Session::new();
+        for (name, bad) in [
+            ("IMAGEFRAME", json!(3)),
+            ("IMAGEFRAME", json!(-1)),
+            ("IMAGEFRAME", json!("x")),
+            ("MEASUREMENT", json!(2)),
+            ("MEASUREMENT", json!("x")),
+            ("CLAYER", json!(null)),
+            ("CLAYER", json!(123)),
+            ("CLAYER", json!(["0"])),
+            ("CLAYER", json!("")),
+            ("CELTYPE", json!(null)),
+            ("CELTYPE", json!(42)),
+            ("TEXTSTYLE", json!(null)),
+            ("DIMSTYLE", json!(null)),
+            ("CMLSTYLE", json!(null)),
+            ("CTABLESTYLE", json!(null)),
+            ("CMLEADERSTYLE", json!(null)),
+        ] {
+            assert!(s.execute("setvar", &json!({"name": name, "value": bad})).is_err(), "{name} should reject {bad}");
+        }
     }
 }
