@@ -171,6 +171,34 @@ fn hostile_mleader_edit_params_never_panic() {
     let _ = cadcraft_render::build(s.doc().unwrap(), &cadcraft_doc::Space::Model, &cadcraft_render::Options::default());
 }
 
+#[test]
+fn align_preview_tracks_the_cursor_without_committing() {
+    let mut s = Session::new();
+    let a = text_ml(&mut s, [0.0, 0.0], [0.0, 4.0]);
+    let b = text_ml(&mut s, [3.0, 0.0], [3.0, 7.0]);
+    s.start("mleaderalign").unwrap();
+    s.input(Input::Pick(vec![b])).unwrap();
+    s.input(Input::Enter).unwrap();
+    // Still picking the "to" target: no line to preview yet.
+    assert!(s.preview(Vec2::new(0.0, 0.0)).is_empty());
+    s.input(Input::Pick(vec![a])).unwrap();
+    // Reference picked, no first point yet: a direction-so-far preview from a's landing.
+    let p1 = s.preview(Vec2::new(0.0, 10.0));
+    assert!(!p1.is_empty());
+    let p2 = s.preview(Vec2::new(5.0, 10.0));
+    assert_ne!(p1, p2, "moving the cursor changes the preview");
+    // The committed landing (y=4, a's) does not move yet: preview never mutates the session.
+    assert_eq!(ml(&s, b).landing.y, 7.0);
+    s.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+    // First direction point given: preview now runs from it instead of a's landing.
+    let p3 = s.preview(Vec2::new(1.0, 0.0));
+    assert!(!p3.is_empty());
+    assert_eq!(ml(&s, b).landing.y, 7.0, "still not committed before the second point");
+    s.input(Input::Point(Vec2::new(1.0, 0.0))).unwrap();
+    assert!(s.running.is_none());
+    assert!((ml(&s, b).landing.y - 4.0).abs() < 1e-9, "committing lands b on a's horizontal line");
+}
+
 mod units {
     use super::super::{Spacing, align_directional, align_distribute, align_parallel};
     use cadcraft_doc::{Handle, MLeader};
