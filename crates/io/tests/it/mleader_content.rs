@@ -61,6 +61,7 @@ fn spline_leader_and_block_content_are_written() {
             row_spacing: 0.0,
             clip: None,
         }),
+        ..Default::default()
     };
     d.add(&Space::Model, Common::default(), EntityKind::MLeader(m)).unwrap();
     let bytes = cadcraft_io::write(&d, "a.dxf").unwrap();

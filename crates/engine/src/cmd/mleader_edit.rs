@@ -20,7 +20,9 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("mleaderedit", "Edit Multileader", run_edit)
             .alias(&["mledit"])
-            .params("{handle, mode?: add|remove (default add), points?: [[x,y]...] (arrowheads to add; with remove, points picking the leaders to remove), index?: number|[number] (remove by position)}")
+            .params(
+                "{handle, mode?: add|remove (default add), points?: [[x,y]...] (arrowheads to add; with remove, points picking the leaders to remove), index?: number|[number] (remove by position), leaderColor?: color|null, leaderLinetype?: name|null, arrowhead?: name|null, textFrame?: boolean (per-instance overrides; applied regardless of mode)}",
+            )
             .interactive(|_| Ok(Box::new(EditM::new(None)))),
         CommandSpec::new("mleaderedit.add", "Add Leader", |s, p| run_edit(s, &with_mode(p, "add")))
             .menu(&["Modify", "Object", "Multileader", "Add Leader"])
@@ -151,6 +153,8 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(h) => h,
         None => targets(s, p)?.into_iter().next().ok_or_else(|| bad("mleaderedit", "`handle` (a multileader) is required"))?,
     };
+    let overrides = super::mleader_content::json_overrides(s, p, "mleaderedit")?;
+    let has_overrides = overrides != super::mleader_content::Overrides::default();
     let pts = match p.get("points") {
         None | Some(Value::Null) => Vec::new(),
         Some(_) => points_param(p, "points").ok_or_else(|| bad("mleaderedit", "`points` must be [[x,y]...]"))?,
@@ -158,13 +162,19 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if pts.len() > MAX_ITEMS {
         return Err(bad("mleaderedit", "too many points"));
     }
-    match str_param(p, "mode").map(str::to_ascii_lowercase).as_deref() {
+    let mode = str_param(p, "mode").map(str::to_ascii_lowercase);
+    let result = match mode.as_deref() {
+        // Overrides only, no leader added or removed.
+        None if pts.is_empty() && has_overrides => {
+            get_mleader(s, h).ok_or_else(|| bad("mleaderedit", "`handle` is not a multileader"))?;
+            json!({ "overridden": true })
+        }
         None | Some("add") => {
             if pts.is_empty() {
                 return Err(bad("mleaderedit", "`points` (arrowhead locations) is required"));
             }
             add_leaders(s, h, &pts)?;
-            Ok(json!({ "added": pts.len() }))
+            json!({ "added": pts.len() })
         }
         Some("remove") => {
             let m = get_mleader(s, h).ok_or_else(|| bad("mleaderedit", "`handle` is not a multileader"))?;
@@ -197,10 +207,27 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 u.len()
             };
             remove_leaders(s, h, &idx)?;
-            Ok(json!({ "removed": n }))
+            json!({ "removed": n })
         }
-        Some(_) => Err(bad("mleaderedit", "`mode` must be \"add\" or \"remove\"")),
+        Some(_) => return Err(bad("mleaderedit", "`mode` must be \"add\" or \"remove\"")),
+    };
+    if has_overrides {
+        apply_overrides(s, h, &overrides)?;
     }
+    Ok(result)
+}
+
+/// Apply [`super::mleader_content::Overrides`] parsed from `mleaderedit`'s JSON form to an
+/// existing multileader.
+fn apply_overrides(s: &mut Session, h: Handle, o: &super::mleader_content::Overrides) -> Result<()> {
+    get_mleader(s, h).ok_or_else(|| bad("mleaderedit", "`handle` is not a multileader"))?;
+    if locked(s, h) {
+        return Err(bad("mleaderedit", "the multileader is on a locked layer"));
+    }
+    s.doc_mut()?.modify_entity(h, |e| {
+        e.kind = super::mleader_content::apply_overrides(std::mem::replace(&mut e.kind, EntityKind::MLeader(MLeader::default())), o);
+    })?;
+    Ok(())
 }
 
 /// MLEADEREDIT at the command line: select a multileader, then arrowhead locations to add (or

@@ -71,7 +71,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("mleader", "Multileader", run_mleader)
             .menu(&["Dimension", "Multileader"])
             .alias(&["mld"])
-            .params("{points: [[arrow], ..., [landing]] ([location] with leaderType none), text?, leaderType?: straight|spline|none, block?: name|null (default: style), blockAttach?: center|insertion, blockScale?: positive number, attribs?: {TAG: string}}")
+            .params(
+                "{points: [[arrow], ..., [landing]] ([location] with leaderType none), text?, leaderType?: straight|spline|none, block?: name|null (default: style), blockAttach?: center|insertion, blockScale?: positive number, attribs?: {TAG: string}, leaderColor?: color|null, leaderLinetype?: name|null, arrowhead?: name|null, textFrame?: boolean (per-instance overrides of the style default)}",
+            )
             .interactive(|s| Ok(Box::new(MLeaderM::new(s)))),
         CommandSpec::new("leader", "Leader", run_leader)
             .alias(&["lead"])
@@ -507,18 +509,24 @@ fn mleader_kind(s: &Session, pts: &[Vec2], text: &str, landing: bool) -> Option<
         arrow_size: st.arrow_size,
         spline: false,
         block: None,
+        leader_color: None,
+        leader_linetype: None,
+        arrowhead: None,
+        text_frame: false,
     }))
 }
 
 fn run_mleader(s: &mut Session, p: &Value) -> Result<Value> {
     let pts = points_param(p, "points").ok_or_else(|| bad("mleader", "`points` (arrow … landing) is required"))?;
     let content = super::mleader_content::json_content(s, p)?;
+    let overrides = super::mleader_content::json_overrides(s, p, "mleader")?;
     // Leader type None places the content at the one point given.
     if pts.len() < 2 && !(content.leader == crate::LeaderType::None && pts.len() == 1) {
         return Err(bad("mleader", "need an arrowhead and a landing point"));
     }
     let k = mleader_kind(s, &pts, str_param(p, "text").unwrap_or(""), true).ok_or_else(|| bad("mleader", "bad points"))?;
     let k = super::mleader_content::apply(s, k, &content)?;
+    let k = super::mleader_content::apply_overrides(k, &overrides);
     Ok(json!({ "handle": s.add_entity(k)?.hex() }))
 }
 

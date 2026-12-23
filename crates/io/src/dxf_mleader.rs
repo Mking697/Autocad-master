@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use cadcraft_color::{Color, Rgb};
 use cadcraft_doc::{Attrib, Drawing, Entity, EntityKind, Handle, Insert, MLeader, MLeaderStyle, MText};
 use cadcraft_dxf::Tag;
 use cadcraft_geom::Vec3;
@@ -29,6 +30,38 @@ const MAX_ATTRIBS: usize = 4096;
 const BYBLOCK: i64 = -1_056_964_608;
 /// No background colour (0xC8000000).
 const NO_COLOR: i64 = -939_524_096;
+
+/// Decode a DXF MULTILEADER "raw colour" integer (groups 91/92/93: `LeaderLineColor`,
+/// `TextColor`, `BlockContentColor` — AutoCAD's own published DXF Reference, "Common MLeader
+/// Group Codes"). Unlike the ordinary ACI group 62, these groups write the bit pattern of
+/// AutoCAD's internal `AcCmEntityColor` union straight to the file (undocumented in the group's
+/// own description, but public knowledge from the ObjectARX `AcCmEntityColor` reference and
+/// widely implemented, e.g. ezdxf's `raw-color` encoding): the high byte is a method tag —
+/// `0xC0` ByLayer, `0xC1` ByBlock (our two existing constants above), `0xC2` 24-bit RGB in the
+/// low three bytes, `0xC3` an ACI index in the low byte, `0xC8` "no colour". An unrecognised
+/// method (hostile/foreign input) yields `None` (no override), never a panic.
+fn raw_color_decode(v: i64) -> Option<Color> {
+    let bits = (v & 0xFFFF_FFFF) as u32;
+    match bits >> 24 {
+        0xC0 => Some(Color::ByLayer),
+        0xC1 => Some(Color::ByBlock),
+        0xC2 => Some(Color::True(Rgb::from_u32(bits & 0x00FF_FFFF))),
+        0xC3 => u8::try_from(bits & 0xFF).ok().filter(|i| *i >= 1).map(Color::Index),
+        _ => None,
+    }
+}
+
+/// Encode a [`Color`] the same way AutoCAD writes it in a MULTILEADER raw-colour group (the
+/// inverse of [`raw_color_decode`]).
+fn raw_color_encode(c: Color) -> i64 {
+    let bits: u32 = match c {
+        Color::ByLayer => 0xC000_0000,
+        Color::ByBlock => 0xC100_0000,
+        Color::Index(i) => 0xC300_0000 | u32::from(i),
+        Color::True(rgb) => 0xC200_0000 | rgb.to_u32(),
+    };
+    i64::from(bits as i32)
+}
 
 /// Data of a multileader that needs the file's objects: its MLEADERSTYLE handle and the values
 /// of its block attributes by ATTDEF handle (all upper case).
@@ -84,6 +117,17 @@ struct Parsed {
     block_scale: P,
     block_rotation: Option<f64>,
     attribs: Vec<(String, String)>,
+    /// Group 90: `Property Override Flag` (which of the entity-level overrides below are
+    /// meaningful, vs. a filler value AutoCAD always writes regardless).
+    override_flags: Option<i64>,
+    /// Group 91: `LeaderLineColor` raw colour override.
+    leader_color: Option<i64>,
+    /// Group 341: `LeaderLineTypeID`, an LTYPE handle.
+    leader_linetype: Option<String>,
+    /// Group 342: `Arrowhead ID`, a BLOCK_RECORD handle.
+    arrowhead: Option<String>,
+    /// Group 292: `Enable Frame Text`.
+    text_frame: Option<bool>,
     // CONTEXT_DATA.
     base: P,
     text_height: Option<f64>,
@@ -151,6 +195,11 @@ fn parse(tags: &[Tag]) -> Parsed {
                 172 => p.content = Some(t.i64()),
                 343 => p.text_style = handle(t),
                 344 => p.block = handle(t),
+                90 => p.override_flags = Some(t.i64()),
+                91 => p.leader_color = Some(t.i64()),
+                341 => p.leader_linetype = handle(t),
+                342 => p.arrowhead = handle(t),
+                292 => p.text_frame = Some(t.i64() != 0),
                 10 | 20 | 30 => {
                     p.block_scale.take(10, c, f);
                 }
@@ -337,6 +386,14 @@ pub(crate) fn read(tags: &[Tag]) -> MLeader {
         arrow_size: pos(p.arrow_ctx).or(pos(p.arrow)).unwrap_or(def.arrow_size),
         spline: p.leader_type == Some(2),
         block,
+        // Only an entity that actually sets the "leader line colour" override bit (0x2) in
+        // group 90 carries a real override; other entities still write group 91 as ByBlock
+        // filler (as AutoCAD itself does), which must not be mistaken for an override.
+        leader_color: p.override_flags.is_some_and(|f| f & 0x2 != 0).then(|| p.leader_color.and_then(raw_color_decode)).flatten(),
+        // Filled by `resolve` below, which has the file's LTYPE/BLOCK_RECORD handle maps.
+        leader_linetype: None,
+        arrowhead: None,
+        text_frame: p.text_frame.unwrap_or(false),
     }
 }
 
@@ -354,8 +411,16 @@ fn attach_point(p: &Parsed, text_left_of_landing: bool) -> u8 {
 }
 
 /// Text style and block names from the file's STYLE and BLOCK_RECORD handles (upper case →
-/// name); block content whose block is unknown is dropped. Returns what needs the objects.
-pub(crate) fn resolve(tags: &[Tag], m: &mut MLeader, styles: &HashMap<String, String>, brs: &HashMap<String, String>) -> Pending {
+/// name); block content whose block is unknown is dropped. `ltypes` resolves the leader
+/// linetype override (group 341) and `brs` the arrowhead override (group 342, a block name),
+/// the same way it already resolves block content. Returns what needs the objects.
+pub(crate) fn resolve(
+    tags: &[Tag],
+    m: &mut MLeader,
+    styles: &HashMap<String, String>,
+    brs: &HashMap<String, String>,
+    ltypes: &HashMap<String, String>,
+) -> Pending {
     let p = parse(tags);
     if let Some(t) = &mut m.text
         && let Some(n) = p.text_style_ctx.iter().chain(&p.text_style).find_map(|h| styles.get(h)).filter(|n| !n.is_empty())
@@ -372,6 +437,8 @@ pub(crate) fn resolve(tags: &[Tag], m: &mut MLeader, styles: &HashMap<String, St
             None => m.block = None,
         }
     }
+    m.leader_linetype = p.leader_linetype.as_ref().and_then(|h| ltypes.get(h)).filter(|n| !n.is_empty()).cloned();
+    m.arrowhead = p.arrowhead.as_ref().and_then(|h| brs.get(h)).filter(|n| !n.is_empty()).cloned();
     Pending { style: p.style, attribs: p.attribs }
 }
 
@@ -460,6 +527,12 @@ pub(crate) struct Refs {
     pub text_style: Option<String>,
     /// BLOCK_RECORD handle of the content block.
     pub block: Option<String>,
+    /// LTYPE handle of `MLeader::leader_linetype`, when it names a loaded linetype.
+    pub leader_linetype: Option<String>,
+    /// BLOCK_RECORD handle of `MLeader::arrowhead`, when it resolves to a block (a real user
+    /// block, or one of our own generated arrowhead blocks — the same mechanism DimStyle's
+    /// DIMBLK1/DIMBLK2 overrides already use).
+    pub arrowhead: Option<String>,
 }
 
 /// The groups of a MULTILEADER record after its `AcDbMLeader` marker.
@@ -572,8 +645,21 @@ pub(crate) fn entity_tags(d: &Drawing, m: &MLeader, r: &Refs) -> Vec<Tag> {
     s(&mut t, 301, "}");
     s(&mut t, 340, &r.style);
     // Overridden properties: leader type, landing and dogleg, arrowhead size, content type,
-    // text style and height, block content (the entity holds its own values).
-    i(&mut t, 90, 0x1 | 0x10 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x8_0000);
+    // text style and height, block content (the entity holds its own values); leader colour
+    // (0x2), leader linetype (0x4) and arrowhead (0x100) only when this instance overrides
+    // them, per the DXF Reference's MULTILEADER group 90 "Property Override Flag" (the same
+    // public bit layout as ObjectARX's `AcDbMLeader::PropertyOverrideType`).
+    let mut over = 0x1 | 0x10 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x8_0000;
+    if m.leader_color.is_some() {
+        over |= 0x2;
+    }
+    if r.leader_linetype.is_some() {
+        over |= 0x4;
+    }
+    if r.arrowhead.is_some() {
+        over |= 0x100;
+    }
+    i(&mut t, 90, over);
     i(
         &mut t,
         170,
@@ -585,12 +671,21 @@ pub(crate) fn entity_tags(d: &Drawing, m: &MLeader, r: &Refs) -> Vec<Tag> {
             1
         },
     );
-    i(&mut t, 91, BYBLOCK);
+    // Group 91 "LeaderLineColor": the override when set, else ByBlock (unused, as before).
+    i(&mut t, 91, m.leader_color.map_or(BYBLOCK, raw_color_encode));
+    // Group 341 "LeaderLineTypeID": the override's LTYPE handle, when loaded.
+    if let Some(h) = &r.leader_linetype {
+        s(&mut t, 341, h);
+    }
     i(&mut t, 171, -2);
     i(&mut t, 290, 1);
     i(&mut t, 291, i64::from(m.dogleg > 0.0));
     f(&mut t, 41, m.dogleg);
     f(&mut t, 42, m.arrow_size);
+    // Group 342 "Arrowhead ID": the override's block handle, when resolved.
+    if let Some(h) = &r.arrowhead {
+        s(&mut t, 342, h);
+    }
     i(
         &mut t,
         172,
@@ -610,7 +705,8 @@ pub(crate) fn entity_tags(d: &Drawing, m: &MLeader, r: &Refs) -> Vec<Tag> {
     i(&mut t, 174, 1);
     i(&mut t, 175, align);
     i(&mut t, 92, BYBLOCK);
-    i(&mut t, 292, 0);
+    // Group 292 "Enable Frame Text": draw a rectangle around the text's own bounding box.
+    i(&mut t, 292, i64::from(m.text_frame));
     if let Some((b, h)) = block {
         s(&mut t, 344, h);
         i(&mut t, 93, BYBLOCK);

@@ -779,7 +779,7 @@ pub struct Leader {
 fn yes() -> bool {
     true
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MLeader {
     pub leaders: Vec<Vec<Vec3>>,
@@ -797,6 +797,28 @@ pub struct MLeader {
     /// Block content in place of the text: a block reference placed at the landing.
     #[serde(default)]
     pub block: Option<Insert>,
+    /// Per-instance leader line colour override (DXF MULTILEADER group 91, "Leader Line
+    /// Color"). `None` inherits the entity's own layer/ByLayer colour, as for any other leader
+    /// line; `Some` overrides it regardless of the object's own `Common::color`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_color: Option<Color>,
+    /// Per-instance leader line linetype override (DXF MULTILEADER group 341, "Leader
+    /// LineType ID", a handle to a loaded LTYPE; here, its name). `None` inherits the entity's
+    /// own `Common::linetype`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_linetype: Option<String>,
+    /// Per-instance arrowhead override (DXF MULTILEADER group 342, "Arrowhead ID", a handle to
+    /// the arrow's block; here, its name — the same DIMBLK-style name `DimStyle::arrow_block1`/
+    /// `arrow_block2` already use). `None` inherits the closed-filled default. A custom
+    /// (non-built-in) name is stored and round-tripped faithfully but rendered as closed
+    /// filled: the same documented, already-precedented limitation as DimStyle's own custom
+    /// arrow blocks (docs/gaps.md F7) — no custom arrow-block geometry renderer exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrowhead: Option<String>,
+    /// Draw a rectangle around the text content's own bounding box (DXF MULTILEADER group 292,
+    /// "Enable Frame Text"). Only meaningful with MText content; has no effect on block content.
+    #[serde(default)]
+    pub text_frame: bool,
 }
 
 impl MLeader {

@@ -1478,24 +1478,80 @@ fn entity_parts(b: &mut Builder, ctx: &Ctx, e: &Entity) {
             }
         }
         EntityKind::MLeader(m) => {
+            // Per-instance leader colour/linetype overrides: resolved exactly like any other
+            // entity's own Common::color/linetype override (resolve_common), just against a
+            // copy of this entity's Common with the override substituted in.
+            let (lrgb, llt, llw) = if m.leader_color.is_some() || m.leader_linetype.is_some() {
+                let mut c2 = e.common.clone();
+                if let Some(col) = m.leader_color {
+                    c2.color = col;
+                }
+                if let Some(name) = &m.leader_linetype {
+                    c2.linetype = name.clone();
+                }
+                let (r2, lw2, lt2, _scale, _vis, _tr) = resolve_common(ctx, &c2, b.plotting);
+                (r2, lt2, if b.opts.lineweights { lw2 } else { 0.0 })
+            } else {
+                (rgb, lt.clone(), lw)
+            };
+            let leader_stroke = |b: &mut Builder, pts: &[Vec2]| match &llt {
+                Some(ltv) => {
+                    let min = b.opts.min_dash / ctx.xf.scale_factor().max(1e-12);
+                    for dash in linetype::apply(pts, ltv, ltscale, min) {
+                        if dash.len() == 1 {
+                            if let Some(p) = dash.first() {
+                                b.point(ctx, lrgb, *p);
+                            }
+                        } else {
+                            b.polyline(ctx, lrgb, llw, &dash);
+                        }
+                    }
+                }
+                None => b.polyline(ctx, lrgb, llw, pts),
+            };
+            // Arrowhead: a custom (non-built-in) override name is stored and round-tripped
+            // faithfully but rendered closed filled, the same already-documented limitation as
+            // DimStyle's own custom arrow blocks (docs/gaps.md F7) — no renderer exists yet for
+            // arbitrary block geometry as an arrowhead.
+            let head = dim::Arrowhead::parse(m.arrowhead.as_deref().unwrap_or(""));
             // Straight or spline leader lines; block content draws like a block reference.
             for pts in m.leader_paths() {
-                b.polyline(ctx, rgb, lw, &pts);
+                leader_stroke(b, &pts);
                 if let (Some(a), Some(n)) = (pts.first(), pts.get(1)) {
-                    b.tris(ctx, rgb, &dim::arrow(*a, (*a - *n).normalized(), m.arrow_size));
+                    let g = dim::arrowhead(head, *a, (*a - *n).normalized(), m.arrow_size);
+                    for l in &g.lines {
+                        b.polyline(ctx, lrgb, llw, l);
+                    }
+                    b.tris(ctx, lrgb, &g.tris);
                 }
             }
             if let Some(t) = &m.text {
                 let land = m.landing.xy();
                 let dir = if t.insert.x >= land.x { 1.0 } else { -1.0 };
-                b.polyline(ctx, rgb, lw, &[land, land + Vec2::new(m.dogleg * dir, 0.0)]);
+                b.polyline(ctx, lrgb, llw, &[land, land + Vec2::new(m.dogleg * dir, 0.0)]);
                 mtext(b, ctx, t, rgb, lw);
+                if m.text_frame {
+                    // A plain stroked rectangle around the text's own bounding box (DXF group
+                    // 292 "Enable Frame Text"): no new text-wrap logic, just the box the text
+                    // already measures as (same bounds mechanism TEXTEDIT/grips already use).
+                    let probe = cadcraft_doc::Entity {
+                        handle: cadcraft_doc::Handle(0),
+                        common: cadcraft_doc::Common::default(),
+                        kind: EntityKind::MText(t.clone()),
+                    };
+                    let bounds = cadcraft_doc::entity_bounds(ctx.d, &probe, 1);
+                    if !bounds.is_empty() {
+                        let (mn, mx) = (bounds.min, bounds.max);
+                        let rect = [mn, Vec2::new(mx.x, mn.y), mx, Vec2::new(mn.x, mx.y), mn];
+                        b.polyline(ctx, rgb, lw, &rect);
+                    }
+                }
             }
             if let Some(ins) = &m.block {
                 if m.dogleg > 0.0 && !m.leaders.is_empty() {
                     let land = m.landing.xy();
                     let dir = if ins.insert.x >= land.x { 1.0 } else { -1.0 };
-                    b.polyline(ctx, rgb, lw, &[land, land + Vec2::new(m.dogleg * dir, 0.0)]);
+                    b.polyline(ctx, lrgb, llw, &[land, land + Vec2::new(m.dogleg * dir, 0.0)]);
                 }
                 insert(b, ctx, e, ins, rgb);
             }
