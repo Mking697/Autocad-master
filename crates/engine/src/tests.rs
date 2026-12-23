@@ -1482,3 +1482,46 @@ fn hostile_variable_like_input_never_panics() {
     s.cmdline("pickadd").unwrap();
     assert!(setvar_prompt_open(&s));
 }
+
+#[test]
+fn setvar_handseed_roundtrips_and_only_moves_forward() {
+    let mut s = Session::new();
+    // A fresh drawing's own counter (`Drawing::handseed`'s default), not the header's $HANDSEED
+    // (which a new drawing never carries).
+    let start = s.doc().unwrap().handseed;
+    assert_eq!(sysvars::get(&s, "HANDSEED"), Some(json!(format!("{start:X}"))));
+
+    // Setting it higher bumps the real counter new handles are allocated from.
+    s.execute("setvar", &json!({"name": "HANDSEED", "value": "ABCD"})).unwrap();
+    assert_eq!(s.doc().unwrap().handseed, 0xABCD + 1);
+    assert_eq!(sysvars::get(&s, "HANDSEED"), Some(json!("ABCE")));
+    let c = s.execute("circle", &json!({"center": [0, 0], "radius": 1})).unwrap();
+    let h = cadcraft_doc::Handle::parse_hex(c["handle"].as_str().unwrap()).unwrap();
+    assert!(h.0 >= 0xABCE, "the new entity's handle doesn't collide with the seed just set");
+
+    // A lower value is accepted (not an error) but has no effect, matching AutoCAD's own
+    // forward-only semantics for merging drawings (the same check `bump_handseed` always makes).
+    let before = s.doc().unwrap().handseed;
+    s.execute("setvar", &json!({"name": "HANDSEED", "value": "1"})).unwrap();
+    assert_eq!(s.doc().unwrap().handseed, before);
+}
+
+#[test]
+fn setvar_handseed_hostile_values_never_panic() {
+    let mut s = Session::new();
+    for bad in [json!(null), json!(123), json!("not-hex"), json!([]), json!("-1"), json!("")] {
+        assert!(s.execute("setvar", &json!({"name": "HANDSEED", "value": bad})).is_err(), "{bad} should be rejected");
+    }
+}
+
+#[test]
+fn setvar_xfadectl_roundtrips_and_hostile_values_never_panic() {
+    let mut s = Session::new();
+    assert_eq!(sysvars::get(&s, "XFADECTL"), Some(json!(70)));
+    s.execute("setvar", &json!({"name": "XFADECTL", "value": 30})).unwrap();
+    assert_eq!(s.settings.xfadectl, 30);
+    assert_eq!(sysvars::get(&s, "XFADECTL"), Some(json!(30)));
+    for bad in [json!(-1), json!(91), json!("x"), json!(null)] {
+        assert!(s.execute("setvar", &json!({"name": "XFADECTL", "value": bad})).is_err(), "{bad} should be rejected");
+    }
+}

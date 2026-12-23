@@ -529,6 +529,9 @@ pub struct Settings {
     pub polardist: f64,
     /// AUDITCTL: 1 creates an audit report (.adt) file when AUDIT is run (default: 0).
     pub auditctl: bool,
+    /// XFADECTL: how much REFEDIT fades the objects it isn't editing (percent, 0-90). AutoCAD's
+    /// own default is 50; CADCraft's established default (70) is kept.
+    pub xfadectl: u8,
 }
 
 impl Default for Settings {
@@ -596,6 +599,7 @@ impl Default for Settings {
             polarsnap: false,
             polardist: 0.0,
             auditctl: false,
+            xfadectl: 70,
         }
     }
 }

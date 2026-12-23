@@ -41,8 +41,8 @@ use super::{referenced_block, references_block};
 use crate::cmd::{CommandSpec, bad, bool_or, has_doc, str_param, targets};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
 
-/// Transparency of the faded copies of the block's other objects.
-const GHOST_FADE: u8 = 70;
+// Transparency of the faded copies of the block's other objects: XFADECTL, 0-90, default 70
+// (AutoCAD's own default is 50; CADCraft's established default is kept, just made settable).
 
 pub(super) fn specs() -> Vec<CommandSpec> {
     vec![
@@ -76,12 +76,12 @@ fn active(s: &Session, cmd: &str) -> Result<RefEdit> {
 }
 
 /// A block object as the drawing shows it through the edited reference.
-fn to_host(to_world: &Mat3, e: &Entity, h: Handle, ghost: bool) -> Entity {
+fn to_host(to_world: &Mat3, e: &Entity, h: Handle, ghost: bool, fade: u8) -> Entity {
     let mut c = e.clone();
     c.handle = h;
     c.kind.transform(to_world);
     if ghost {
-        c.common.transparency = Transparency::Percent(GHOST_FADE);
+        c.common.transparency = Transparency::Percent(fade);
     }
     c
 }
@@ -258,6 +258,7 @@ fn finish_edit(s: &mut Session, ih: Handle, space: Space, levels: Vec<ChainLevel
         released: Vec::new(),
         chain_ghosts: Vec::new(),
     };
+    let fade = s.settings.xfadectl;
     let doc = s.doc_mut()?;
     // Every level between the hidden top reference and the chosen one: its other objects stand
     // as permanent background (never promotable, never written back); the path onward is drawn
@@ -268,14 +269,14 @@ fn finish_edit(s: &mut Session, ih: Handle, space: Space, levels: Vec<ChainLevel
                 continue;
             }
             let h = doc.new_handle();
-            put(doc, &r, to_host(&lv.to_world, e, h, true))?;
+            put(doc, &r, to_host(&lv.to_world, e, h, true, fade))?;
             r.chain_ghosts.push(h);
         }
     }
     for e in blk.entities.iter() {
         let working = chosen_objects.as_ref().is_none_or(|c| c.contains(&e.handle));
         let h = doc.new_handle();
-        put(doc, &r, to_host(&to_world, e, h, !working))?;
+        put(doc, &r, to_host(&to_world, e, h, !working, fade))?;
         if working {
             r.items.push(WorkItem { copy: h, source: Some(e.handle) });
         } else {
@@ -381,6 +382,7 @@ fn apply_refset(s: &mut Session, add: &[Handle], remove: &[Handle]) -> Result<Va
     }
     let blk = d.block(&r.block).cloned().ok_or_else(|| bad("refset", format!("block \"{}\" is gone; REFCLOSE Discard", r.block)))?;
     let (mut added, mut removed) = (0usize, 0usize);
+    let fade = s.settings.xfadectl;
     let doc = s.doc_mut()?;
     for h in add {
         if *h == r.insert || r.is_working(*h) {
@@ -396,7 +398,7 @@ fn apply_refset(s: &mut Session, add: &[Handle], remove: &[Handle]) -> Result<Va
             };
             if let Some(cur) = cur {
                 let c = doc.new_handle();
-                put(doc, &r, to_host(&r.to_world, &cur, c, false))?;
+                put(doc, &r, to_host(&r.to_world, &cur, c, false, fade))?;
                 r.items.push(WorkItem { copy: c, source: Some(src) });
                 added += 1;
             }
@@ -415,7 +417,7 @@ fn apply_refset(s: &mut Session, add: &[Handle], remove: &[Handle]) -> Result<Va
             let kept = to_block(&inv, &e, src);
             doc.remove_entity(*h);
             let g = doc.new_handle();
-            put(doc, &r, to_host(&r.to_world, &kept, g, true))?;
+            put(doc, &r, to_host(&r.to_world, &kept, g, true, fade))?;
             r.ghosts.push((g, src));
             r.released.push(kept);
         }

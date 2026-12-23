@@ -71,6 +71,8 @@ const SESSION_VARS: &[&str] = &[
     "FONTFALLBACK",
     "SAVETIME",
     "SAVEFILEPATH",
+    "XFADECTL",
+    "HANDSEED",
 ];
 
 /// AUTOSNAP's bits from the settings that back them: marker (1) and the alignment-tracking
@@ -167,6 +169,12 @@ pub fn get(s: &Session, name: &str) -> Option<Value> {
         // Autosave (profile settings too).
         "SAVETIME" => json!(crate::autosave::savetime()),
         "SAVEFILEPATH" => json!(crate::autosave::savefilepath()),
+        // XFADECTL: how much REFEDIT fades the objects it isn't editing (percent, 0-90).
+        "XFADECTL" => json!(st.xfadectl),
+        // The next handle DXF/DWG import would collide with; always held as its own counter
+        // (`Drawing::handseed`/`new_handle`), not the header's `$HANDSEED` (which only matters
+        // while reading a file and is dropped once imported, #495).
+        "HANDSEED" => json!(format!("{:X}", s.doc().ok()?.handseed)),
         "CMDNAMES" => json!(s.running.as_ref().map(|r| r.id.to_ascii_uppercase()).unwrap_or_default()),
         "DWGNAME" => json!(s.state().map(|d| d.title.clone()).unwrap_or_default()),
         "DBMOD" => json!(s.state().map(|d| i32::from(d.is_dirty())).unwrap_or(0)),
@@ -381,6 +389,16 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
             as_f64(v).filter(|m| *m >= 0.0 && *m <= f64::from(crate::autosave::MAX_SAVETIME)).ok_or_else(bad)?.round() as u32,
         ),
         "SAVEFILEPATH" => crate::autosave::set_savefilepath(v.as_str().ok_or_else(bad)?),
+        // XFADECTL: a real AutoCAD percent, 0-90.
+        "XFADECTL" => st.xfadectl = small(v, 90).ok_or_else(bad)?,
+        // HANDSEED: a hex handle. Only moves the counter forward (the same check
+        // `Drawing::bump_handseed` already makes on import, to avoid a new handle colliding
+        // with one already in the file); a lower value is accepted but has no effect, matching
+        // AutoCAD's own forward-only semantics for merging drawings.
+        "HANDSEED" => {
+            let h = v.as_str().and_then(cadcraft_doc::Handle::parse_hex).ok_or_else(bad)?;
+            s.doc_mut()?.bump_handseed(h);
+        }
         // A number is in degrees; text is an angle typed in AUNITS (SETVAR at the command line).
         "ANGBASE" => {
             let a = match v {
