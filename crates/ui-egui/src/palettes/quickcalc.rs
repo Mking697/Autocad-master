@@ -155,6 +155,17 @@ impl State {
             Err(e) => self.error = Some(e),
         }
     }
+    /// Reset the expression and any error, like the Clear button. Read by the background menu's
+    /// Clear item ([`crate::shortcut_menus::quickcalc_entries`]).
+    pub(crate) fn clear(&mut self) {
+        self.input.clear();
+        self.error = None;
+    }
+    /// Clear the evaluation history, like the History section's own Clear History button. Read
+    /// by the background menu's Clear History item.
+    pub(crate) fn clear_history(&mut self) {
+        self.history.clear();
+    }
     /// Start reading a value from the drawing; the points are asked for on the command line.
     fn pick(&mut self, app: &mut CadApp, mode: &str) {
         self.pending = Some(app.session.log.len());
@@ -307,8 +318,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
                 st.evaluate(app);
             }
             if ui.button(crate::tl!("Clear")).clicked() {
-                st.input.clear();
-                st.error = None;
+                st.clear();
             }
             let has_value = !st.input.trim().is_empty();
             if ui.add_enabled(has_value, egui::Button::new(crate::tl!("Paste to Command Line"))).clicked() {
@@ -356,7 +366,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
                 st.input = e;
             }
             if !st.history.is_empty() && ui.small_button(crate::tl!("Clear History")).clicked() {
-                st.history.clear();
+                st.clear_history();
             }
         });
         // Units conversion.

@@ -181,6 +181,47 @@ pub fn layer_palette_entries(app: &CadApp) -> Vec<Vec<Entry>> {
     groups
 }
 
+/// The Tool Sets palette's background menu: Tool Sets (the Window menu's own show/hide toggle,
+/// `ui.toggle.toolsets`/Cmd+3, run here through the same `ui.dock` close that every other
+/// palette's background menu uses so the dock state stays consistent). There is no block
+/// customization UI (CUI-equivalent) yet to offer honestly, and the group/tab buttons are
+/// already reachable on the strip itself, so Hide Palette is the only item. Closes part of #U7:
+/// the palette previously had no background menu of its own at all.
+pub fn toolsets_entries(_app: &CadApp) -> Vec<Vec<Entry>> {
+    let mut groups = Vec::new();
+    push(&mut groups, run("Hide Palette", "ui.dock", json!({ "operation": "close", "panel": "toolSets" })).into_iter().collect());
+    groups
+}
+
+/// The QuickCalc palette's background menu: Clear (the same as its own Clear button — resets
+/// the expression and any error), Clear History (the same as the History section's own small
+/// button, enabled only once there is history to clear) and hiding the palette. Closes part of
+/// #U7: the palette previously had no background menu of its own at all.
+pub fn quickcalc_entries(app: &CadApp) -> Vec<Vec<Entry>> {
+    let mut groups = Vec::new();
+    push(&mut groups, vec![action("Clear", "quickcalc:clear".into(), true)]);
+    push(&mut groups, vec![action("Clear History", "quickcalc:clearhistory".into(), !app.quickcalc.history.is_empty())]);
+    push(&mut groups, run("Hide Palette", "ui.dock", json!({ "operation": "close", "panel": "quickCalc" })).into_iter().collect());
+    groups
+}
+
+/// The Block Authoring palette's background menu: Place Parameter (a submenu of the same
+/// BPARAMETER* commands its own Parameters tab's buttons start —
+/// [`crate::authoring_palette::PARAMETERS`] — each enabled only by its own command's `enabled`
+/// closure, i.e. only while BEDIT is open, same as the buttons), Action Tool (BACTIONTOOL, same
+/// rule as the Actions tab's own button) and hiding the palette. Closes part of #U7: the palette
+/// previously had no background menu of its own at all.
+pub fn authoring_entries(app: &CadApp) -> Vec<Vec<Entry>> {
+    let mut groups = Vec::new();
+    let params: Vec<Entry> = crate::authoring_palette::PARAMETERS.iter().filter_map(|(_, id, label)| item(app, id, Some(label))).collect();
+    if !params.is_empty() {
+        groups.push(vec![Entry::Sub { label: "Place Parameter".into(), children: params }]);
+    }
+    push(&mut groups, item(app, "bactiontool", Some("Action Tool")).into_iter().collect());
+    push(&mut groups, run("Hide Palette", "ui.dock", json!({ "operation": "close", "panel": "blockAuthoring" })).into_iter().collect());
+    groups
+}
+
 /// The Properties palette's menu: Quick Select, Select All, Deselect All, and hiding the palette.
 pub fn properties_entries(app: &CadApp) -> Vec<Vec<Entry>> {
     let mut groups = Vec::new();
@@ -213,6 +254,10 @@ pub fn choose(app: &mut CadApp, ctx: &egui::Context, id: &str) {
         if let Err(e) = app.run(command, params) {
             app.session.echo(e);
         }
+    } else if id == "quickcalc:clear" {
+        app.quickcalc.clear();
+    } else if id == "quickcalc:clearhistory" {
+        app.quickcalc.clear_history();
     } else if id == "cmdline:copy" {
         ctx.copy_text(app.session.log.join("\n"));
     } else if id == "cmdline:paste" {
