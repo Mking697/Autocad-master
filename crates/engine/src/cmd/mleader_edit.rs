@@ -422,7 +422,11 @@ fn align_directional(
     Ok(moves)
 }
 
-fn align(s: &mut Session, hs: &[Handle], to: Option<Handle>, spacing: Spacing, line: Option<(Vec2, Vec2)>) -> Result<usize> {
+/// The landing deltas [`align`] would apply, computed read-only. Both the real command (which
+/// feeds this into [`move_content`]) and [`AlignM::preview`] (which only reads it to draw a
+/// rubber band, never touching the session) share this one place, so the preview can never drift
+/// from what committing would actually do.
+fn align_moves(s: &Session, hs: &[Handle], to: Option<Handle>, spacing: Spacing, line: Option<(Vec2, Vec2)>) -> Result<Vec<(Handle, Vec2)>> {
     let mut items: Vec<(Handle, MLeader)> = Vec::new();
     for h in hs {
         if Some(*h) == to || items.iter().any(|(x, _)| x == h) || locked(s, *h) {
@@ -443,11 +447,15 @@ fn align(s: &mut Session, hs: &[Handle], to: Option<Handle>, spacing: Spacing, l
         (_, Some(t)) => Some(get_mleader(s, t).ok_or_else(|| bad("mleaderalign", "`to` is not a multileader"))?),
         (_, None) => return Err(bad("mleaderalign", "`to` (the multileader to align to) is required")),
     };
-    let moves = match spacing {
-        Spacing::Parallel => align_parallel(&items, reference.as_ref())?,
-        Spacing::Distribute => align_distribute(items, line)?,
-        Spacing::Current | Spacing::Value(_) => align_directional(&items, reference.as_ref(), line, spacing)?,
-    };
+    match spacing {
+        Spacing::Parallel => align_parallel(&items, reference.as_ref()),
+        Spacing::Distribute => align_distribute(items, line),
+        Spacing::Current | Spacing::Value(_) => align_directional(&items, reference.as_ref(), line, spacing),
+    }
+}
+
+fn align(s: &mut Session, hs: &[Handle], to: Option<Handle>, spacing: Spacing, line: Option<(Vec2, Vec2)>) -> Result<usize> {
+    let moves = align_moves(s, hs, to, spacing, line)?;
     move_content(s, &moves)?;
     Ok(moves.len())
 }
@@ -635,6 +643,55 @@ impl Interactive for AlignM {
             }
             Some(a) => self.finish(s, Some((a, pt))),
         }
+    }
+    /// A tentative-line rubber band (not full entity geometry): one dashed [`Line`] per selected
+    /// multileader from its current landing to the landing [`align_moves`] would give it if `c`
+    /// were accepted now, plus the direction/distribute line itself. Drawing the recomputed
+    /// leader/landing geometry in full was considered but rejected here — `align_moves` already
+    /// shares the exact math the real command commits, so a line to the target landing is just
+    /// as accurate and far cheaper to build every cursor-move frame; the choice is scoped to this
+    /// bounded guide-line preview, not full `MLeader` clones. Returns an empty `Vec` whenever
+    /// there isn't yet enough information to compute a line (still selecting objects/targets, or
+    /// mid-keyword-entry), matching the other commands' "no preview yet" default.
+    fn preview(&self, s: &Session, c: Vec2) -> Vec<EntityKind> {
+        if !self.selecting || self.asking_spacing || self.picked.is_empty() {
+            return Vec::new();
+        }
+        let mode = self.mode();
+        let line = match (mode, self.to) {
+            (Spacing::Distribute, _) => match self.first {
+                Some(a) => Some((a, c)),
+                None => return Vec::new(),
+            },
+            (Spacing::Parallel, Some(_)) => None,
+            (Spacing::Parallel, None) => return Vec::new(),
+            (_, Some(t)) => {
+                // No first point yet: preview the direction from the reference's own landing to
+                // the cursor, the same anchor `align_directional` uses as `origin` once a
+                // reference is given, so this is a sensible "direction so far" guess.
+                let a = match self.first {
+                    Some(a) => a,
+                    None => match get_mleader(s, t) {
+                        Some(m) => m.landing.xy(),
+                        None => return Vec::new(),
+                    },
+                };
+                Some((a, c))
+            }
+            (_, None) => return Vec::new(),
+        };
+        let Ok(moves) = align_moves(s, &self.picked, self.to, mode, line) else { return Vec::new() };
+        let mut out: Vec<EntityKind> = moves
+            .iter()
+            .filter_map(|(h, d)| {
+                let landing = get_mleader(s, *h)?.landing.xy();
+                Some(super::helpers::line(landing, landing + *d))
+            })
+            .collect();
+        if let Some((a, b)) = line {
+            out.push(super::helpers::line(a, b));
+        }
+        out
     }
 }
 
