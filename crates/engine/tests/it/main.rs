@@ -21,6 +21,7 @@ mod break_keeps_z;
 mod burst;
 mod command_smoke_sweep;
 mod command_smoke_sweep2;
+mod command_smoke_sweep3;
 mod compare_export;
 mod constraint_geometry;
 mod constraint_infer;
