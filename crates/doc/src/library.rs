@@ -787,6 +787,118 @@ pub fn standard_patterns() -> Vec<HatchPattern> {
             description: "Rail tracks: two parallel continuous rails joined by evenly spaced dashed sleepers",
             lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]), pl(0.0, (0.0, 0.3), (0.0, 0.3), &[]), pl(90.0, (0.0, 0.0), (0.4, 0.3), &[0.3, -0.1])],
         },
+        HatchPattern {
+            name: "GINGHAM",
+            description: "Gingham check weave: evenly spaced dashed horizontal and vertical cords crossing at right angles",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.3), &[0.2, -0.1]), pl(90.0, (0.0, 0.0), (0.0, 0.3), &[0.2, -0.1])],
+        },
+        HatchPattern {
+            name: "DENIM",
+            description: "Twill denim weave: a tight shallow diagonal ridge line paired with an offset shorter counter-ridge",
+            lines: vec![pl(63.0, (0.0, 0.0), (0.0, 0.08), &[0.12, -0.04]), pl(63.0, (0.04, 0.0), (0.0, 0.08), &[0.06, -0.1])],
+        },
+        HatchPattern {
+            name: "TARTAN",
+            description: "Tartan plaid: paired thin and thick horizontal and vertical bands forming overlapping blocks",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.6), &[]),
+                pl(0.0, (0.0, 0.2), (0.0, 0.6), &[0.03, -0.57]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.6), &[]),
+                pl(90.0, (0.2, 0.0), (0.0, 0.6), &[0.03, -0.57]),
+            ],
+        },
+        HatchPattern {
+            name: "VELVET",
+            description: "Velvet pile: dense short near-vertical pile dashes at two slightly splayed angles",
+            lines: vec![pl(88.0, (0.0, 0.0), (0.03, 0.025), &[0.015, -0.01]), pl(92.0, (0.015, 0.0), (0.03, 0.025), &[0.015, -0.012])],
+        },
+        HatchPattern {
+            name: "CANVAS",
+            description: "Canvas weave: coarse evenly dashed horizontal and vertical cords crossing at right angles",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.2), &[0.35, -0.05]), pl(90.0, (0.0, 0.0), (0.0, 0.2), &[0.35, -0.05])],
+        },
+        HatchPattern {
+            name: "GRANITE",
+            description: "Speckled granite: a scattered fine dashed speckle at three shallow crossing angles",
+            lines: vec![
+                pl(8.0, (0.0, 0.0), (0.12, 0.1), &[0.0, -0.11, 0.0, -0.07]),
+                pl(97.0, (0.0, 0.0), (0.11, 0.12), &[0.0, -0.1, 0.0, -0.08]),
+                pl(145.0, (0.0, 0.0), (0.13, 0.09), &[0.0, -0.12, 0.0, -0.06]),
+            ],
+        },
+        HatchPattern {
+            name: "BASALT",
+            description: "Columnar basalt: steep near-vertical joint pairs crossed by a widely spaced dashed bed line",
+            lines: vec![
+                pl(80.0, (0.0, 0.0), (0.0, 0.35), &[]),
+                pl(100.0, (0.0, 0.0), (0.0, 0.35), &[]),
+                pl(0.0, (0.0, 0.0), (0.5, 0.7), &[0.1, -0.4]),
+            ],
+        },
+        HatchPattern {
+            name: "SLATE",
+            description: "Coursed slate roofing: long horizontal course joints with staggered offset vertical tab ticks",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.45), &[]),
+                pl(90.0, (0.0, 0.0), (0.6, 0.45), &[0.0, -0.45]),
+                pl(90.0, (0.3, 0.225), (0.6, 0.45), &[0.0, -0.45]),
+            ],
+        },
+        HatchPattern {
+            name: "SETTS",
+            description: "Granite paving setts: a small staggered rectangular grid of stretcher-bonded blocks",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.18), &[]), pl(90.0, (0.0, 0.0), (0.3, 0.18), &[]), pl(90.0, (0.15, 0.09), (0.3, 0.18), &[])],
+        },
+        HatchPattern {
+            name: "RIPRAP",
+            description: "Rock armor riprap: coarse irregular dashed speckle at three wide crossing angles",
+            lines: vec![
+                pl(15.0, (0.0, 0.0), (0.3, 0.25), &[0.0, -0.28, 0.0, -0.15]),
+                pl(95.0, (0.0, 0.0), (0.28, 0.3), &[0.0, -0.26, 0.0, -0.17]),
+                pl(160.0, (0.0, 0.0), (0.32, 0.22), &[0.0, -0.29, 0.0, -0.14]),
+            ],
+        },
+        HatchPattern {
+            name: "MULCH",
+            description: "Ground cover mulch: a fine scattered dashed speckle at two shallow crossing angles",
+            lines: vec![
+                pl(32.0, (0.0, 0.0), (0.06, 0.05), &[0.0, -0.055, 0.0, -0.035]),
+                pl(118.0, (0.0, 0.0), (0.055, 0.06), &[0.0, -0.05, 0.0, -0.04]),
+            ],
+        },
+        HatchPattern {
+            name: "RIVERROCK",
+            description: "Rounded river rock: a sparse pebble speckle at two shallow crossing angles with longer gaps",
+            lines: vec![pl(5.0, (0.0, 0.0), (0.22, 0.18), &[0.0, -0.2, 0.0, -0.12]), pl(95.0, (0.0, 0.0), (0.2, 0.2), &[0.0, -0.18, 0.0, -0.14])],
+        },
+        HatchPattern {
+            name: "PLYWOOD",
+            description: "Plywood laminate: fine continuous ply lines crossed by a subtle angled surface grain streak",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.1), &[]), pl(3.0, (0.0, 0.0), (0.0, 0.1), &[0.6, -0.2])],
+        },
+        HatchPattern {
+            name: "TEAKGRAIN",
+            description: "Teak wood grain: long wandering near-horizontal grain lines of varying dash length",
+            lines: vec![pl(2.0, (0.0, 0.0), (0.0, 0.22), &[0.7, -0.2, 0.25, -0.15]), pl(178.0, (0.0, 0.0), (0.0, 0.3), &[0.5, -0.3])],
+        },
+        HatchPattern {
+            name: "DIAMONDPLATE",
+            description: "Diamond tread plate: a coarse square grid with a raised diagonal stud tick per cell",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.4), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.4), &[]),
+                pl(45.0, (0.0, 0.0), (0.2828, 0.2828), &[0.1, -0.4]),
+            ],
+        },
+        HatchPattern {
+            name: "CHAINMAIL",
+            description: "Woven chainmail: two steep diagonal ring families crossed by a dashed horizontal link tick",
+            lines: vec![
+                pl(60.0, (0.0, 0.0), (0.0, 0.15), &[0.2, -0.05]),
+                pl(120.0, (0.0, 0.0), (0.0, 0.15), &[0.2, -0.05]),
+                pl(0.0, (0.0, 0.075), (0.26, 0.15), &[0.05, -0.21]),
+            ],
+        },
     ]
 }
 
@@ -828,14 +940,14 @@ mod tests {
         assert!(pattern_for(&Drawing::new_metric(), "NOPE").is_none());
     }
 
-    /// The 13 new patterns from the 2026-12-19 growth session (gaps F13, 79 -> 92), plus the 15
-    /// from this session (92 -> 107): each is present exactly once, has at least one line
-    /// family, every dash value is finite, and scaling for a metric drawing ([`pattern_for`])
-    /// never panics and keeps the family count unchanged — the never-crash + no-duplicate-name
-    /// guarantee this task asked new entries to carry.
+    /// The 13 new patterns from the 2026-12-19 growth session (gaps F13, 79 -> 92), the 15 from
+    /// the next session (92 -> 107), and the 16 from this session (107 -> 123): each is present
+    /// exactly once, has at least one line family, every dash value is finite, and scaling for a
+    /// metric drawing ([`pattern_for`]) never panics and keeps the family count unchanged — the
+    /// never-crash + no-duplicate-name guarantee this task asked new entries to carry.
     #[test]
     fn new_patterns_are_well_formed_and_scale_without_panicking() {
-        const NEW: [&str; 28] = [
+        const NEW: [&str; 44] = [
             "LATTICE",
             "CHAINLINK",
             "PAVERS",
@@ -864,6 +976,22 @@ mod tests {
             "CERAMIC",
             "WAINSCOT",
             "TRACKS",
+            "GINGHAM",
+            "DENIM",
+            "TARTAN",
+            "VELVET",
+            "CANVAS",
+            "GRANITE",
+            "BASALT",
+            "SLATE",
+            "SETTS",
+            "RIPRAP",
+            "MULCH",
+            "RIVERROCK",
+            "PLYWOOD",
+            "TEAKGRAIN",
+            "DIAMONDPLATE",
+            "CHAINMAIL",
         ];
         let all = standard_patterns();
         for name in NEW {
