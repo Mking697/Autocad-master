@@ -158,6 +158,25 @@ fn refset_adds_and_removes_objects() {
 }
 
 #[test]
+fn xfadectl_sets_the_ghost_transparency_refedit_uses() {
+    // SETVAR XFADECTL (0-90; CADCraft's default is 70) is the real percent REFEDIT's own faded
+    // copies use, not a hardcoded value nothing reads.
+    let (mut s, a, _) = setup();
+    s.execute("setvar", &json!({ "name": "XFADECTL", "value": 35 })).unwrap();
+    let circle_src = {
+        let b = s.doc().unwrap().block("B").unwrap();
+        b.entities.iter().find(|e| matches!(e.kind, EntityKind::Circle(_))).unwrap().handle.hex()
+    };
+    // Editing only the circle leaves the line as a faded ghost.
+    let r = s.execute("refedit", &json!({ "handle": a, "objects": [circle_src] })).unwrap();
+    assert_eq!(r["faded"], 1);
+    let d = s.doc().unwrap();
+    let ghosts: Vec<_> = d.refedit.as_ref().unwrap().ghosts.iter().map(|(g, _)| *g).collect();
+    assert_eq!(ghosts.len(), 1);
+    assert_eq!(d.entity(ghosts[0]).unwrap().common.transparency, cadcraft_doc::Transparency::Percent(35));
+}
+
+#[test]
 fn a_block_that_would_contain_itself_is_refused_and_the_edit_survives() {
     let (mut s, a, _) = setup();
     s.execute("refedit", &json!({ "handle": a })).unwrap();

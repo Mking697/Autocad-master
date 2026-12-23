@@ -69,6 +69,12 @@ fn ctablestyle_lookup(d: &cadcraft_doc::Drawing, name: &str) -> Option<String> {
 fn cmleaderstyle_lookup(d: &cadcraft_doc::Drawing, name: &str) -> Option<String> {
     d.mleader_styles.iter().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.name.clone())
 }
+/// ACADVER: the `$ACADVER` code SAVEAS/export already fold through `Version::for_acadver` to
+/// pick the file format to write (`drawing_version`/`not_saved` in `cmd/file.rs`): the same
+/// version when CADCraft writes it, else the nearest newer one it does. Doesn't take a `Drawing`.
+fn acadver_lookup(_: &cadcraft_doc::Drawing, code: &str) -> Option<String> {
+    cadcraft_dxf::Version::for_acadver(code).map(|v| v.code().to_string())
+}
 
 /// A default that may depend on the drawing's units (MEASUREMENT 1 = metric).
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +91,10 @@ const HEADER: &[(&str, Kind, Def)] = &[
     // ANNOVISIBLE/ANNORESET: whether every annotative object shows (1) or only those that
     // support the current annotation scale (0).
     ("ANGDIR", Kind::Choice(&[0, 1]), Def::Int(0)),
+    // The $ACADVER code SAVEAS/export already read to pick the file format (drawing_version
+    // in cmd/file.rs); folded and canonicalized the same way, so a newer-than-CADCraft code
+    // settles on the newest format CADCraft writes instead of staying unrecognized text.
+    ("ACADVER", Kind::Ref(acadver_lookup), Def::Str("AC1032")),
     ("ANNOALLVISIBLE", Kind::Choice(&[0, 1]), Def::Int(1)),
     ("ARRAYASSOCIATIVITY", Kind::Choice(&[0, 1]), Def::Int(1)),
     // ATTDISP's own variable: 0 none, 1 (default) visible attributes, 2 every attribute.
