@@ -419,11 +419,11 @@ impl DockContent<Panel> for Panels<'_> {
                 ui.painter().rect_filled(ui.max_rect(), 0.0, crate::theme::Tokens::get().canvas);
                 crate::canvas::show(app, ui);
             }
-            Panel::ToolSets => crate::palettes::toolsets(app, ui),
-            Panel::QuickCalc => crate::palettes::quickcalc::show(app, ui),
+            Panel::ToolSets => crate::shortcut_menus::palette(app, ui, crate::palettes::toolsets, crate::shortcut_menus::toolsets_entries),
+            Panel::QuickCalc => crate::shortcut_menus::palette(app, ui, crate::palettes::quickcalc::show, crate::shortcut_menus::quickcalc_entries),
             Panel::BlockAuthoring => {
                 egui::ScrollArea::vertical().id_salt("dock-block-authoring").auto_shrink([false, false]).show(ui, |ui| {
-                    crate::authoring_palette::show(app, ui);
+                    crate::shortcut_menus::palette(app, ui, crate::authoring_palette::show, crate::shortcut_menus::authoring_entries);
                 });
             }
             Panel::Layers => {

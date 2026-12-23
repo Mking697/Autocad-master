@@ -37,8 +37,10 @@ pub enum Tab {
     Actions,
 }
 
-/// A parameter tool is always an existing interactive CommandSpec, not a JSON shortcut.
-const PARAMETERS: &[(Icon, &str, &str)] = &[
+/// A parameter tool is always an existing interactive CommandSpec, not a JSON shortcut. Read by
+/// the palette's own buttons ([`show`]) and by its background menu's Place Parameter submenu
+/// ([`crate::shortcut_menus::authoring_entries`]).
+pub(crate) const PARAMETERS: &[(Icon, &str, &str)] = &[
     (Icon::DimLinear, "bparameter", "Linear"),
     (Icon::Point, "bparameter.point", "Point"),
     (Icon::Rotate, "bparameter.rotation", "Rotation"),
