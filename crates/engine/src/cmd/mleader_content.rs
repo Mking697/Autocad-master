@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use cadcraft_color::Color;
 use cadcraft_doc::{Entity, EntityKind, Handle, Insert, LeaderType, MLeaderStyle};
 use cadcraft_geom::{Vec2, Vec3};
 use serde_json::Value;
@@ -179,4 +180,77 @@ pub(super) fn json_content(s: &Session, p: &Value) -> Result<Content> {
         })
         .transpose()?;
     Ok(Content { leader, block, block_scale, attribs: attribute_values(p, "attribs", "mleader")? })
+}
+
+/// Per-instance overrides for leader colour, leader linetype, arrowhead and text frame
+/// (`leaderColor`/`leaderLinetype`/`arrowhead`/`textFrame`), for the `mleader` and
+/// `mleaderedit` JSON forms. Each field is `Option<Option<_>>`: absent leaves the entity's
+/// current value untouched, `null` clears the override (back to the style/layer default),
+/// a value sets it. Validated the same way `properties.set` already validates an explicit
+/// `linetype` (loaded, or ByLayer/ByBlock) and `parse_color` already parses a colour.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Overrides {
+    pub leader_color: Option<Option<Color>>,
+    pub leader_linetype: Option<Option<String>>,
+    pub arrowhead: Option<Option<String>>,
+    pub text_frame: Option<bool>,
+}
+
+fn parse_override_color(v: &Value) -> Option<Color> {
+    v.as_str().and_then(Color::parse).or_else(|| v.as_i64().and_then(|i| i16::try_from(i).ok()).map(Color::from_aci))
+}
+
+/// Parse `leaderColor`, `leaderLinetype`, `arrowhead` and `textFrame` from the JSON form,
+/// rejecting hostile input cleanly (an unloaded linetype name, an empty arrowhead name) rather
+/// than storing it and failing later at render or save time.
+pub(super) fn json_overrides(s: &Session, p: &Value, cmd: &str) -> Result<Overrides> {
+    let leader_color = match p.get("leaderColor") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(Some(parse_override_color(v).ok_or_else(|| bad(cmd, "`leaderColor` must be a color name, 0-255, or null"))?)),
+    };
+    let leader_linetype = match p.get("leaderLinetype") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => {
+            let n = v.as_str().ok_or_else(|| bad(cmd, "`leaderLinetype` must be a linetype name or null"))?;
+            if n.eq_ignore_ascii_case("ByLayer") || n.eq_ignore_ascii_case("ByBlock") {
+                Some(Some(n.to_string()))
+            } else {
+                let d = s.doc()?;
+                Some(Some(d.linetype(n).map(|t| t.name.clone()).ok_or_else(|| bad(cmd, format!("linetype `{n}` is not loaded")))?))
+            }
+        }
+    };
+    let arrowhead = match p.get("arrowhead") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => {
+            let n = v.as_str().ok_or_else(|| bad(cmd, "`arrowhead` must be a name or null"))?;
+            if n.trim().is_empty() {
+                return Err(bad(cmd, "`arrowhead` must not be empty"));
+            }
+            Some(Some(n.trim().to_string()))
+        }
+    };
+    let text_frame = p.get("textFrame").map(|v| v.as_bool().ok_or_else(|| bad(cmd, "`textFrame` must be a boolean"))).transpose()?;
+    Ok(Overrides { leader_color, leader_linetype, arrowhead, text_frame })
+}
+
+/// Apply overrides parsed by [`json_overrides`] to a multileader.
+pub(super) fn apply_overrides(k: EntityKind, o: &Overrides) -> EntityKind {
+    let EntityKind::MLeader(mut m) = k else { return k };
+    if let Some(c) = o.leader_color {
+        m.leader_color = c;
+    }
+    if let Some(n) = o.leader_linetype.clone() {
+        m.leader_linetype = n;
+    }
+    if let Some(n) = o.arrowhead.clone() {
+        m.arrowhead = n;
+    }
+    if let Some(f) = o.text_frame {
+        m.text_frame = f;
+    }
+    EntityKind::MLeader(m)
 }

@@ -1,6 +1,7 @@
 //! Multileaders are saved as native MULTILEADER entities (with their MLEADERSTYLE) and read
 //! back as multileaders (#459), instead of being broken into LEADER + MTEXT / INSERT.
 
+use cadcraft_doc::color::Color;
 use cadcraft_doc::*;
 use cadcraft_geom::Vec3;
 
@@ -37,6 +38,7 @@ fn text_mleader() -> MLeader {
         arrow_size: 0.3,
         spline: false,
         block: None,
+        ..Default::default()
     }
 }
 
@@ -132,6 +134,7 @@ fn spline_leader_with_block_content_and_attributes() {
         arrow_size: 0.18,
         spline: true,
         block: Some(ins),
+        ..Default::default()
     };
     d.add(&Space::Model, Common::default(), EntityKind::MLeader(m.clone())).unwrap();
     let (_, back) = roundtrip(&d);
@@ -265,4 +268,73 @@ fn multileader_through_dwg() {
     let got = mleaders(&back);
     assert_eq!(got.len(), 1, "{:?}", back.model.iter().map(|e| e.kind.dxf_name()).collect::<Vec<_>>());
     assert_eq!(*got[0], m);
+}
+
+// ---------------------------------------------------------------- per-object overrides
+
+/// Leader colour, linetype, arrowhead and text frame per-instance overrides all round-trip
+/// through DXF, and the loaded `back` copy genuinely renders differently because of them: the
+/// leader draws in the override colour (not the style/layer default) and a text-frame rectangle
+/// is present in the resulting `DisplayList` only when `text_frame` is set.
+#[test]
+fn per_object_overrides_round_trip_and_render_differently() {
+    let mut d = Drawing::new_metric();
+    d.linetypes.extend(cadcraft_doc::library::standard_linetypes());
+    d.text_styles.push(TextStyle { name: "Notes".into(), ..TextStyle::default() });
+    d.mleader_styles.push(MLeaderStyle { name: "Callout".into(), arrow_size: 0.3, ..MLeaderStyle::default() });
+    let mut m = text_mleader();
+    m.leader_color = Some(Color::Index(1)); // red
+    m.leader_linetype = Some("DASHED".into());
+    m.arrowhead = Some("Dot".into());
+    m.text_frame = true;
+    d.add(&Space::Model, Common::default(), EntityKind::MLeader(m.clone())).unwrap();
+    let (text, back) = roundtrip(&d);
+    assert!(text.contains("DASHED"), "the leader linetype override is written");
+    let got = mleaders(&back);
+    assert_eq!(got.len(), 1);
+    let g = got[0];
+    assert_eq!(g.leaders, m.leaders);
+    assert_eq!(g.leader_color, m.leader_color, "leader colour round-trips");
+    assert_eq!(g.leader_linetype, m.leader_linetype, "leader linetype round-trips");
+    assert!(g.text_frame, "text_frame round-trips");
+    // The arrowhead name round-trips through a real BLOCK_RECORD (the same DimStyle
+    // DIMBLK1/DIMBLK2 mechanism), which may normalize a built-in name's spelling (e.g.
+    // "Dot" -> "_Dot") without losing it: it must still parse to the same arrowhead kind.
+    let arrow = g.arrowhead.as_deref().expect("arrowhead override preserved");
+    assert_eq!(arrow.trim_start_matches('_').to_ascii_lowercase(), "dot");
+
+    // The loaded copy genuinely renders differently: the leader draws red, and a frame rect
+    // appears only because `text_frame` is set.
+    let opts = cadcraft_render::Options::default();
+    let list = cadcraft_render::build(&back, &Space::Model, &opts);
+    assert!(list.prims.iter().any(|p| p.color == cadcraft_color::Rgb(255, 0, 0)), "the leader line draws in the override colour after reopening");
+    let mut without_frame = got[0].clone();
+    without_frame.text_frame = false;
+    let mut d2 = Drawing::new_metric();
+    d2.add(&Space::Model, Common::default(), EntityKind::MLeader(without_frame)).unwrap();
+    let without = cadcraft_render::build(&d2, &Space::Model, &opts).prims.len();
+    assert!(list.prims.len() > without, "text_frame adds a rectangle the render for text_frame: false does not have");
+}
+
+/// Hostile/malformed override groups never panic: an unknown leader-linetype or arrowhead
+/// handle, and a raw colour integer with an unrecognised top byte, are all dropped as "no
+/// override" instead of crashing or corrupting the rest of the multileader.
+#[test]
+fn hostile_override_groups_do_not_panic() {
+    let cases = [
+        // Group 91 with a raw colour method byte AutoCAD never writes (0xFF).
+        "300\nCONTEXT_DATA{\n301\n}\n170\n1\n291\n1\n90\n2\n91\n-16777216\n341\nZZZZ\n342\n-1\n292\nnotabool\n".to_string(),
+        // A 341/342 handle that resolves to nothing in this (handle-free) file.
+        "300\nCONTEXT_DATA{\n301\n}\n170\n1\n291\n1\n90\n4\n341\nFFFFFFFFFFFFFFFFFFFF\n342\n0\n".to_string(),
+    ];
+    for body in &cases {
+        let d = cadcraft_io::read_dxf(dxf_with(body).as_bytes()).unwrap();
+        for m in mleaders(&d) {
+            if let Some(c) = m.leader_color {
+                assert!(matches!(c, Color::ByLayer | Color::ByBlock | Color::Index(_) | Color::True(_)));
+            }
+        }
+        // And the result still saves without panicking.
+        let _ = cadcraft_io::write_dxf(&d);
+    }
 }

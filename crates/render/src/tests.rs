@@ -1,6 +1,6 @@
 use crate::raster::{RasterOptions, View, render};
 use crate::*;
-use cadcraft_doc::{Common, Drawing, EntityKind, Hatch, HatchLoop, Space};
+use cadcraft_doc::{Common, Drawing, EntityKind, Hatch, HatchLoop, MLeader, MText, Space};
 use cadcraft_geom::{PolyVertex, Vec3};
 
 fn sample() -> Drawing {
@@ -1194,4 +1194,77 @@ fn every_library_pattern_renders_on_edge_case_geometry_without_panicking() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- MLEADER per-object overrides
+
+fn plain_mleader() -> MLeader {
+    MLeader {
+        leaders: vec![vec![Vec3::new(0.0, 0.0, 0.0)]],
+        landing: Vec3::new(10.0, 0.0, 0.0),
+        dogleg: 0.0,
+        text: None,
+        style: "Standard".into(),
+        arrow_size: 1.0,
+        spline: false,
+        block: None,
+        ..Default::default()
+    }
+}
+
+/// A `leader_color` override genuinely changes the colour the leader line (and its arrowhead)
+/// draw in, not the entity's own layer/ByLayer default.
+#[test]
+fn mleader_leader_color_override_draws_in_the_override_colour() {
+    let mut d = Drawing::new_imperial();
+    // Colour 7 (the entity's own default) never renders as pure red; colour 1 is red.
+    let m = MLeader { leader_color: Some(Color::Index(1)), ..plain_mleader() };
+    d.add(&Space::Model, Common::default(), EntityKind::MLeader(m)).unwrap();
+    let l = build(&d, &Space::Model, &Options::default());
+    assert!(!l.prims.is_empty());
+    assert!(l.prims.iter().any(|p| p.color == Rgb(255, 0, 0)), "the leader line/arrowhead draw in the override colour: {:?}", l.prims);
+}
+
+/// Without an override, the same multileader draws in its ordinary (non-red) colour.
+#[test]
+fn mleader_without_leader_color_override_keeps_the_layer_colour() {
+    let mut d = Drawing::new_imperial();
+    d.add(&Space::Model, Common::default(), EntityKind::MLeader(plain_mleader())).unwrap();
+    let l = build(&d, &Space::Model, &Options::default());
+    assert!(!l.prims.is_empty());
+    assert!(!l.prims.iter().any(|p| p.color == Rgb(255, 0, 0)), "no override: nothing draws in the override's colour: {:?}", l.prims);
+}
+
+fn mleader_with_text(text_frame: bool) -> MLeader {
+    MLeader {
+        text: Some(MText {
+            insert: Vec3::new(10.5, 0.0, 0.0),
+            height: 1.0,
+            width: 0.0,
+            attach: 1,
+            rotation: 0.0,
+            style: "Standard".into(),
+            contents: "NOTE".into(),
+            line_spacing: 1.0,
+            line_spacing_exact: false,
+            columns: None,
+        }),
+        text_frame,
+        ..plain_mleader()
+    }
+}
+
+/// `text_frame: true` genuinely draws an extra rectangle (a closed 5-point polyline) around the
+/// text's own bounding box; `text_frame: false` draws no such rectangle.
+#[test]
+fn mleader_text_frame_draws_a_rectangle_around_the_text() {
+    let mut d = Drawing::new_imperial();
+    d.add(&Space::Model, Common::default(), EntityKind::MLeader(mleader_with_text(false))).unwrap();
+    let without = build(&d, &Space::Model, &Options::default()).prims.len();
+
+    let mut d2 = Drawing::new_imperial();
+    d2.add(&Space::Model, Common::default(), EntityKind::MLeader(mleader_with_text(true))).unwrap();
+    let with = build(&d2, &Space::Model, &Options::default()).prims.len();
+
+    assert!(with > without, "text_frame: true must draw at least one more primitive (the frame rect): {with} vs {without}");
 }

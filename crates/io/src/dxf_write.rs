@@ -184,6 +184,11 @@ impl Ctx {
     fn arrow(&self, name: &str) -> Option<String> {
         self.arrows.get(&name.trim().to_ascii_uppercase()).cloned()
     }
+    /// The LTYPE handle of a loaded linetype `name`, by name (as `encode`'s own closure looks
+    /// it up for dimension variable overrides).
+    fn ltype(&self, name: &str) -> Option<String> {
+        self.ltypes.get(&name.trim().to_ascii_uppercase()).cloned()
+    }
     fn table_style(&self, name: &str) -> String {
         Self::named(&self.table_styles, name)
     }
@@ -1104,6 +1109,8 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
                 style: cx.mleader_style(&m.style),
                 text_style: m.text.as_ref().and_then(|t| cx.style(&t.style)),
                 block: m.block.as_ref().and_then(|b| cx.block_records.get(&b.block.to_ascii_uppercase()).cloned()),
+                leader_linetype: m.leader_linetype.as_ref().and_then(|n| cx.ltype(n)),
+                arrowhead: m.arrowhead.as_ref().and_then(|n| cx.arrow(n)),
             };
             w.t.extend(crate::dxf_mleader::entity_tags(d, m, &refs));
         }
@@ -1977,6 +1984,14 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
                     arrow_names.push(s.to_string());
                 }
             }
+        }
+        // MLEADER's own per-instance arrowhead override: the same name-to-block mechanism as
+        // DimStyle's DIMBLK1/DIMBLK2 (built-in names get a generated block; unrecognised names
+        // draw closed filled, same documented limitation).
+        if let EntityKind::MLeader(m) = &e.kind
+            && let Some(a) = &m.arrowhead
+        {
+            arrow_names.push(a.clone());
         }
     }
     let mut arrow_defs: Vec<(String, String, Vec<Entity>)> = Vec::new();

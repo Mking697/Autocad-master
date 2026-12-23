@@ -46,6 +46,56 @@ fn edit_adds_and_removes_leaders() {
 }
 
 #[test]
+fn mleader_accepts_per_object_overrides_on_create() {
+    let mut s = Session::new();
+    let h = hd(&s
+        .execute(
+            "mleader",
+            &json!({ "points": [[0.0, 0.0], [5.0, 5.0]], "text": "N", "leaderColor": "red", "leaderLinetype": null, "arrowhead": "dot", "textFrame": true }),
+        )
+        .unwrap());
+    let m = ml(&s, h);
+    assert_eq!(m.leader_color, Some(cadcraft_doc::color::Color::Index(1)));
+    assert_eq!(m.leader_linetype, None);
+    assert_eq!(m.arrowhead.as_deref(), Some("dot"));
+    assert!(m.text_frame);
+}
+
+#[test]
+fn mleaderedit_sets_and_clears_overrides_without_adding_or_removing_leaders() {
+    let mut s = Session::new();
+    let h = text_ml(&mut s, [0.0, 0.0], [5.0, 5.0]);
+    s.execute("linetype", &json!({ "load": "DASHED" })).unwrap();
+    s.execute("mleaderedit", &json!({ "handle": h.hex(), "leaderColor": 1, "leaderLinetype": "DASHED", "textFrame": true })).unwrap();
+    let m = ml(&s, h);
+    assert_eq!(m.leader_color, Some(cadcraft_doc::color::Color::Index(1)));
+    assert_eq!(m.leader_linetype.as_deref(), Some("DASHED"));
+    assert!(m.text_frame);
+    assert_eq!(m.leaders.len(), 1, "no leader was added or removed");
+    // Clearing goes back to "inherit the style/layer default".
+    s.execute("mleaderedit", &json!({ "handle": h.hex(), "leaderColor": null, "leaderLinetype": null })).unwrap();
+    let m = ml(&s, h);
+    assert_eq!(m.leader_color, None);
+    assert_eq!(m.leader_linetype, None);
+    assert!(m.text_frame, "textFrame untouched since it was not named again");
+}
+
+#[test]
+fn mleader_overrides_reject_hostile_input_cleanly() {
+    let mut s = Session::new();
+    let h = text_ml(&mut s, [0.0, 0.0], [5.0, 5.0]);
+    // An unloaded linetype name.
+    assert!(s.execute("mleaderedit", &json!({ "handle": h.hex(), "leaderLinetype": "NOPE" })).is_err());
+    // An empty arrow-block name.
+    assert!(s.execute("mleaderedit", &json!({ "handle": h.hex(), "arrowhead": "" })).is_err());
+    assert!(s.execute("mleaderedit", &json!({ "handle": h.hex(), "arrowhead": "   " })).is_err());
+    // Neither call changed anything.
+    let m = ml(&s, h);
+    assert_eq!(m.leader_linetype, None);
+    assert_eq!(m.arrowhead, None);
+}
+
+#[test]
 fn align_distribute_parallel_and_spacing() {
     let mut s = Session::new();
     let a = text_ml(&mut s, [0.0, 0.0], [0.0, 4.0]);
@@ -136,6 +186,7 @@ mod units {
             arrow_size: 1.0,
             spline: false,
             block: None,
+            ..Default::default()
         }
     }
 
@@ -149,6 +200,7 @@ mod units {
             arrow_size: 1.0,
             spline: false,
             block: None,
+            ..Default::default()
         }
     }
 
