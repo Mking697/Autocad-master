@@ -35,6 +35,15 @@
 //!   a degenerate (zero-radius or non-finite) ellipse still bounds to a handful of coincident
 //!   points instead of a runaway vertex count. A full ellipse closes the POLYLINE (`70` bit 1) and
 //!   drops the tessellator's duplicated closing vertex; a trimmed elliptical arc stays open.
+//! - DIMENSION: only linear (rotated/horizontal/vertical) and aligned dimensions are written,
+//!   using the real group codes the genuine AutoCAD Release 12 DXF Reference lists for DIMENSION
+//!   (`2`, `3`, `10`/`20`/`30`, `11`/`21`/`31`, `70`, `1`, `13`/`23`/`33`, `14`/`24`/`34`, `50`,
+//!   `53`). Group `70`'s bit `32` is never set: later editions of the same Reference say that bit
+//!   is "always set in R13 and later releases", implying it postdates R12. The pseudo-block
+//!   (group `2`) that would hold the dimension's rendered picture (arrows, lines, text glyphs) is
+//!   written empty rather than generated — see [`dimension_to_r12`]'s own doc comment. Radius,
+//!   diameter, angular (2-line and 3-point), ordinate and arc-length dimensions are left out
+//!   entirely rather than guessed at.
 //! - Colour is ACI only (`62`): a true-colour (24-bit) value is mapped to its nearest ACI index
 //!   with [`Color::to_aci`] (true colour itself did not exist before AutoCAD 2004).
 //! - No object handles (`5`/`330`), no XDATA, no extension dictionaries, no plot styles, no
@@ -45,9 +54,12 @@
 //! # What is left out (documented, not silently approximated)
 //! - Paper space / layouts: R12 has no layout tabs (introduced in AC1015/R2000); only model space
 //!   is written.
-//! - Any entity kind besides the ones above (DIMENSION, HATCH, SPLINE, 3D solids, images, tables,
-//!   leaders, multileaders, tolerances, viewports…) is left out of the file. Most either postdate
-//!   R12 or have no R12-era equivalent CADCraft can degrade to.
+//! - Radius, diameter, angular (2-line and 3-point), ordinate and arc-length dimensions, and the
+//!   DIMENSION pseudo-block's own rendered geometry (arrows, extension lines, text glyphs) — see
+//!   the DIMENSION bullet above and [`dimension_to_r12`].
+//! - Any entity kind besides the ones above (HATCH, SPLINE, 3D solids, images, tables, leaders,
+//!   multileaders, tolerances, viewports…) is left out of the file. Most either postdate R12 or
+//!   have no R12-era equivalent CADCraft can degrade to.
 //! - Attributes on block references (ATTRIB) are left out; only the reference's own geometry (its
 //!   block) is written.
 //! - Dimension, UCS, VIEW and VPORT tables are not written: nothing in the supported entity set
@@ -55,7 +67,7 @@
 #![allow(clippy::too_many_lines)]
 
 use cadcraft_color::Color;
-use cadcraft_doc::{Common, Drawing, Entity, EntityKind, MAX_BLOCK_DEPTH};
+use cadcraft_doc::{Common, DimKind, Dimension, Drawing, Entity, EntityKind, MAX_BLOCK_DEPTH};
 use cadcraft_dxf::Tag;
 use cadcraft_geom::Vec3;
 
@@ -407,7 +419,7 @@ fn ellipse_to_r12_polyline(w: &mut W, common: &Common, el: &cadcraft_doc::Ellips
 /// One supported entity's groups (model space or inside a block definition). An entity kind this
 /// writer does not support for R12 (see the module doc comment) is left out, not an error: a
 /// drawing with, say, a spline or a dimension still saves everything R12 can represent.
-fn entity(w: &mut W, _d: &Drawing, e: &Entity) {
+fn entity(w: &mut W, d: &Drawing, e: &Entity) {
     match &e.kind {
         EntityKind::Line(l) => {
             w.s(0, "LINE");
@@ -494,11 +506,63 @@ fn entity(w: &mut W, _d: &Drawing, e: &Entity) {
             }
         }
         EntityKind::MText(t) => mtext_to_r12_text(w, &e.common, t),
-        // Everything else (DIMENSION, HATCH, SPLINE, 3D solids, images, tables, leaders,
+        EntityKind::Dimension(dm) => dimension_to_r12(w, d, &e.common, dm),
+        // Everything else (HATCH, SPLINE, 3D solids, images, tables, leaders,
         // multileaders, tolerances, viewports, unknown/foreign entities…) has no R12
         // representation CADCraft writes; see the module doc comment.
         _ => {}
     }
+}
+
+/// DIMENSION degrades to a linear/aligned-only R12 representation, using the real group codes
+/// the genuine AutoCAD Release 12 DXF Reference lists under "DIMENSION" (`2`, `3`, `10`/`20`/`30`,
+/// `11`/`21`/`31`, `70`, `1`, `13`/`23`/`33`, `14`/`24`/`34`, `50`, `53`): R12 predates the
+/// `AcDbDimension` subclass structure but has always had a DIMENSION entity. Group `70` is NOT
+/// OR'd with bit `32` here: that bit ("block reference used only by this dimension") is an
+/// R13-and-later addition — later editions of Autodesk's own DXF Reference say so explicitly
+/// ("value 32 is always set in R13 and later releases"), and R12's own reference table never
+/// mentions it, so this writer treats it as R13+-only rather than guessing.
+///
+/// The pseudo-block (`2`) that would hold the dimension's *rendered* picture (arrows, extension
+/// lines, dimension line, the text glyphs) is written empty: generating that anonymous block's
+/// own geometry is a separate, bigger piece of work this change does not attempt. A reader that
+/// regenerates dimension graphics from the definition points alone (as AutoCAD itself does on
+/// open) displays this correctly; a reader that only plays back the pseudo-block's own entities
+/// would see nothing. This is a documented limitation, not a silent gap — see the module doc
+/// comment and `docs/gaps.md`'s FF3 row.
+///
+/// Radius, diameter, angular (2-line and 3-point), ordinate and arc-length dimensions are left
+/// out entirely rather than guessed at: their own group codes (`15`/`25`/`35`, `16`/`26`/`36`,
+/// `40`) depend on which geometry each subtype's `defpt`/`p13`..`p16` fields actually mean, and
+/// getting that mapping wrong would write a DIMENSION entity that *looks* valid but measures or
+/// draws the wrong thing — worse than omitting it. See the module doc comment.
+fn dimension_to_r12(w: &mut W, d: &Drawing, common: &Common, dm: &Dimension) {
+    let (ty, rotation): (i64, Option<f64>) = match dm.kind {
+        DimKind::Linear { rotation } => (0, Some(rotation)),
+        DimKind::Aligned => (1, None),
+        // Radius/Diameter/Angular/Angular3P/Ordinate/ArcLength: not written for R12 (see above).
+        _ => return,
+    };
+    w.s(0, "DIMENSION");
+    color_and_layer(w, common);
+    w.s(2, String::new());
+    w.p(10, dm.defpt);
+    let style = d.dim_style(&dm.style).cloned().unwrap_or_default();
+    let g = cadcraft_render::dimension_geometry(dm, &style, d.header.f64("DIMSCALE", 1.0));
+    w.p(11, if dm.user_text_pos { dm.text_mid } else { g.text_pos.to3(0.0) });
+    w.i(70, ty | if dm.user_text_pos { 128 } else { 0 });
+    if !dm.text.is_empty() {
+        w.s(1, &dm.text);
+    }
+    w.p(13, dm.p13);
+    w.p(14, dm.p14);
+    if let Some(rotation) = rotation {
+        w.f(50, rotation.to_degrees());
+    }
+    if dm.text_rotation != 0.0 {
+        w.f(53, dm.text_rotation.to_degrees());
+    }
+    w.s(3, &dm.style);
 }
 
 #[cfg(test)]
@@ -767,6 +831,119 @@ mod tests {
                 end: f64::NAN,
             }),
         ));
+        let _ = write_r12(&d); // must not panic
+    }
+
+    /// A linear (rotated/horizontal) dimension with every field filled; a test can override just
+    /// the fields it's exercising.
+    fn default_dim(kind: cadcraft_doc::DimKind) -> cadcraft_doc::Dimension {
+        cadcraft_doc::Dimension {
+            kind,
+            defpt: Vec3::new(0.0, 2.0, 0.0),
+            text_mid: Vec3::new(5.0, 2.5, 0.0),
+            p13: Vec3::ZERO,
+            p14: Vec3::new(10.0, 0.0, 0.0),
+            p15: Vec3::ZERO,
+            p16: Vec3::ZERO,
+            text: String::new(),
+            style: "Standard".into(),
+            measurement: 0.0,
+            text_rotation: 0.0,
+            user_text_pos: false,
+            block: None,
+            overrides: Default::default(),
+            assoc: Vec::new(),
+            marks: Default::default(),
+        }
+    }
+
+    #[test]
+    fn linear_dimension_writes_real_r12_group_codes() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Linear { rotation: 0.0 }))));
+        let dxf = write_r12(&d);
+        assert!(has_pair(&dxf, "0", "DIMENSION"), "{dxf}");
+        // No subclass markers: R12 predates AcDbDimension.
+        assert!(!dxf.contains("AcDbDimension"), "{dxf}");
+        assert!(!dxf.contains("AcDbAlignedDimension"), "{dxf}");
+        assert!(!dxf.contains("AcDbRotatedDimension"), "{dxf}");
+        // Dimension type 0 = rotated/horizontal/vertical linear, bit 32 never set for R12.
+        assert!(has_pair(&dxf, "70", "0"), "{dxf}");
+        // Definition point (10/20/30).
+        assert!(has_pair(&dxf, "10", "0.0"), "{dxf}");
+        assert!(has_pair(&dxf, "20", "2.0"), "{dxf}");
+        // Extension line points (13/23/33, 14/24/34).
+        assert!(has_pair(&dxf, "13", "0.0"), "{dxf}");
+        assert!(has_pair(&dxf, "14", "10.0"), "{dxf}");
+        // Rotation angle (50), in degrees.
+        assert!(has_pair(&dxf, "50", "0.0"), "{dxf}");
+        // Dimension style name (3).
+        assert!(has_pair(&dxf, "3", "Standard"), "{dxf}");
+        // Pseudo-block name (2) is written, empty: geometry generation is deferred.
+        assert_eq!(count_pair(&dxf, "2", ""), 1, "{dxf}");
+    }
+
+    #[test]
+    fn aligned_dimension_writes_type_one_and_no_rotation_group() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Aligned))));
+        let dxf = write_r12(&d);
+        assert!(has_pair(&dxf, "0", "DIMENSION"), "{dxf}");
+        assert!(has_pair(&dxf, "70", "1"), "aligned = dimension type 1: {dxf}");
+        assert!(has_pair(&dxf, "13", "0.0"), "{dxf}");
+        assert!(has_pair(&dxf, "14", "10.0"), "{dxf}");
+        // Linear's own rotation-angle group (50) must not leak into the DIMENSION entity itself
+        // (the HEADER/TABLES sections may coincidentally contain an unrelated group 50, e.g. a
+        // text style's oblique angle, so this checks only the entity's own tag run).
+        let entities_dxf = dxf.split("ENTITIES").nth(1).unwrap_or("");
+        assert!(!has_pair(entities_dxf, "50", "0.0"), "{dxf}");
+    }
+
+    #[test]
+    fn user_positioned_dimension_text_sets_bit_128_and_the_given_point() {
+        let mut d = Drawing::new_imperial();
+        let mut dim = default_dim(cadcraft_doc::DimKind::Aligned);
+        dim.user_text_pos = true;
+        dim.text_mid = Vec3::new(42.0, 7.0, 0.0);
+        dim.text = "7.50".into();
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(dim)));
+        let dxf = write_r12(&d);
+        assert!(has_pair(&dxf, "70", "129"), "aligned (1) | user-positioned (128): {dxf}");
+        assert!(has_pair(&dxf, "11", "42.0"), "{dxf}");
+        assert!(has_pair(&dxf, "1", "7.50"), "{dxf}");
+    }
+
+    #[test]
+    fn unsupported_dimension_kinds_are_left_out_without_panicking() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Radius))));
+        d.model.push(Entity::new(h(2), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Diameter))));
+        d.model.push(Entity::new(h(3), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Angular))));
+        d.model.push(Entity::new(h(4), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Angular3P))));
+        d.model.push(Entity::new(h(5), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Ordinate { x_type: true }))));
+        d.model.push(Entity::new(h(6), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::ArcLength))));
+        d.model.push(Entity::new(h(7), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Linear { rotation: 0.0 }))));
+        let dxf = write_r12(&d); // must not panic
+        // Only the one genuinely-supported linear dimension is written.
+        assert_eq!(count_pair(&dxf, "0", "DIMENSION"), 1, "{dxf}");
+    }
+
+    #[test]
+    fn hostile_dimension_does_not_panic() {
+        let mut d = Drawing::new_imperial();
+        // Zero-length (degenerate) linear dimension: both extension origins coincide.
+        let mut degenerate = default_dim(cadcraft_doc::DimKind::Aligned);
+        degenerate.p13 = Vec3::ZERO;
+        degenerate.p14 = Vec3::ZERO;
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(degenerate)));
+        // NaN/Infinity points and angle.
+        let mut hostile = default_dim(cadcraft_doc::DimKind::Linear { rotation: f64::NAN });
+        hostile.defpt = Vec3::new(f64::NAN, f64::INFINITY, 0.0);
+        hostile.text_mid = Vec3::new(f64::NAN, f64::NAN, f64::NEG_INFINITY);
+        hostile.p13 = Vec3::new(f64::INFINITY, f64::NEG_INFINITY, 0.0);
+        hostile.p14 = Vec3::new(f64::NAN, f64::NAN, 0.0);
+        hostile.text_rotation = f64::INFINITY;
+        d.model.push(Entity::new(h(2), EntityKind::Dimension(hostile)));
         let _ = write_r12(&d); // must not panic
     }
 }
