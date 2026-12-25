@@ -18,6 +18,23 @@
 //!   referenced block definitions (bounded, cycle-safe traversal).
 //! - LWPOLYLINE degrades to POLYLINE + VERTEX + SEQEND: LWPOLYLINE itself was introduced in
 //!   AutoCAD R14, so no R12 reader knows it (DXF Reference, "LWPOLYLINE").
+//! - MTEXT degrades to one TEXT entity per line: R12 has no MTEXT (introduced AC1013/R13). The
+//!   formatting codes (`\P`, `{\fArial|b1;...}`, `\S1/2;`…) are stripped to plain text with
+//!   [`cadcraft_fonts::plain_mtext`] — the same helper the DXF *reader* already uses to show an
+//!   unsupported-version MTEXT as read-only plain text — and each resulting line becomes its own
+//!   TEXT at the matching row/column of the original attachment point, stepped down the MTEXT's
+//!   own line pitch (`height * line_spacing * 5/3`, the same pitch this crate's own layout code
+//!   already uses for "at least" line spacing) along its rotation. A purely visual approximation,
+//!   not a lossless round-trip: inline formatting, per-run colour, width/columns are lost, and
+//!   per-line horizontal centring is left to the TEXT reader's own alignment groups (`72`/`73`),
+//!   exactly as every other aligned TEXT this writer emits.
+//! - ELLIPSE degrades to a POLYLINE approximation: R12 has no ELLIPSE (introduced AC1013/R13).
+//!   Tessellated with [`cadcraft_geom::Ellipse::tessellate`] — the same ellipse-flattening helper
+//!   [`cadcraft_render`]'s clip path and the constraint solver's shape model already reuse rather
+//!   than a second, duplicated tessellation — at a tolerance scaled to the ellipse's own size, so
+//!   a degenerate (zero-radius or non-finite) ellipse still bounds to a handful of coincident
+//!   points instead of a runaway vertex count. A full ellipse closes the POLYLINE (`70` bit 1) and
+//!   drops the tessellator's duplicated closing vertex; a trimmed elliptical arc stays open.
 //! - Colour is ACI only (`62`): a true-colour (24-bit) value is mapped to its nearest ACI index
 //!   with [`Color::to_aci`] (true colour itself did not exist before AutoCAD 2004).
 //! - No object handles (`5`/`330`), no XDATA, no extension dictionaries, no plot styles, no
@@ -28,9 +45,9 @@
 //! # What is left out (documented, not silently approximated)
 //! - Paper space / layouts: R12 has no layout tabs (introduced in AC1015/R2000); only model space
 //!   is written.
-//! - Any entity kind besides the ones above (MTEXT, DIMENSION, HATCH, SPLINE, ELLIPSE, 3D solids,
-//!   images, tables, leaders, multileaders, tolerances, viewports…) is left out of the file. Most
-//!   either postdate R12 or have no R12-era equivalent CADCraft can degrade to.
+//! - Any entity kind besides the ones above (DIMENSION, HATCH, SPLINE, 3D solids, images, tables,
+//!   leaders, multileaders, tolerances, viewports…) is left out of the file. Most either postdate
+//!   R12 or have no R12-era equivalent CADCraft can degrade to.
 //! - Attributes on block references (ATTRIB) are left out; only the reference's own geometry (its
 //!   block) is written.
 //! - Dimension, UCS, VIEW and VPORT tables are not written: nothing in the supported entity set
@@ -251,6 +268,142 @@ fn color_and_layer(w: &mut W, c: &Common) {
     }
 }
 
+/// One TEXT entity's groups, shared by real `EntityKind::Text` entities and by each line an
+/// MTEXT degrades into, so both paths agree on truncation and alignment-group rules.
+fn write_text(w: &mut W, common: &Common, t: &cadcraft_doc::Text) {
+    w.s(0, "TEXT");
+    color_and_layer(w, common);
+    w.p(10, t.insert);
+    w.f(40, t.height.max(0.0));
+    // A 255-byte cap matches the limit a single DXF string group can hold at all.
+    let cut = t.value.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|end| *end <= 255).last().unwrap_or(0);
+    w.s(1, t.value.get(..cut).unwrap_or_default());
+    if t.rotation != 0.0 {
+        w.f(50, t.rotation.to_degrees());
+    }
+    if (t.width_factor - 1.0).abs() > 1e-12 {
+        w.f(41, t.width_factor);
+    }
+    if t.oblique != 0.0 {
+        w.f(51, t.oblique.to_degrees());
+    }
+    if !t.style.trim().is_empty() && !t.style.eq_ignore_ascii_case("standard") {
+        w.s(7, &t.style);
+    }
+    let halign = match t.halign {
+        cadcraft_doc::HAlign::Left => 0,
+        cadcraft_doc::HAlign::Center => 1,
+        cadcraft_doc::HAlign::Right => 2,
+        cadcraft_doc::HAlign::Aligned => 3,
+        cadcraft_doc::HAlign::Middle => 4,
+        cadcraft_doc::HAlign::Fit => 5,
+    };
+    let valign = match t.valign {
+        cadcraft_doc::VAlign::Baseline => 0,
+        cadcraft_doc::VAlign::Bottom => 1,
+        cadcraft_doc::VAlign::Middle => 2,
+        cadcraft_doc::VAlign::Top => 3,
+    };
+    if halign != 0 {
+        w.i(72, halign);
+    }
+    if valign != 0 {
+        w.i(73, valign);
+    }
+    if halign != 0 || valign != 0 {
+        w.p(11, t.align_pt.unwrap_or(t.insert));
+    }
+}
+
+/// Largest number of TEXT entities one degraded MTEXT can expand into, so a hostile or merely
+/// huge MTEXT (megabytes of content, or content that is mostly `\P` paragraph breaks) cannot
+/// make this allocate or emit an unbounded number of entities.
+const MAX_MTEXT_LINES: usize = 10_000;
+
+/// MTEXT degraded to one TEXT entity per plain-text line: R12 (AC1009) predates MTEXT, which
+/// AutoCAD introduced in R13. See the module doc comment for the approximation this makes
+/// (formatting lost, horizontal centring left to the TEXT alignment groups).
+fn mtext_to_r12_text(w: &mut W, common: &Common, t: &cadcraft_doc::MText) {
+    let plain = cadcraft_fonts::plain_mtext(&t.contents);
+    let lines: Vec<&str> = plain.lines().take(MAX_MTEXT_LINES).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let height = if t.height.is_finite() { t.height.max(0.0) } else { 0.0 };
+    let spacing = if t.line_spacing.is_finite() && t.line_spacing > 0.0 { t.line_spacing } else { 1.0 };
+    let pitch = height * spacing * 5.0 / 3.0;
+    let n = lines.len();
+    let total_height = height + (n.saturating_sub(1) as f64) * pitch;
+    let rotation = if t.rotation.is_finite() { t.rotation } else { 0.0 };
+    // The axis lines step down along, perpendicular to the text direction and rotated with it
+    // ((0, -1) when `rotation` is zero, i.e. straight down in an unrotated MTEXT).
+    let down = Vec3::new(rotation.sin(), -rotation.cos(), 0.0);
+    let attach = t.attach.clamp(1, 9) - 1;
+    let row = attach / 3;
+    let col = attach % 3;
+    let top_offset = match row {
+        0 => 0.0,
+        1 => -total_height / 2.0,
+        _ => -total_height,
+    };
+    let halign = match col {
+        0 => cadcraft_doc::HAlign::Left,
+        1 => cadcraft_doc::HAlign::Center,
+        _ => cadcraft_doc::HAlign::Right,
+    };
+    for (i, line) in lines.iter().enumerate() {
+        let pos = t.insert + down * (top_offset + i as f64 * pitch);
+        let line_text = cadcraft_doc::Text {
+            insert: pos,
+            align_pt: Some(pos),
+            height,
+            value: (*line).to_string(),
+            rotation,
+            width_factor: 1.0,
+            oblique: 0.0,
+            style: t.style.clone(),
+            halign,
+            valign: cadcraft_doc::VAlign::Top,
+        };
+        write_text(w, common, &line_text);
+    }
+}
+
+/// ELLIPSE degraded to a POLYLINE approximation: R12 (AC1009) predates ELLIPSE, which AutoCAD
+/// introduced in R13. Reuses [`cadcraft_geom::Ellipse::tessellate`] — the same tessellator
+/// `cadcraft-render`'s clip path and the constraint model already call for this entity kind —
+/// rather than a second, duplicated flattening routine.
+fn ellipse_to_r12_polyline(w: &mut W, common: &Common, el: &cadcraft_doc::Ellipse) {
+    let ge = cadcraft_geom::Ellipse { center: el.center.xy(), major: el.major.xy(), ratio: el.ratio, start: el.start, end: el.end };
+    let r = ge.major.len().max(0.0);
+    let tol = r * el.ratio.clamp(0.0, 1.0) * 2e-3;
+    let mut pts = Vec::new();
+    ge.tessellate(tol, &mut pts);
+    let closed = ge.is_full();
+    // The tessellator includes both sweep endpoints; on a full ellipse they coincide, so drop
+    // the duplicated closing vertex rather than writing it twice.
+    if closed && pts.len() > 1 {
+        let (first, last) = (pts[0], pts[pts.len() - 1]);
+        if first.dist(last) < 1e-9 {
+            pts.pop();
+        }
+    }
+    if pts.is_empty() {
+        return;
+    }
+    w.s(0, "POLYLINE");
+    color_and_layer(w, common);
+    w.i(66, 1);
+    w.p(10, Vec3::new(0.0, 0.0, el.center.z));
+    w.i(70, i64::from(closed));
+    for p in &pts {
+        w.s(0, "VERTEX");
+        w.s(8, &common.layer);
+        w.p(10, Vec3::new(p.x, p.y, el.center.z));
+    }
+    w.s(0, "SEQEND");
+}
+
 /// One supported entity's groups (model space or inside a block definition). An entity kind this
 /// writer does not support for R12 (see the module doc comment) is left out, not an error: a
 /// drawing with, say, a spline or a dimension still saves everything R12 can represent.
@@ -273,6 +426,7 @@ fn entity(w: &mut W, _d: &Drawing, e: &Entity) {
             w.p(10, c.center);
             w.f(40, c.radius);
         }
+        EntityKind::Ellipse(el) => ellipse_to_r12_polyline(w, &e.common, el),
         EntityKind::Arc(a) => {
             w.s(0, "ARC");
             color_and_layer(w, &e.common);
@@ -281,50 +435,7 @@ fn entity(w: &mut W, _d: &Drawing, e: &Entity) {
             w.f(50, a.start.to_degrees());
             w.f(51, a.end.to_degrees());
         }
-        EntityKind::Text(t) => {
-            w.s(0, "TEXT");
-            color_and_layer(w, &e.common);
-            w.p(10, t.insert);
-            w.f(40, t.height.max(0.0));
-            // A 255-byte cap matches the limit a single DXF string group can hold at all.
-            let cut = t.value.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|end| *end <= 255).last().unwrap_or(0);
-            w.s(1, t.value.get(..cut).unwrap_or_default());
-            if t.rotation != 0.0 {
-                w.f(50, t.rotation.to_degrees());
-            }
-            if (t.width_factor - 1.0).abs() > 1e-12 {
-                w.f(41, t.width_factor);
-            }
-            if t.oblique != 0.0 {
-                w.f(51, t.oblique.to_degrees());
-            }
-            if !t.style.trim().is_empty() && !t.style.eq_ignore_ascii_case("standard") {
-                w.s(7, &t.style);
-            }
-            let halign = match t.halign {
-                cadcraft_doc::HAlign::Left => 0,
-                cadcraft_doc::HAlign::Center => 1,
-                cadcraft_doc::HAlign::Right => 2,
-                cadcraft_doc::HAlign::Aligned => 3,
-                cadcraft_doc::HAlign::Middle => 4,
-                cadcraft_doc::HAlign::Fit => 5,
-            };
-            let valign = match t.valign {
-                cadcraft_doc::VAlign::Baseline => 0,
-                cadcraft_doc::VAlign::Bottom => 1,
-                cadcraft_doc::VAlign::Middle => 2,
-                cadcraft_doc::VAlign::Top => 3,
-            };
-            if halign != 0 {
-                w.i(72, halign);
-            }
-            if valign != 0 {
-                w.i(73, valign);
-            }
-            if halign != 0 || valign != 0 {
-                w.p(11, t.align_pt.unwrap_or(t.insert));
-            }
-        }
+        EntityKind::Text(t) => write_text(w, &e.common, t),
         // LWPOLYLINE postdates R12 (it was introduced in AutoCAD R14): degrade to the classic
         // POLYLINE + VERTEX + SEQEND representation R12 always had.
         EntityKind::LwPolyline(p) => {
@@ -382,8 +493,9 @@ fn entity(w: &mut W, _d: &Drawing, e: &Entity) {
                 w.f(45, ins.row_spacing);
             }
         }
-        // Everything else (MTEXT, DIMENSION, HATCH, SPLINE, ELLIPSE, 3D solids, images, tables,
-        // leaders, multileaders, tolerances, viewports, unknown/foreign entities…) has no R12
+        EntityKind::MText(t) => mtext_to_r12_text(w, &e.common, t),
+        // Everything else (DIMENSION, HATCH, SPLINE, 3D solids, images, tables, leaders,
+        // multileaders, tolerances, viewports, unknown/foreign entities…) has no R12
         // representation CADCraft writes; see the module doc comment.
         _ => {}
     }
@@ -519,5 +631,142 @@ mod tests {
             row_spacing: 0.0,
             clip: None,
         }
+    }
+
+    fn default_mtext(contents: &str) -> cadcraft_doc::MText {
+        cadcraft_doc::MText {
+            insert: Vec3::ZERO,
+            height: 2.5,
+            width: 0.0,
+            attach: 1,
+            rotation: 0.0,
+            style: "Standard".into(),
+            contents: contents.into(),
+            line_spacing: 1.0,
+            line_spacing_exact: false,
+            columns: None,
+        }
+    }
+
+    /// `dxf` as trimmed lines (every group is a `code` line then a `value` line); pairing them
+    /// up lets a test check an exact adjacent (code, value) group without depending on the
+    /// writer's line ending convention.
+    fn pairs(dxf: &str) -> Vec<(String, String)> {
+        let lines: Vec<&str> = dxf.lines().map(str::trim).collect();
+        lines.chunks(2).filter_map(|c| if let [a, b] = c { Some((a.to_string(), b.to_string())) } else { None }).collect()
+    }
+    fn count_pair(dxf: &str, code: &str, value: &str) -> usize {
+        pairs(dxf).iter().filter(|(c, v)| c == code && v == value).count()
+    }
+    fn has_pair(dxf: &str, code: &str, value: &str) -> bool {
+        count_pair(dxf, code, value) > 0
+    }
+
+    #[test]
+    fn mtext_degrades_to_one_text_per_line() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(h(1), EntityKind::MText(default_mtext("first\\Psecond\\Pthird"))));
+        let dxf = write_r12(&d);
+        assert!(!has_pair(&dxf, "0", "MTEXT"), "MTEXT postdates R12: {dxf}");
+        assert_eq!(count_pair(&dxf, "0", "TEXT"), 3, "{dxf}");
+        assert!(dxf.contains("first"), "{dxf}");
+        assert!(dxf.contains("second"), "{dxf}");
+        assert!(dxf.contains("third"), "{dxf}");
+    }
+
+    #[test]
+    fn mtext_formatting_codes_are_stripped() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(h(1), EntityKind::MText(default_mtext("{\\fArial|b1;Bold} 1\\S1/2;\""))));
+        let dxf = write_r12(&d);
+        assert!(dxf.contains("Bold 1 1/2\""), "{dxf}");
+        assert!(!dxf.contains("\\f"), "formatting codes must not leak into R12 TEXT: {dxf}");
+    }
+
+    #[test]
+    fn mtext_lines_step_down_by_line_pitch() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(h(1), EntityKind::MText(default_mtext("one\\Ptwo"))));
+        let dxf = write_r12(&d);
+        // height 2.5, spacing 1.0 → pitch = 2.5 * 5/3; the second line's insert (group 20, the
+        // TEXT entity's Y) sits that far below the first (y = 0 → y = -pitch).
+        let pitch = 2.5 * 5.0 / 3.0;
+        let formatted = pairs(&dxf).into_iter().filter(|(c, _)| c == "20").any(|(_, v)| v.parse::<f64>().is_ok_and(|y| (y - -pitch).abs() < 1e-6));
+        assert!(formatted, "{dxf}");
+    }
+
+    #[test]
+    fn hostile_mtext_does_not_panic_and_is_bounded() {
+        let mut d = Drawing::new_imperial();
+        let huge = "x".repeat(2_000_000);
+        let many_lines = "\\P".repeat(50_000);
+        d.model.push(Entity::new(h(1), EntityKind::MText(default_mtext(&huge))));
+        d.model.push(Entity::new(
+            h(2),
+            EntityKind::MText(cadcraft_doc::MText { height: f64::NAN, rotation: f64::INFINITY, attach: 255, ..default_mtext(&many_lines) }),
+        ));
+        let dxf = write_r12(&d); // must not panic
+        assert!(count_pair(&dxf, "0", "TEXT") <= 1 + MAX_MTEXT_LINES, "{dxf}");
+    }
+
+    #[test]
+    fn ellipse_degrades_to_closed_polyline() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(
+            h(1),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse {
+                center: Vec3::ZERO,
+                major: Vec3::new(5.0, 0.0, 0.0),
+                ratio: 0.5,
+                start: 0.0,
+                end: std::f64::consts::TAU,
+            }),
+        ));
+        let dxf = write_r12(&d);
+        assert!(!has_pair(&dxf, "0", "ELLIPSE"), "ELLIPSE postdates R12: {dxf}");
+        assert!(has_pair(&dxf, "0", "POLYLINE"), "{dxf}");
+        assert!(has_pair(&dxf, "0", "SEQEND"), "{dxf}");
+        // Closed (group 70 bit 1 set).
+        assert!(has_pair(&dxf, "70", "1"), "{dxf}");
+        assert!(dxf.matches("VERTEX").count() >= 8, "{dxf}");
+    }
+
+    #[test]
+    fn ellipse_arc_degrades_to_open_polyline() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(
+            h(1),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse {
+                center: Vec3::ZERO,
+                major: Vec3::new(5.0, 0.0, 0.0),
+                ratio: 0.5,
+                start: 0.0,
+                end: std::f64::consts::PI,
+            }),
+        ));
+        let dxf = write_r12(&d);
+        assert!(has_pair(&dxf, "70", "0"), "an elliptical arc is not closed: {dxf}");
+    }
+
+    #[test]
+    fn hostile_ellipse_does_not_panic() {
+        let mut d = Drawing::new_imperial();
+        // Zero-radius (degenerate) ellipse.
+        d.model.push(Entity::new(
+            h(1),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse { center: Vec3::ZERO, major: Vec3::ZERO, ratio: 0.0, start: 0.0, end: std::f64::consts::TAU }),
+        ));
+        // NaN/infinite fields.
+        d.model.push(Entity::new(
+            h(2),
+            EntityKind::Ellipse(cadcraft_doc::Ellipse {
+                center: Vec3::new(f64::NAN, f64::INFINITY, 0.0),
+                major: Vec3::new(f64::NAN, f64::NAN, 0.0),
+                ratio: f64::NAN,
+                start: f64::NAN,
+                end: f64::NAN,
+            }),
+        ));
+        let _ = write_r12(&d); // must not panic
     }
 }
