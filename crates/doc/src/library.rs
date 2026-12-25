@@ -1112,6 +1112,116 @@ pub fn standard_patterns() -> Vec<HatchPattern> {
             description: "Sisal fiber matting: two coarse dashed diagonal families crossing at a wide angle",
             lines: vec![pl(20.0, (0.0, 0.0), (0.0, 0.3), &[0.4, -0.15]), pl(160.0, (0.0, 0.0), (0.0, 0.3), &[0.4, -0.15])],
         },
+        HatchPattern {
+            name: "CORAL",
+            description: "Porous coral reef: a scatter of short dashed arcs at three crossing angles",
+            lines: vec![
+                pl(10.0, (0.0, 0.0), (0.08, 0.07), &[0.02, -0.03, 0.01, -0.02]),
+                pl(70.0, (0.04, 0.0), (0.07, 0.08), &[0.02, -0.025, 0.01, -0.02]),
+                pl(130.0, (0.0, 0.04), (0.08, 0.07), &[0.015, -0.03]),
+            ],
+        },
+        HatchPattern {
+            name: "LICHEN",
+            description: "Lichen patches on stone: sparse small dashed speckles at two near-perpendicular angles",
+            lines: vec![pl(25.0, (0.0, 0.0), (0.15, 0.13), &[0.0, -0.1, 0.0, -0.08]), pl(85.0, (0.07, 0.0), (0.13, 0.15), &[0.0, -0.09, 0.0, -0.07])],
+        },
+        HatchPattern {
+            name: "BARKGRAIN",
+            description: "Tree bark: closely spaced continuous vertical furrows crossed by a widely spaced dashed fissure",
+            lines: vec![pl(90.0, (0.0, 0.0), (0.0, 0.08), &[0.5, -0.06, 0.1, -0.04]), pl(0.0, (0.0, 0.5), (0.4, 0.6), &[0.08, -0.52])],
+        },
+        HatchPattern {
+            name: "PINEGRAIN",
+            description: "Pine wood grain: a tight continuous grain line paired with a widely spaced dashed resin streak",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.06), &[]), pl(0.0, (0.0, 0.03), (0.0, 0.3), &[0.6, -0.2])],
+        },
+        HatchPattern {
+            name: "MAHOGANYGRAIN",
+            description: "Mahogany wood grain: a dense dashed dark grain line crossed by a lighter continuous counter-grain",
+            lines: vec![pl(2.0, (0.0, 0.0), (0.0, 0.045), &[0.35, -0.04]), pl(178.0, (0.015, 0.0), (0.0, 0.09), &[])],
+        },
+        HatchPattern {
+            name: "ONYX",
+            description: "Onyx veining: two long dashed diagonal bands crossing to suggest banded mineral veins",
+            lines: vec![pl(20.0, (0.0, 0.0), (0.3, 0.15), &[0.4, -0.1, 0.1, -0.05]), pl(160.0, (0.0, 0.0), (0.3, 0.15), &[0.35, -0.12])],
+        },
+        HatchPattern {
+            name: "JASPER",
+            description: "Jasper banding: continuous parallel bands crossed by a widely spaced dashed inclusion line",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.1), &[]), pl(90.0, (0.0, 0.0), (0.5, 0.45), &[0.05, -0.4])],
+        },
+        HatchPattern {
+            name: "SERPENTINE",
+            description: "Serpentine mottling: two closely angled dashed diagonal families with irregular two-length dashes",
+            lines: vec![
+                pl(35.0, (0.0, 0.0), (0.0, 0.12), &[0.15, -0.05, 0.05, -0.03]),
+                pl(55.0, (0.06, 0.0), (0.0, 0.14), &[0.12, -0.06, 0.04, -0.04]),
+            ],
+        },
+        HatchPattern {
+            name: "TUFF",
+            description: "Volcanic tuff: a coarse scatter of short dashed fragments at three crossing angles",
+            lines: vec![
+                pl(5.0, (0.0, 0.0), (0.18, 0.16), &[0.04, -0.12, 0.02, -0.1]),
+                pl(65.0, (0.09, 0.0), (0.16, 0.18), &[0.04, -0.11, 0.02, -0.09]),
+                pl(125.0, (0.0, 0.09), (0.18, 0.16), &[0.03, -0.13]),
+            ],
+        },
+        HatchPattern {
+            name: "PAISLEY",
+            description: "Paisley motif: two crossing dashed diagonal families with an irregular three-length dash rhythm",
+            lines: vec![
+                pl(40.0, (0.0, 0.0), (0.2, 0.18), &[0.12, -0.04, 0.03, -0.02, 0.06, -0.03]),
+                pl(130.0, (0.1, 0.0), (0.18, 0.2), &[0.1, -0.05, 0.04, -0.03]),
+            ],
+        },
+        HatchPattern {
+            name: "BROCADE",
+            description: "Brocade weave: a fine continuous warp line crossed by a thick dashed weft motif",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.05), &[]), pl(90.0, (0.0, 0.0), (0.3, 0.25), &[0.18, -0.07, 0.05, -0.05])],
+        },
+        HatchPattern {
+            name: "LACEWEAVE",
+            description: "Lace fabric: a delicate sparse dashed crosshatch suggesting fine openwork",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.12, 0.1), &[0.015, -0.085]), pl(135.0, (0.0, 0.0), (0.1, 0.12), &[0.015, -0.09])],
+        },
+        HatchPattern {
+            name: "FLANNELWEAVE",
+            description: "Flannel fabric: a soft widely spaced dashed horizontal / vertical crossing weave",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.22), &[0.5, -0.22]), pl(90.0, (0.0, 0.0), (0.22, 0.22), &[0.5, -0.22])],
+        },
+        HatchPattern {
+            name: "KNURLEDMETAL",
+            description: "Knurled metal: two tightly spaced continuous diagonal line families crossing to form a diamond knurl",
+            lines: vec![pl(30.0, (0.0, 0.0), (0.0, 0.05), &[]), pl(150.0, (0.0, 0.0), (0.0, 0.05), &[])],
+        },
+        HatchPattern {
+            name: "HAMMEREDMETAL",
+            description: "Hammered metal: a scatter of short dashed dimples at two offset crossing angles",
+            lines: vec![
+                pl(15.0, (0.0, 0.0), (0.1, 0.09), &[0.03, -0.06, 0.015, -0.045]),
+                pl(105.0, (0.05, 0.0), (0.09, 0.1), &[0.03, -0.055, 0.015, -0.05]),
+            ],
+        },
+        HatchPattern {
+            name: "WIREMESH",
+            description: "Fine wire mesh screen: a tight continuous grid crossed by a widely spaced dashed diagonal seam",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.04), &[]),
+                pl(90.0, (0.0, 0.0), (0.04, 0.04), &[]),
+                pl(45.0, (0.02, 0.02), (0.5, 0.45), &[0.02, -0.48]),
+            ],
+        },
+        HatchPattern {
+            name: "SLUMPBLOCK",
+            description: "Slump block masonry: continuous bed lines with coarse staggered dashed vertical joints",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]),
+                pl(90.0, (0.0, 0.0), (0.6, 0.3), &[0.2, -0.4]),
+                pl(90.0, (0.3, 0.15), (0.6, 0.3), &[0.2, -0.4]),
+            ],
+        },
     ]
 }
 
@@ -1155,14 +1265,14 @@ mod tests {
 
     /// The 13 new patterns from the 2026-12-19 growth session (gaps F13, 79 -> 92), the 15 from
     /// the next session (92 -> 107), the 16 from the session after that (107 -> 123), the 17
-    /// from the session after that (123 -> 140), and the 17 from this session (140 -> 157): each
-    /// is present exactly once, has at least one line family, every dash value is finite, and
-    /// scaling for a metric drawing ([`pattern_for`]) never panics and keeps the family count
-    /// unchanged — the never-crash + no-duplicate-name guarantee this task asked new entries to
-    /// carry.
+    /// from the session after that (123 -> 140), the 17 from the session after that (140 -> 157),
+    /// and the 17 from this session (157 -> 174): each is present exactly once, has at least one
+    /// line family, every dash value is finite, and scaling for a metric drawing
+    /// ([`pattern_for`]) never panics and keeps the family count unchanged — the never-crash +
+    /// no-duplicate-name guarantee this task asked new entries to carry.
     #[test]
     fn new_patterns_are_well_formed_and_scale_without_panicking() {
-        const NEW: [&str; 78] = [
+        const NEW: [&str; 95] = [
             "LATTICE",
             "CHAINLINK",
             "PAVERS",
@@ -1241,6 +1351,23 @@ mod tests {
             "CRAZYPAVING",
             "CLINKERBRICK",
             "SISALWEAVE",
+            "CORAL",
+            "LICHEN",
+            "BARKGRAIN",
+            "PINEGRAIN",
+            "MAHOGANYGRAIN",
+            "ONYX",
+            "JASPER",
+            "SERPENTINE",
+            "TUFF",
+            "PAISLEY",
+            "BROCADE",
+            "LACEWEAVE",
+            "FLANNELWEAVE",
+            "KNURLEDMETAL",
+            "HAMMEREDMETAL",
+            "WIREMESH",
+            "SLUMPBLOCK",
         ];
         let all = standard_patterns();
         for name in NEW {
