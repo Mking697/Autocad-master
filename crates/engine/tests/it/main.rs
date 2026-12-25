@@ -26,6 +26,7 @@ mod command_smoke_sweep4;
 mod command_smoke_sweep5;
 mod command_smoke_sweep6;
 mod command_smoke_sweep7;
+mod command_smoke_sweep8;
 mod compare_export;
 mod constraint_geometry;
 mod constraint_infer;
