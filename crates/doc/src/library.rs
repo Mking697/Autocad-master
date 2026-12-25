@@ -899,6 +899,111 @@ pub fn standard_patterns() -> Vec<HatchPattern> {
                 pl(0.0, (0.0, 0.075), (0.26, 0.15), &[0.05, -0.21]),
             ],
         },
+        HatchPattern {
+            name: "SEERSUCKER",
+            description: "Seersucker puckered weave: narrow dashed vertical stripes alternating a tight and a loose rhythm",
+            lines: vec![pl(90.0, (0.0, 0.0), (0.0, 0.08), &[0.06, -0.02]), pl(90.0, (0.04, 0.0), (0.0, 0.08), &[0.03, -0.05])],
+        },
+        HatchPattern {
+            name: "JACQUARD",
+            description: "Jacquard brocade weave: two dashed diagonal families crossing to form a diamond figure",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.2), &[0.15, -0.05]), pl(135.0, (0.0, 0.0), (0.0, 0.2), &[0.15, -0.05])],
+        },
+        HatchPattern {
+            name: "MOHAIR",
+            description: "Mohair pile fabric: dense short dashes at two slightly splayed near-vertical angles",
+            lines: vec![pl(80.0, (0.0, 0.0), (0.025, 0.02), &[0.012, -0.009]), pl(100.0, (0.012, 0.0), (0.025, 0.02), &[0.012, -0.011])],
+        },
+        HatchPattern {
+            name: "QUARTZITE",
+            description: "Fractured quartzite: a fine scattered dashed speckle at three shallow crossing angles",
+            lines: vec![
+                pl(20.0, (0.0, 0.0), (0.09, 0.08), &[0.0, -0.085, 0.0, -0.05]),
+                pl(100.0, (0.0, 0.0), (0.085, 0.09), &[0.0, -0.08, 0.0, -0.055]),
+                pl(160.0, (0.0, 0.0), (0.1, 0.07), &[0.0, -0.09, 0.0, -0.045]),
+            ],
+        },
+        HatchPattern {
+            name: "SCHIST",
+            description: "Foliated schist: long irregular-length foliation dashes crossed by a widely spaced fracture line",
+            lines: vec![pl(10.0, (0.0, 0.0), (0.0, 0.12), &[0.6, -0.1, 0.2, -0.08]), pl(100.0, (0.0, 0.0), (0.5, 0.4), &[0.08, -0.3])],
+        },
+        HatchPattern {
+            name: "GABBRO",
+            description: "Speckled gabbro: a coarse scattered dashed speckle at three wide crossing angles",
+            lines: vec![
+                pl(25.0, (0.0, 0.0), (0.16, 0.14), &[0.0, -0.15, 0.0, -0.1]),
+                pl(95.0, (0.0, 0.0), (0.15, 0.16), &[0.0, -0.14, 0.0, -0.11]),
+                pl(150.0, (0.0, 0.0), (0.17, 0.13), &[0.0, -0.16, 0.0, -0.09]),
+            ],
+        },
+        HatchPattern {
+            name: "DOLOSTONE",
+            description: "Coursed dolostone: continuous horizontal bed lines with staggered dashed vertical joints",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]),
+                pl(90.0, (0.0, 0.0), (0.5, 0.3), &[0.2, -0.1]),
+                pl(90.0, (0.25, 0.15), (0.5, 0.3), &[0.2, -0.1]),
+            ],
+        },
+        HatchPattern {
+            name: "PAVEBRICK",
+            description: "Herringbone brick paving: two dashed diagonal families crossing to outline interlocking pavers",
+            lines: vec![pl(45.0, (0.0, 0.0), (0.0, 0.25), &[0.5, -0.08]), pl(135.0, (0.0, 0.0), (0.0, 0.25), &[0.5, -0.08])],
+        },
+        HatchPattern {
+            name: "COBBLEWALK",
+            description: "Rounded walkway cobbles: a staggered square grid of continuous lines outlining rounded units",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.22), &[]), pl(90.0, (0.0, 0.0), (0.22, 0.22), &[]), pl(90.0, (0.11, 0.11), (0.22, 0.22), &[])],
+        },
+        HatchPattern {
+            name: "DECKBOARD",
+            description: "Timber deck boards: continuous board-edge lines crossed by dashed end-joint ticks staggered per row",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.5), &[]),
+                pl(90.0, (0.0, 0.0), (1.2, 0.5), &[0.02, -1.18]),
+                pl(90.0, (0.6, 0.5), (1.2, 0.5), &[0.02, -1.18]),
+            ],
+        },
+        HatchPattern {
+            name: "ASHGRAIN",
+            description: "Ash wood grain: tight continuous grain lines paired with an offset course of long grain dashes",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.09), &[]), pl(0.0, (0.0, 0.045), (0.0, 0.18), &[0.9, -0.3])],
+        },
+        HatchPattern {
+            name: "BIRCHGRAIN",
+            description: "Birch wood grain: a fine straight continuous grain line paired with a longer dashed counter-grain",
+            lines: vec![pl(1.0, (0.0, 0.0), (0.0, 0.06), &[]), pl(179.0, (0.03, 0.0), (0.0, 0.12), &[0.5, -0.2])],
+        },
+        HatchPattern {
+            name: "PARQUET3",
+            description: "Parquet block flooring: dashed board-length strokes alternating between two perpendicular block courses",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.3), &[0.6, -0.05]), pl(90.0, (0.3, 0.0), (0.3, 0.3), &[0.6, -0.05])],
+        },
+        HatchPattern {
+            name: "GALVANIZED",
+            description: "Galvanized zinc sheeting: two short-dashed diagonal families alternating to trace a zigzag corrugation",
+            lines: vec![pl(60.0, (0.0, 0.0), (0.0, 0.12), &[0.1, -0.02]), pl(120.0, (0.05, 0.0), (0.0, 0.12), &[0.1, -0.02])],
+        },
+        HatchPattern {
+            name: "EXPANDEDMESH",
+            description: "Expanded metal mesh: two dashed diagonal families crossing to form elongated diamond slits",
+            lines: vec![pl(30.0, (0.0, 0.0), (0.0, 0.25), &[0.3, -0.1]), pl(150.0, (0.0, 0.0), (0.0, 0.25), &[0.3, -0.1])],
+        },
+        HatchPattern {
+            name: "LOUVER",
+            description: "Louvered slats: tilted long dashed slat lines crossed by a widely spaced dashed bracket line",
+            lines: vec![pl(5.0, (0.0, 0.0), (0.0, 0.18), &[0.85, -0.15]), pl(95.0, (0.0, 0.0), (1.0, 0.9), &[0.05, -0.95])],
+        },
+        HatchPattern {
+            name: "WROUGHTIRON",
+            description: "Wrought-iron scrollwork lattice: two dashed diagonal families crossed by a widely spaced dashed rail",
+            lines: vec![
+                pl(45.0, (0.0, 0.0), (0.0, 0.3), &[0.25, -0.05]),
+                pl(135.0, (0.0, 0.0), (0.0, 0.3), &[0.25, -0.05]),
+                pl(0.0, (0.0, 0.0), (0.0, 0.6), &[0.03, -0.57]),
+            ],
+        },
     ]
 }
 
@@ -941,13 +1046,14 @@ mod tests {
     }
 
     /// The 13 new patterns from the 2026-12-19 growth session (gaps F13, 79 -> 92), the 15 from
-    /// the next session (92 -> 107), and the 16 from this session (107 -> 123): each is present
-    /// exactly once, has at least one line family, every dash value is finite, and scaling for a
-    /// metric drawing ([`pattern_for`]) never panics and keeps the family count unchanged — the
-    /// never-crash + no-duplicate-name guarantee this task asked new entries to carry.
+    /// the next session (92 -> 107), the 16 from the session after that (107 -> 123), and the 17
+    /// from this session (123 -> 140): each is present exactly once, has at least one line
+    /// family, every dash value is finite, and scaling for a metric drawing ([`pattern_for`])
+    /// never panics and keeps the family count unchanged — the never-crash + no-duplicate-name
+    /// guarantee this task asked new entries to carry.
     #[test]
     fn new_patterns_are_well_formed_and_scale_without_panicking() {
-        const NEW: [&str; 44] = [
+        const NEW: [&str; 61] = [
             "LATTICE",
             "CHAINLINK",
             "PAVERS",
@@ -992,6 +1098,23 @@ mod tests {
             "TEAKGRAIN",
             "DIAMONDPLATE",
             "CHAINMAIL",
+            "SEERSUCKER",
+            "JACQUARD",
+            "MOHAIR",
+            "QUARTZITE",
+            "SCHIST",
+            "GABBRO",
+            "DOLOSTONE",
+            "PAVEBRICK",
+            "COBBLEWALK",
+            "DECKBOARD",
+            "ASHGRAIN",
+            "BIRCHGRAIN",
+            "PARQUET3",
+            "GALVANIZED",
+            "EXPANDEDMESH",
+            "LOUVER",
+            "WROUGHTIRON",
         ];
         let all = standard_patterns();
         for name in NEW {
