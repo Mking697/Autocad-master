@@ -1774,15 +1774,25 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         } else {
             None
         };
+        app.cmd.grip_box_press = if point_prompt {
+            let at = ui.input(|i| i.pointer.press_origin());
+            at.and_then(|at| app.canvas.grip_dyn.field_rects.iter().position(|r| r.contains(at)))
+        } else {
+            None
+        };
     }
     let editing_box = if pressed_primary { app.cmd.input_box_press.take() } else { None };
+    let editing_grip_field = if pressed_primary { app.cmd.grip_box_press.take() } else { None };
     if editing_box == Some(1)
         && let Some(f) = crate::cmdline::dyn_frame(app)
         && let Some(sep) = crate::dyninput::tab_separator(&app.cmd.buffer, &f)
     {
         app.cmd.buffer.push(sep);
     }
-    let pressed_primary = pressed_primary && editing_box.is_none();
+    if let Some(idx) = editing_grip_field {
+        crate::grip_dyn::click(app, idx);
+    }
+    let pressed_primary = pressed_primary && editing_box.is_none() && editing_grip_field.is_none();
     if point_prompt && inside && pressed_primary && !middle_down && app.cmd.options.is_none() && app.cmd.buffer.is_empty() {
         let releases: Vec<egui::Pos2> = ui.input(|i| {
             i.events

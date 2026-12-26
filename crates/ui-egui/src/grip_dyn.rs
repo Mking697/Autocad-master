@@ -30,6 +30,9 @@ pub struct GripDyn {
     pub active: usize,
     /// Locked fields: (field, value as typed).
     pub locked: Vec<(usize, String)>,
+    /// Last frame's on-screen field boxes, index-parallel to [`dims`]'s result, for mouse
+    /// editing without placing/finishing the grip (`click`).
+    pub field_rects: Vec<Rect>,
 }
 
 /// The base of the prompt on show when it asks for a distance from it (a circle's radius, a
@@ -154,6 +157,7 @@ pub fn draw(app: &mut CadApp, p: &egui::Painter) -> bool {
     let cs = xf.to_screen(c);
     let units = crate::canvas::length_units(&app.session);
     let mut offset_rank = 0.0;
+    let mut rects = Vec::with_capacity(dims.len());
     for (i, d) in dims.iter().enumerate() {
         let a = xf.to_screen(d.anchor);
         let active = i == st.active;
@@ -194,13 +198,14 @@ pub fn draw(app: &mut CadApp, p: &egui::Painter) -> bool {
             a + off + along * (0.25 + 0.25 * offset_rank.min(2.0))
         };
         let live = locked.is_none() && !(active && !app.cmd.buffer.is_empty());
-        field(p, at, &text, &font, active, locked.is_some(), live);
+        rects.push(field(p, at, &text, &font, active, locked.is_some(), live));
     }
+    app.canvas.grip_dyn.field_rects = rects;
     true
 }
 
-/// One value field centred on `at`.
-fn field(p: &egui::Painter, at: Pos2, text: &str, font: &egui::FontId, active: bool, locked: bool, live: bool) {
+/// One value field centred on `at`; returns its rectangle for click hit-testing (`click`).
+fn field(p: &egui::Painter, at: Pos2, text: &str, font: &egui::FontId, active: bool, locked: bool, live: bool) -> Rect {
     let t = Tokens::get();
     let g = p.layout_no_wrap(text.to_owned(), font.clone(), if live { t.text_faint } else { t.text });
     let lock_w = if locked { 11.0 } else { 0.0 };
@@ -216,6 +221,37 @@ fn field(p: &egui::Painter, at: Pos2, text: &str, font: &egui::FontId, active: b
     if locked {
         padlock(p, pos2(r.right() - 7.0, r.center().y), t.accent);
     }
+    r
+}
+
+/// A mouse press landed on field `idx` (screen position previously hit-tested against
+/// [`GripDyn::field_rects`] by the caller, mirroring [`crate::dyninput`]'s value-box click):
+/// locks the currently active field's typed value first (same as Tab), then makes `idx` active;
+/// if `idx` was itself locked, its lock is lifted and its text goes back into the command-line
+/// buffer so the user can retype it, exactly like clicking a locked pointer-input box. Never
+/// places or finishes the grip. `false` when `idx` is out of range (stale rects from a frame
+/// where the fields have since changed, e.g. a resize mid-drag) or no grip fields are on show.
+pub fn click(app: &mut CadApp, idx: usize) -> bool {
+    let dims = dims(app);
+    if dims.is_empty() || idx >= dims.len() {
+        return false;
+    }
+    let st = &mut app.canvas.grip_dyn;
+    if st.active == idx {
+        // Already editing it: leave whatever is typed so far untouched.
+        return true;
+    }
+    let typed = app.cmd.buffer.trim().to_owned();
+    if dims.get(st.active).and_then(|d| d.parse(&app.session, &typed)).is_some() {
+        st.locked.retain(|(i, _)| *i != st.active);
+        st.locked.push((st.active, typed));
+    }
+    st.active = idx;
+    app.cmd.buffer = match st.locked.iter().position(|(i, _)| *i == idx) {
+        Some(p) => st.locked.remove(p).1,
+        None => String::new(),
+    };
+    true
 }
 
 /// A small padlock, drawn in code.
@@ -300,6 +336,53 @@ mod tests {
         app.session.input(Input::Point(Vec2::new(10.0, 10.0))).unwrap();
         let lines = app.session.doc().unwrap().model.iter().filter(|e| matches!(e.kind, EntityKind::Line(_))).count();
         assert_eq!(lines, 2, "Copy mode stretched a copy");
+    }
+
+    /// Clicking a grip value field box moves editing into it (locking whatever was typed into the
+    /// field just left), without placing or finishing the grip — the same keep-typing workflow
+    /// Tab already gives, reached by mouse like `dyninput`'s pointer-input boxes (#1135 follow-up).
+    #[test]
+    fn clicking_a_grip_field_edits_it_without_placing_the_grip() {
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        let r = app.session.execute("line", &serde_json::json!({"points": [[0, 0], [10, 0]]})).unwrap();
+        let h = Handle::parse_hex(r["handles"][0].as_str().unwrap()).unwrap();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, Vec::new());
+        let at = app.canvas.rect.map_or(pos2(700.0, 450.0), |r| r.center() + vec2(40.0, -30.0));
+        run_frame(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+        app.session.start_grip_edit(&[(h, 2)]).unwrap();
+        run_frame(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+        assert_eq!(dims(&mut app).len(), 2, "length and length change");
+
+        // Type into the first (active) field, then click the second field's box.
+        run_frame(&mut app, &ctx, vec![Event::Text("20".into())]);
+        assert_eq!(app.canvas.grip_dyn.active, 0);
+        let second = app.canvas.grip_dyn.field_rects.get(1).copied().expect("the second field is drawn");
+        let click =
+            |pressed| Event::PointerButton { pos: second.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        run_frame(&mut app, &ctx, vec![Event::PointerMoved(second.center()), click(true)]);
+        run_frame(&mut app, &ctx, vec![click(false)]);
+
+        assert_eq!(app.canvas.grip_dyn.active, 1, "the click moved editing to the second field");
+        assert_eq!(app.canvas.grip_dyn.locked, [(0, "20".to_owned())], "the first field's typed value locked on the way out");
+        assert!(app.cmd.buffer.is_empty(), "the second field starts empty, not mid-click text");
+        assert!(app.session.running.is_some(), "the click did not finish the grip");
+
+        // Clicking a locked field lifts the lock and brings its text back for editing.
+        run_frame(&mut app, &ctx, vec![Event::Text("30".into())]);
+        let first = app.canvas.grip_dyn.field_rects[0];
+        let click1 =
+            |pressed| Event::PointerButton { pos: first.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        run_frame(&mut app, &ctx, vec![Event::PointerMoved(first.center()), click1(true)]);
+        run_frame(&mut app, &ctx, vec![click1(false)]);
+        assert_eq!(app.canvas.grip_dyn.active, 0);
+        assert_eq!(app.cmd.buffer, "20", "the first field's own locked text came back for editing");
+        assert_eq!(app.canvas.grip_dyn.locked, [(1, "30".to_owned())], "the second field locked on the way out instead");
+
+        // Enter still finishes the command normally afterwards.
+        run_frame(&mut app, &ctx, key(egui::Key::Tab));
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        assert!(app.session.running.is_none());
     }
 
     /// CIRCLE's radius prompt shows one distance field from the centre, not the pointer boxes
