@@ -1211,3 +1211,77 @@ fn hostile_native_payload_through_the_full_io_path_never_panics() {
         }
     }
 }
+
+/// The same version-mismatch rejection as
+/// [`dwg_native_payload_at_the_matching_version_never_blocks_a_save_and_a_mismatch_is_rejected_not_dropped`],
+/// but across the widest version gap CADCraft writes at all (2018 down to 14, the oldest DWG
+/// version it saves): a feature-downgrade this large is exactly the case where silently losing
+/// the native bytes would be most tempting to wave through as "the version doesn't support it
+/// anyway" — it must still be a loud, reported `Err`, never a quiet partial write (#528/FF1).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dwg_native_payload_rejected_across_the_widest_supported_version_downgrade() {
+    use cadcraft_doc::NativeDwg;
+    use cadcraft_io::{SaveOptions, Version};
+
+    let src = dxf("0 SECTION
+         2 HEADER
+         9 $ACADVER
+         1 AC1018
+         0 ENDSEC
+         0 SECTION
+         2 CLASSES
+         0 CLASS
+         1 ACME_WIDGET
+         2 AcmeWidget
+         3 AcmeApp
+         90 1025
+         280 0
+         281 1
+         0 ENDSEC
+         0 SECTION
+         2 ENTITIES
+         0 ACME_WIDGET
+         5 50
+         330 1F
+         100 AcDbEntity
+         8 0
+         100 AcDbAcmeWidget
+         10 1
+         20 2
+         30 0
+         1 solo-widget
+         0 ENDSEC
+         0 EOF");
+    let mut d = read_dxf(src.as_bytes()).expect("read fixture");
+    let handle = d.model.iter().find(|e| e.kind.dxf_name() == "ACME_WIDGET").map(|e| e.handle).expect("ACME_WIDGET in model space");
+    assert!(
+        d.model.modify(handle, |e| {
+            if let EntityKind::Unknown(u) = &mut e.kind {
+                u.native_dwg = Some(NativeDwg {
+                    type_code: 500,
+                    handle_bits: 0,
+                    version: Version::R2018.code().into(),
+                    data: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01],
+                });
+            }
+        }),
+        "the entity must exist to attach the fixture's native payload to"
+    );
+
+    let oldest = SaveOptions { version: Some(Version::R14), binary: false };
+    let error =
+        cadcraft_io::write_with(&d, "x.dwg", &oldest).expect_err("a payload captured at 2018 can't be carried to the oldest DWG version").to_string();
+    assert!(error.contains("compatible raw DWG data is required"), "{error}");
+
+    // Never mutated, and every other version (including the matching one) still works.
+    let still_native = d
+        .model
+        .iter()
+        .find(|e| e.kind.dxf_name() == "ACME_WIDGET")
+        .is_some_and(|e| matches!(&e.kind, EntityKind::Unknown(u) if u.native_dwg.is_some()));
+    assert!(still_native, "a rejected downgrade must leave the native payload intact");
+    let matching = SaveOptions { version: Some(Version::R2018), binary: false };
+    assert!(cadcraft_io::write_with(&d, "x.dwg", &matching).is_ok(), "the matching version must still save after the downgrade was rejected");
+    assert!(!write_dxf(&d).is_empty(), "DXF fallback remains available after the rejected downgrade");
+}
