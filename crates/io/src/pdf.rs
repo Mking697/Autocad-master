@@ -101,6 +101,10 @@ pub struct PdfOptions {
     /// Plot objects with their transparency (PDF alpha). `None` = the page setup's "Plot
     /// transparency" (off for model space).
     pub plot_transparency: Option<bool>,
+    /// The plot stamp (AutoCAD's PLOTSTAMP): small identifying text drawn in a sheet corner.
+    /// `None` (the default, matching AutoCAD's "Plot stamp on" being off by default): nothing
+    /// is drawn. PDF only for now; PNG/SVG plots don't carry it yet.
+    pub stamp: Option<PlotStamp>,
 }
 
 impl Default for PdfOptions {
@@ -125,7 +129,242 @@ impl Default for PdfOptions {
             margins: None,
             hyperlinks: true,
             plot_transparency: None,
+            stamp: None,
         }
+    }
+}
+
+/// Which sheet corner [`PlotStamp`] draws in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StampCorner {
+    #[default]
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+}
+
+impl StampCorner {
+    /// "bottomLeft" | "bottomRight" | "topLeft" | "topRight" (case-insensitive); unrecognized
+    /// text falls back to the default (bottom left), matching other plot option parsing here.
+    fn parse(s: &str) -> StampCorner {
+        match s.to_ascii_lowercase().as_str() {
+            "bottomright" => StampCorner::BottomRight,
+            "topleft" => StampCorner::TopLeft,
+            "topright" => StampCorner::TopRight,
+            _ => StampCorner::BottomLeft,
+        }
+    }
+}
+
+/// The plot stamp's fields and placement. At least one field must have text for anything to be
+/// drawn; an all-off stamp (every field false and no drawing name) draws nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlotStamp {
+    /// The drawing's own name/title, supplied by the caller (this crate has no title of its
+    /// own); empty = the field is off.
+    pub drawing_name: String,
+    pub layout: bool,
+    pub device: bool,
+    pub paper_size: bool,
+    pub scale: bool,
+    pub corner: StampCorner,
+    /// Text height in millimetres on paper; clamped to a sane range.
+    pub height_mm: f64,
+}
+
+impl PlotStamp {
+    /// `{on, drawingName?: string, layout?, device?, paperSize?, scale?, corner?, height?}`;
+    /// `None` when `on` is missing or false (matching AutoCAD's "Plot stamp on" checkbox).
+    fn from_json(v: &Value) -> Option<PlotStamp> {
+        if !v.get("on").and_then(Value::as_bool).unwrap_or(false) {
+            return None;
+        }
+        let height_mm = v.get("height").and_then(Value::as_f64).filter(|h| h.is_finite() && *h > 0.0).unwrap_or(2.5).clamp(0.1, 1000.0);
+        Some(PlotStamp {
+            drawing_name: v.get("drawingName").and_then(Value::as_str).unwrap_or("").chars().take(260).collect(),
+            layout: v.get("layout").and_then(Value::as_bool).unwrap_or(false),
+            device: v.get("device").and_then(Value::as_bool).unwrap_or(false),
+            paper_size: v.get("paperSize").and_then(Value::as_bool).unwrap_or(false),
+            scale: v.get("scale").and_then(Value::as_bool).unwrap_or(false),
+            corner: v.get("corner").and_then(Value::as_str).map(StampCorner::parse).unwrap_or_default(),
+            height_mm,
+        })
+    }
+}
+
+/// The plot stamp's text: its enabled fields joined by `", "` (AutoCAD's own stamp layout), in
+/// drawing/layout/device/paper/scale order. Empty when nothing is enabled. `device` is skipped
+/// when there is no device (`"None"`); `scale` shows `Fit` for a scale-to-fit plot, else the
+/// paper-units-per-drawing-unit ratio actually plotted (e.g. `1:50`).
+fn stamp_text(st: &PlotStamp, space: &Space, page: &PageSetup, plotted_scale: f64) -> String {
+    let mut parts = Vec::new();
+    let name = st.drawing_name.trim();
+    if !name.is_empty() {
+        parts.push(name.to_string());
+    }
+    if st.layout {
+        parts.push(sheet_name(space));
+    }
+    if st.device {
+        let device = page.device.trim();
+        if !device.is_empty() && !device.eq_ignore_ascii_case("none") {
+            parts.push(device.to_string());
+        }
+    }
+    if st.paper_size {
+        parts.push(page.paper.clone());
+    }
+    if st.scale {
+        parts.push(if page.scale_to_fit { "Fit".to_string() } else { scale_ratio_text(plotted_scale) });
+    }
+    parts.join(", ")
+}
+
+/// `s` (paper units per drawing unit) as a CAD ratio: `1:N` when zoomed out (`s <= 1`), else
+/// `N:1`. Non-finite or non-positive input (a degenerate plot) reads as `1:1` rather than
+/// producing garbled text.
+fn scale_ratio_text(s: f64) -> String {
+    if !(s.is_finite() && s > 0.0) {
+        return "1:1".to_string();
+    }
+    let round3 = |v: f64| {
+        let r = (v * 1000.0).round() / 1000.0;
+        if (r - r.round()).abs() < 1e-6 { format!("{}", r.round() as i64) } else { format!("{r:.3}") }
+    };
+    if s >= 1.0 { format!("{}:1", round3(s)) } else { format!("1:{}", round3(1.0 / s)) }
+}
+
+/// Draw the plot stamp's text directly into `list`, in points, at a sheet corner inset from
+/// `clip_pt` (the printable area already in points): independent of model/paper scale, so it
+/// sits at the same physical spot whatever is plotted. Uses CADCraft's own single-stroke font
+/// (not an installed TrueType one), so it never depends on the optional fonts build input and
+/// never needs glyph outlines/embedding. A degenerate (empty or inverted) `clip_pt` still places
+/// something rather than panicking; `cadcraft_fonts::place` already clamps non-finite height.
+fn draw_stamp(list: &mut cadcraft_render::DisplayList, clip_pt: Bounds2, st: &PlotStamp, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let margin = PT_PER_MM; // 1 mm inset from the printable area's edge.
+    let height = (st.height_mm.max(0.1)) * PT_PER_MM;
+    use cadcraft_fonts::{Align, VAlign};
+    let (h, v, insert) = match st.corner {
+        StampCorner::BottomLeft => (Align::Left, VAlign::Bottom, clip_pt.min + Vec2::new(margin, margin)),
+        StampCorner::BottomRight => (Align::Right, VAlign::Bottom, Vec2::new(clip_pt.max.x - margin, clip_pt.min.y + margin)),
+        StampCorner::TopLeft => (Align::Left, VAlign::Top, Vec2::new(clip_pt.min.x + margin, clip_pt.max.y - margin)),
+        StampCorner::TopRight => (Align::Right, VAlign::Top, clip_pt.max - Vec2::new(margin, margin)),
+    };
+    let params = cadcraft_fonts::TextParams { align_pt: Some(insert), h, v, ..cadcraft_fonts::TextParams::new(insert, height) };
+    let (shaped, _) = cadcraft_fonts::place(&cadcraft_fonts::TextFont::Stroke, text, &params);
+    for s in &shaped.strokes {
+        if s.len() < 2 {
+            continue;
+        }
+        let start = list.verts.len() as u32;
+        for p in s {
+            list.bounds.add(*p);
+            list.verts.push(*p);
+        }
+        list.prims.push(DPrim {
+            // Not a real entity's handle: unlikely to collide with a hostile link target's.
+            handle: Handle(u64::MAX),
+            color: Rgb(0, 0, 0),
+            aci7: false,
+            lw: 0.0,
+            transparency: 0,
+            kind: Kind::Polyline,
+            start,
+            len: s.len() as u32,
+        });
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stamp_text_joins_only_the_enabled_fields_in_order() {
+        let page = PageSetup { device: "CADCraft PDF".into(), paper: "A4".into(), ..PageSetup::default() };
+        let space = Space::Model;
+        let all_on = PlotStamp {
+            drawing_name: "Plan.dwg".into(),
+            layout: true,
+            device: true,
+            paper_size: true,
+            scale: true,
+            corner: StampCorner::BottomLeft,
+            height_mm: 2.5,
+        };
+        assert_eq!(stamp_text(&all_on, &space, &page, 0.5), "Plan.dwg, Model, CADCraft PDF, A4, 1:2");
+        // Only a couple of fields: the others are simply absent, not empty placeholders.
+        let few = PlotStamp { layout: true, paper_size: true, ..PlotStamp::default() };
+        assert_eq!(stamp_text(&few, &space, &page, 1.0), "Model, A4");
+        // Nothing enabled and no drawing name: nothing to draw.
+        assert_eq!(stamp_text(&PlotStamp::default(), &space, &page, 1.0), "");
+    }
+
+    #[test]
+    fn stamp_text_skips_a_device_named_none_and_whitespace_only() {
+        let none_device = PageSetup { device: "None".into(), ..PageSetup::default() };
+        let whitespace_device = PageSetup { device: "   ".into(), ..PageSetup::default() };
+        let st = PlotStamp { device: true, ..PlotStamp::default() };
+        assert_eq!(stamp_text(&st, &Space::Model, &none_device, 1.0), "");
+        assert_eq!(stamp_text(&st, &Space::Model, &whitespace_device, 1.0), "");
+        let real = PageSetup { device: "CADCraft PNG".into(), ..PageSetup::default() };
+        assert_eq!(stamp_text(&st, &Space::Model, &real, 1.0), "CADCraft PNG");
+    }
+
+    #[test]
+    fn stamp_text_scale_shows_fit_or_a_cad_ratio() {
+        let fit_page = PageSetup { scale_to_fit: true, ..PageSetup::default() };
+        let scaled_page = PageSetup { scale_to_fit: false, ..PageSetup::default() };
+        let st = PlotStamp { scale: true, ..PlotStamp::default() };
+        assert_eq!(stamp_text(&st, &Space::Model, &fit_page, 0.02), "Fit");
+        assert_eq!(stamp_text(&st, &Space::Model, &scaled_page, 0.02), "1:50");
+        assert_eq!(stamp_text(&st, &Space::Model, &scaled_page, 2.0), "2:1");
+        assert_eq!(stamp_text(&st, &Space::Model, &scaled_page, 1.0), "1:1");
+    }
+
+    #[test]
+    fn scale_ratio_text_rejects_non_finite_and_non_positive_input() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(scale_ratio_text(bad), "1:1");
+        }
+        assert_eq!(scale_ratio_text(0.333_333), "1:3");
+        assert_eq!(scale_ratio_text(0.3), "1:3.333");
+    }
+
+    #[test]
+    fn plot_stamp_from_json_is_none_unless_on_is_true() {
+        assert!(PlotStamp::from_json(&json!({})).is_none());
+        assert!(PlotStamp::from_json(&json!({"on": false, "layout": true})).is_none());
+        assert!(PlotStamp::from_json(&json!({"on": "yes"})).is_none(), "a non-bool `on` must not enable it");
+        let st = PlotStamp::from_json(&json!({"on": true, "corner": "topRight", "height": -5})).unwrap();
+        assert_eq!(st.corner, StampCorner::TopRight);
+        assert!(st.height_mm > 0.0, "a non-positive height falls back to the default, not a negative/zero one");
+    }
+
+    #[test]
+    fn stamp_corner_parse_is_case_insensitive_and_defaults_safely() {
+        assert_eq!(StampCorner::parse("BOTTOMRIGHT"), StampCorner::BottomRight);
+        assert_eq!(StampCorner::parse("TopLeft"), StampCorner::TopLeft);
+        assert_eq!(StampCorner::parse("topright"), StampCorner::TopRight);
+        assert_eq!(StampCorner::parse("nonsense"), StampCorner::BottomLeft);
+    }
+
+    #[test]
+    fn draw_stamp_adds_no_primitives_for_empty_text_or_a_degenerate_clip() {
+        let mut list = cadcraft_render::DisplayList::default();
+        draw_stamp(&mut list, Bounds2::new(Vec2::ZERO, Vec2::new(100.0, 100.0)), &PlotStamp::default(), "");
+        assert!(list.prims.is_empty(), "nothing to draw must add nothing");
+        // A zero-area clip rectangle (a degenerate sheet) must not panic.
+        let st = PlotStamp { layout: true, ..PlotStamp::default() };
+        draw_stamp(&mut list, Bounds2::new(Vec2::ZERO, Vec2::ZERO), &st, "Model");
+        // An inverted rectangle (min > max, hostile/corrupted state) must not panic either.
+        let mut list2 = cadcraft_render::DisplayList::default();
+        draw_stamp(&mut list2, Bounds2::new(Vec2::new(50.0, 50.0), Vec2::ZERO), &st, "Model");
     }
 }
 
@@ -161,6 +400,7 @@ impl PdfOptions {
             margins: margins(v.get("margins")),
             hyperlinks: v.get("hyperlinks").and_then(Value::as_bool).unwrap_or(true),
             plot_transparency: v.get("plotTransparency").and_then(Value::as_bool),
+            stamp: v.get("plotStamp").and_then(PlotStamp::from_json),
         }
     }
 }
@@ -553,6 +793,13 @@ fn sheet(d: &Drawing, space: &Space, o: &PdfOptions, links_to: &[(Handle, String
     } else {
         Bounds2::new(Vec2::ZERO, media)
     };
+    // The plot stamp (F14): drawn directly at a sheet corner in points, so it sits in the same
+    // physical spot whatever space/scale/fit was plotted, after the plot style table (not
+    // subject to it: it's CADCraft's own mark, not drawing geometry).
+    if let Some(st) = &o.stamp {
+        let text = stamp_text(st, space, &page, map.s);
+        draw_stamp(&mut list, clip_pt, st, &text);
+    }
     // The layers drawn on, in order of first use.
     let mut layers: Vec<u32> = Vec::new();
     if o.layers {

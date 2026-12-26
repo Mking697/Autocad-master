@@ -445,6 +445,10 @@ impl Interactive for TrimM {
                     Input::Enter => {
                         self.stage = Stage::Pick;
                         if pts.len() >= 2 {
+                            // Shift-select swaps trim <-> extend for the whole fence, the same
+                            // as a single pick (the prompt advertises it on every selection
+                            // method, not just the plain point pick).
+                            let extending = extending ^ s.shift_down;
                             let r = self.step(s, |m, s| fence(s, &pts, extending, m.edges(quick, implied), quick).map(|_| ()));
                             if let Err(e) = r {
                                 s.echo(e.to_string());
@@ -460,6 +464,10 @@ impl Interactive for TrimM {
                     (None, Input::Point(p)) => self.stage = Stage::Crossing(Some(p)),
                     (Some(a), Input::Point(b)) => {
                         self.stage = Stage::Pick;
+                        // Shift-select swaps trim <-> extend for the whole crossing window, the
+                        // same as a single pick (the prompt advertises it on every selection
+                        // method, not just the plain point pick).
+                        let extending = extending ^ s.shift_down;
                         let r = self.step(s, |m, s| crossing(s, a, b, extending, m.edges(quick, implied), quick).map(|_| ()));
                         if let Err(e) = r {
                             s.echo(e.to_string());

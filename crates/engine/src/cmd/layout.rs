@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["File", "Print..."])
             .key("Cmd+P")
             .alias(&["print"])
-            .params("{path? (else returns base64 `data`), layout?: current|\"Model\", paper?, landscape?, fit?: bool, scale?: number | \"1:50\", center?: bool (Model, default true), offset?: [x,y] mm (Model, when center is false; each within ±100000), lineweights?: bool, plotTransparency?: bool (default: the page setup's; PLOTTRANSPARENCYOVERRIDE 0/2 overrides it), plotArea?: extents|display|limits|window|view (Model) | layout, window?: [[x1,y1],[x2,y2]] (plotArea window), view?: name (plotArea view)} (typed or from the menu: the Plot dialog)")
+            .params("{path? (else returns base64 `data`), layout?: current|\"Model\", paper?, landscape?, fit?: bool, scale?: number | \"1:50\", center?: bool (Model, default true), offset?: [x,y] mm (Model, when center is false; each within ±100000), lineweights?: bool, plotTransparency?: bool (default: the page setup's; PLOTTRANSPARENCYOVERRIDE 0/2 overrides it), plotArea?: extents|display|limits|window|view (Model) | layout, window?: [[x1,y1],[x2,y2]] (plotArea window), view?: name (plotArea view), plotStamp?: {on, drawingName?: string, layout?: bool, device?: bool, paperSize?: bool, scale?: bool, corner?: \"bottomLeft\"|\"bottomRight\"|\"topLeft\"|\"topRight\", height?: number (mm)} (PDF only; off by default)} (typed or from the menu: the Plot dialog)")
             .noundo(),
         CommandSpec::new("exportpdf", "Export to PDF...", |s, p| run_plot(s, &super::plotters::plot_options(s, p, "exportpdf")?, "exportpdf"))
             .menu(&["File", "Export to PDF..."])
@@ -1287,6 +1287,33 @@ mod tests {
             s.execute("plot", &json!({"layout": "Model", "plotArea": "view", "view": "SheetView"})).is_err(),
             "a layout's own named view is not a model-space plot area"
         );
+    }
+
+    #[test]
+    fn plot_stamp_option_reaches_the_plot_hook_unchanged() {
+        // F14 remainder: PLOT's `plotStamp` (AutoCAD's PLOTSTAMP) is forwarded to the plotter
+        // hook as given, like every other plot option (`cadcraft-io` does the actual drawing
+        // and field composition; the engine's job is just to pass it through untouched).
+        super::super::file::set_io(super::super::file::IoHooks {
+            read: |_, _| Err("no reader in tests".into()),
+            write: |_, _| Err("no writer in tests".into()),
+            plot: Some(fake_plot),
+        });
+        let mut s = session_with_model();
+        if io().and_then(|h| h.plot).is_none() {
+            return; // another test installed hooks without a plotter first
+        }
+        let opts = |r: Value| String::from_utf8(super::super::file::base64_decode(r["data"].as_str().unwrap()).unwrap()).unwrap();
+        let p = json!({
+            "layout": "Model",
+            "plotStamp": {"on": true, "drawingName": "Plan.dwg", "layout": true, "corner": "topRight", "height": 3.0},
+        });
+        let text = opts(s.execute("plot", &p).unwrap());
+        assert!(text.contains(r#""plotStamp":{"#) && text.contains("Plan.dwg") && text.contains("topRight"), "{text}");
+        // No `plotStamp` at all: the option is simply absent, matching the omitted-options
+        // convention the rest of this file already tests (`plot_goes_through_the_hook`).
+        let baseline = opts(s.execute("plot", &json!({"layout": "Model"})).unwrap());
+        assert!(!baseline.contains("plotStamp"));
     }
 
     #[test]

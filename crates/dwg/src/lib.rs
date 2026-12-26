@@ -299,6 +299,77 @@ mod native {
         }
     }
 
+    /// A DWG version code's year label from [`super::VERSIONS`] (`"AC1032"` -> `"2018"`), or the
+    /// bare code when it isn't one CADCraft recognises (a hostile or future value in a payload).
+    fn version_label(code: &str) -> String {
+        super::VERSIONS.iter().find(|(c, _)| *c == code).map(|(_, y)| (*y).to_string()).unwrap_or_else(|| code.to_string())
+    }
+
+    /// Native payloads in `native` whose matching `Unknown` entity or object still has no raw
+    /// DWG bytes attached after [`apply_native`] ran against `doc` — not because the record has
+    /// no preservable bytes at all (that's a separate, already-documented limitation: a custom
+    /// class that originated from DXF text with no DWG source, which `acadrust`'s writer reports
+    /// on its own), but specifically because the only bytes [`capture_native`] ever captured for
+    /// it are valid for a different DWG version than `doc.version`. The record layout isn't the
+    /// same across versions, so [`apply_native`] correctly left it unattached; what's missing
+    /// without this is telling the caller *why*, and how many records this affects, before
+    /// `acadrust`'s own writer rejects the whole save on whichever one it happens to reach first
+    /// (#528/FF1). Each entry is that payload's own DWG version code (e.g. `"AC1018"`).
+    fn version_locked_native(doc: &acadrust::CadDocument, native: &super::NativePayloads) -> Vec<String> {
+        use acadrust::entities::EntityType;
+        use acadrust::objects::ObjectType;
+        let mut out = Vec::new();
+        for e in doc.entities() {
+            if let EntityType::Unknown(u) = e
+                && u.raw_dwg_data.is_none()
+                && let Some(p) = native.get(&u.common.handle.value())
+            {
+                out.push(p.version.clone());
+            }
+        }
+        for o in doc.objects.values() {
+            if let ObjectType::Unknown { handle, raw_dwg_data: None, .. } = o
+                && let Some(p) = native.get(&handle.value())
+            {
+                out.push(p.version.clone());
+            }
+        }
+        out
+    }
+
+    /// The user-facing error for a non-empty [`version_locked_native`] result, telling the
+    /// caller up front how many records are affected and which source version(s) would actually
+    /// keep them, instead of `acadrust`'s own one-entity-at-a-time "compatible raw DWG data is
+    /// required" rejection. Reconstructing the bytes for a different version would need the full
+    /// ODA DWG specification for every record type ever captured this way (disclosed, genuinely
+    /// out of scope); what this closes is the silence around *why* the save is refused (#528/FF1).
+    fn version_locked_native_error(locked: &[String], target: &str) -> String {
+        let mut versions: Vec<&str> = locked.iter().map(String::as_str).collect();
+        versions.sort_unstable();
+        versions.dedup();
+        let labels: Vec<String> = versions.iter().map(|v| version_label(v)).collect();
+        let (s, were, them) = if locked.len() == 1 { ("", "was", "it") } else { ("s", "were", "them") };
+        format!(
+            "DWG: {} entity{s} or object{s} {were} only preserved as {} DWG bytes, not {}; saving as {} would lose {them} rather than \
+             silently drop them, so the save was refused — save as {} instead to keep {them}",
+            locked.len(),
+            join_or(&labels),
+            version_label(target),
+            version_label(target),
+            join_or(&labels),
+        )
+    }
+
+    /// `["2013"]` -> `"2013"`, `["2013", "2018"]` -> `"2013 or 2018"`, `["a", "b", "c"]` ->
+    /// `"a, b or c"`.
+    fn join_or(items: &[String]) -> String {
+        match items.split_last() {
+            None => String::new(),
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        }
+    }
+
     /// Most record types named in the skipped-records note.
     const NOTE_TYPES: usize = 6;
 
@@ -674,6 +745,11 @@ mod native {
         }
         if let Some(native) = native {
             apply_native(&mut doc, native);
+            let locked = version_locked_native(&doc, native);
+            if !locked.is_empty() {
+                let target = version_code(doc.version).unwrap_or("?");
+                return Err(version_locked_native_error(&locked, target));
+            }
         }
         other_layout_owners(&mut doc);
         table_style_rows(&mut doc, true);
@@ -829,6 +905,85 @@ mod native {
             let many = native_truncation_note(3).expect("a note");
             assert!(many.contains("3 records "), "{many}");
         }
+
+        /// [`join_or`]'s english-list joining for 0, 1, 2 and 3+ items.
+        #[test]
+        fn join_or_lists_naturally() {
+            assert_eq!(join_or(&[]), "");
+            assert_eq!(join_or(&["2018".to_string()]), "2018");
+            assert_eq!(join_or(&["2013".to_string(), "2018".to_string()]), "2013 or 2018");
+            assert_eq!(join_or(&["2004".to_string(), "2013".to_string(), "2018".to_string()]), "2004, 2013 or 2018");
+        }
+
+        /// A DWG version code [`version_label`] doesn't recognise (hostile/future) is shown as
+        /// itself rather than panicking or silently vanishing from the message.
+        #[test]
+        fn version_label_falls_back_to_the_raw_code() {
+            assert_eq!(version_label("AC1032"), "2018");
+            assert_eq!(version_label("AC9999"), "AC9999");
+            assert_eq!(version_label(""), "");
+        }
+
+        /// #528/FF1 remainder: a native payload captured at one DWG version but saved at a
+        /// different one is correctly left unattached by [`apply_native`] (the record layout
+        /// isn't the same across versions) — but until now the only thing the caller ever saw
+        /// was `acadrust`'s own "compatible raw DWG data is required" error naming a single
+        /// entity, with no indication of how many records this affects or which version would
+        /// actually keep them. [`version_locked_native`] finds every such record up front.
+        #[test]
+        fn version_locked_native_finds_every_mismatched_record_not_just_the_first() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032; // the save target
+            let mut native = super::super::NativePayloads::new();
+            for i in 0..3u64 {
+                let mut u = UnknownEntity::new("ACAD_PROXY_ENTITY");
+                u.dwg_type_code = 500;
+                u.common.handle = acadrust::Handle::new(100 + i);
+                doc.add_entity(EntityType::Unknown(u)).expect("add_entity");
+                // Captured at AC1024 (2010), not the AC1032 (2018) target: apply_native must
+                // leave these unattached (raw_dwg_data stays None).
+                native.insert(100 + i, super::super::NativePayload { type_code: 500, handle_bits: 0, version: "AC1024".into(), data: vec![1] });
+            }
+            // A fourth record, captured at the matching version, must NOT be reported.
+            let mut matching = UnknownEntity::new("ACAD_PROXY_ENTITY");
+            matching.dwg_type_code = 500;
+            matching.common.handle = acadrust::Handle::new(200);
+            doc.add_entity(EntityType::Unknown(matching)).expect("add_entity");
+            native.insert(200, super::super::NativePayload { type_code: 500, handle_bits: 0, version: "AC1032".into(), data: vec![2] });
+
+            apply_native(&mut doc, &native);
+            let locked = version_locked_native(&doc, &native);
+            assert_eq!(locked.len(), 3, "exactly the 3 mismatched records, not the matching 4th: {locked:?}");
+            assert!(locked.iter().all(|v| v == "AC1024"), "{locked:?}");
+
+            let err = version_locked_native_error(&locked, "AC1032");
+            assert!(err.starts_with("DWG:"), "{err}");
+            assert!(err.contains('3'), "{err}");
+            assert!(err.contains("2010"), "names the version that would keep them: {err}");
+            assert!(err.contains("2018"), "names the version that was asked for: {err}");
+        }
+
+        /// A stray native entry (corrupt/forged handle, or an empty/garbage version string) must
+        /// never panic [`version_locked_native`] — it only ever reads, never indexes, and a
+        /// version string [`version_label`] doesn't recognise still produces a message, just
+        /// with the raw code instead of a year (#528/FF1).
+        #[test]
+        fn version_locked_native_hostile_input_does_not_panic() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032;
+            let mut u = UnknownEntity::new("ACAD_PROXY_ENTITY");
+            u.common.handle = acadrust::Handle::new(1);
+            doc.add_entity(EntityType::Unknown(u)).expect("add_entity");
+            let mut native = super::super::NativePayloads::new();
+            // Garbage version string, a handle the document doesn't have, and an empty version.
+            native.insert(1, super::super::NativePayload { type_code: -1, handle_bits: i64::MAX, version: "not a version".into(), data: vec![] });
+            native.insert(0xDEAD_BEEF, super::super::NativePayload { type_code: 0, handle_bits: 0, version: String::new(), data: vec![] });
+
+            let locked = version_locked_native(&doc, &native);
+            assert_eq!(locked, vec!["not a version".to_string()], "only the real, unmatched handle is reported");
+            let err = version_locked_native_error(&locked, "AC1032");
+            assert!(err.contains("not a version"), "{err}");
+        }
     }
 }
 
@@ -958,6 +1113,30 @@ mod tests {
         // the garbage entries stay harmless rather than confusing which record gets which bytes.
         native.insert(2, NativePayload { type_code: 500, handle_bits: 0, version: "AC1032".into(), data: vec![0xDE, 0xAD, 0xBE, 0xEF] });
         assert!(dxf_to_dwg_as_native(dxf, "AC1032", &native).is_ok(), "the real match must still attach despite the unrelated stray entries");
+    }
+
+    /// #528/FF1 remainder: through the real public API, saving a document whose only preserved
+    /// bytes for an unmodelled custom class are from a different DWG version than the one asked
+    /// for now names the count and both versions, instead of `acadrust`'s own one-entity opaque
+    /// "compatible raw DWG data is required" (still exact for the case this isn't: a class with
+    /// no preservable bytes at all, kept unchanged by `native_payloads_with_handles_the_document_
+    /// does_not_have_are_ignored_not_panicking` just above).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn saving_a_version_locked_native_payload_at_a_different_version_names_the_count_and_versions() {
+        let dxf = b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nSECTION\n  2\nCLASSES\n  0\nCLASS\n  1\nACME_WIDGET\n  2\nAcmeWidget\n  3\nAcmeApp\n 90\n1025\n280\n0\n281\n1\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n  0\nACME_WIDGET\n  5\n2\n  8\n0\n100\nAcDbEntity\n100\nAcmeWidget\n  0\nENDSEC\n  0\nEOF\n";
+        let mut native = NativePayloads::new();
+        // Captured at AC1024 (2010), asked to save at AC1032 (2018): the record layout differs
+        // across versions, so this is correctly left unattached, not mis-reattached.
+        native.insert(2, NativePayload { type_code: 500, handle_bits: 0, version: "AC1024".into(), data: vec![0xDE, 0xAD, 0xBE, 0xEF] });
+        let error = dxf_to_dwg_as_native(dxf, "AC1032", &native).expect_err("the save must still be refused, just with a clearer reason");
+        assert!(error.starts_with("DWG:"), "{error}");
+        assert!(error.contains('1'), "names how many records are affected: {error}");
+        assert!(error.contains("2010"), "names the version that would keep it: {error}");
+        assert!(error.contains("2018"), "names the version that was asked for: {error}");
+
+        // Saving at the matching version (AC1024) instead must attach and succeed normally.
+        assert!(dxf_to_dwg_as_native(dxf, "AC1024", &native).is_ok(), "the same payload at its own version must still work");
     }
 
     /// A DXF with one DIMENSION per (text, group 70, subclass, points) row.

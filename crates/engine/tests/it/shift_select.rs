@@ -121,6 +121,56 @@ fn fillet_shift_select_applies_a_sharp_corner_without_changing_filletrad() {
 }
 
 #[test]
+fn trim_crossing_shift_select_extends_instead_of_trimming() {
+    let mut s = trim_setup();
+    s.cmdline("trim").unwrap();
+    s.input(Input::Enter).unwrap();
+    assert!(s.prompt_text().contains("shift-select to extend"), "{}", s.prompt_text());
+    // A crossing window around the short line, nowhere near the boundary, finds nothing to
+    // trim against without Shift and only echoes an error; the line is untouched.
+    s.input(Input::Keyword("Crossing".into())).unwrap();
+    s.input(Input::Point(Vec2::new(5.0, -1.0))).unwrap();
+    s.input(Input::Point(Vec2::new(7.0, 1.0))).unwrap();
+    assert!(line_near(&s, (0.0, 0.0), (8.0, 0.0)), "{:?}", lines(&s));
+    assert!(s.log.iter().any(|l| l.contains("intersect")), "{:?}", s.log);
+    // With Shift held, the very same crossing window extends it to the boundary instead.
+    s.shift_down = true;
+    s.input(Input::Keyword("Crossing".into())).unwrap();
+    s.input(Input::Point(Vec2::new(5.0, -1.0))).unwrap();
+    s.input(Input::Point(Vec2::new(7.0, 1.0))).unwrap();
+    s.shift_down = false;
+    s.input(Input::Enter).unwrap();
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+    assert!(line_near(&s, (0.0, 0.0), (10.0, 0.0)), "{:?}", lines(&s));
+}
+
+#[test]
+fn extend_fence_shift_select_trims_instead_of_extending() {
+    let mut s = extend_setup();
+    s.cmdline("extend").unwrap();
+    s.input(Input::Enter).unwrap();
+    assert!(s.prompt_text().contains("shift-select to trim"), "{}", s.prompt_text());
+    // A fence crossing the already-past-boundary line finds nowhere further to extend without
+    // Shift and only echoes an error; the line is untouched.
+    s.input(Input::Keyword("Fence".into())).unwrap();
+    s.input(Input::Point(Vec2::new(11.0, -2.0))).unwrap();
+    s.input(Input::Point(Vec2::new(11.0, 2.0))).unwrap();
+    s.input(Input::Enter).unwrap();
+    assert!(line_near(&s, (0.0, 0.0), (12.0, 0.0)), "{:?}", lines(&s));
+    assert!(s.log.iter().any(|l| l.contains("intersect")), "{:?}", s.log);
+    // With Shift held, the same fence trims it back to the boundary instead.
+    s.shift_down = true;
+    s.input(Input::Keyword("Fence".into())).unwrap();
+    s.input(Input::Point(Vec2::new(11.0, -2.0))).unwrap();
+    s.input(Input::Point(Vec2::new(11.0, 2.0))).unwrap();
+    s.input(Input::Enter).unwrap();
+    s.shift_down = false;
+    s.input(Input::Enter).unwrap();
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+    assert!(line_near(&s, (0.0, 0.0), (10.0, 0.0)), "{:?}", lines(&s));
+}
+
+#[test]
 fn chamfer_shift_select_applies_a_sharp_corner_without_changing_chamfer_settings() {
     let mut s = corner();
     s.execute("setvar", &json!({ "name": "CHAMFERA", "value": 2.0 })).unwrap();

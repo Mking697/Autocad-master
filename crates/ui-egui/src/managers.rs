@@ -1505,6 +1505,57 @@ struct PlotState {
     /// Model-space placement; stays outside PageSetup so layouts keep their existing behavior.
     center: bool,
     offset_mm: [f64; 2],
+    /// The plot stamp ("Plot stamp on" and its settings); not saved to the page setup.
+    stamp: PlotStampUi,
+}
+
+/// The Plot dialog's "Plot stamp on" checkbox and its fields, until OK. The drawing name field
+/// always shows the drawing's own title, so there is nothing to type for it here (matching the
+/// rest of this dialog, which has no free-text fields either).
+#[derive(Clone)]
+struct PlotStampUi {
+    on: bool,
+    drawing_name: bool,
+    layout: bool,
+    device: bool,
+    paper_size: bool,
+    scale: bool,
+    /// "bottomLeft" | "bottomRight" | "topLeft" | "topRight".
+    corner: String,
+    height_mm: f64,
+}
+
+impl Default for PlotStampUi {
+    fn default() -> Self {
+        PlotStampUi {
+            on: false,
+            drawing_name: true,
+            layout: true,
+            device: false,
+            paper_size: false,
+            scale: false,
+            corner: "bottomLeft".into(),
+            height_mm: 2.5,
+        }
+    }
+}
+
+/// The plot stamp JSON (`plotStamp`) from the dialog's settings, or `None` when it's off.
+/// `title` is the drawing's own name/title (this dialog has no free-text field for it).
+fn plot_stamp_params(st: &PlotStampUi, title: &str) -> Option<Value> {
+    if !st.on {
+        return None;
+    }
+    Some(json!({
+        "on": true,
+        "drawingName": if st.drawing_name { title } else { "" },
+        "layout": st.layout,
+        "device": st.device,
+        "paperSize": st.paper_size,
+        "scale": st.scale,
+        "corner": st.corner,
+        "height": st.height_mm,
+    }))
 }
 
 /// The page setup a plot of `target` starts from: the layout's, or model-space defaults (fitted
@@ -1617,6 +1668,7 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             view: model_views(d).first().map(|v| v.name.clone()).unwrap_or_default(),
             center: true,
             offset_mm: [0.0, 0.0],
+            stamp: PlotStampUi::default(),
         }
     });
     let model = st.target == "Model";
@@ -1704,6 +1756,45 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             sheet_sketch(ui, &st.page, &t);
         });
         ui.separator();
+        // AutoCAD's PLOTSTAMP: a small line of identifying text (drawing name, layout, device,
+        // paper size, scale) drawn in a sheet corner; off by default. PDF only for now.
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut st.stamp.on, "Plot stamp on").on_hover_text("Draw a small line of identifying text in a sheet corner (PDF only)");
+        });
+        if st.stamp.on {
+            egui::Grid::new("plot_stamp_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+                ui.label("Fields");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut st.stamp.drawing_name, "Drawing name");
+                    ui.checkbox(&mut st.stamp.layout, "Layout");
+                    ui.checkbox(&mut st.stamp.device, "Device");
+                    ui.checkbox(&mut st.stamp.paper_size, "Paper size");
+                    ui.checkbox(&mut st.stamp.scale, "Scale");
+                });
+                ui.end_row();
+                ui.label("Location on page");
+                let corner_label = |c: &str| match c {
+                    "bottomRight" => "Lower right",
+                    "topLeft" => "Upper left",
+                    "topRight" => "Upper right",
+                    _ => "Lower left",
+                };
+                egui::ComboBox::from_id_salt("plot_stamp_corner").selected_text(corner_label(&st.stamp.corner)).show_ui(ui, |ui| {
+                    for v in ["bottomLeft", "bottomRight", "topLeft", "topRight"] {
+                        if ui.selectable_label(st.stamp.corner == v, corner_label(v)).clicked() {
+                            st.stamp.corner = v.into();
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Text height (mm)");
+                if let Some(v) = num_field(ui, "plot_stamp_height", st.stamp.height_mm, None) {
+                    st.stamp.height_mm = v.max(0.1);
+                }
+                ui.end_row();
+            });
+        }
+        ui.separator();
         // AutoCAD's "Shaded viewport options" panel (how 3D shaded/rendered viewports plot) has
         // nothing to configure here: this build does not model 3D visual styles or shaded
         // viewports (no SHADEMODE, no renderer) at all, so a real option list would be fiction.
@@ -1778,13 +1869,25 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         if st.page.landscape {
             info.push_str(" · landscape");
         }
-        crate::exchange::preview_plot(app, ctx, plot_params(&st, Some((1600.0 / long_in).clamp(50.0, 300.0))), info);
+        let mut params = plot_params(&st, Some((1600.0 / long_in).clamp(50.0, 300.0)));
+        let title = app.session.state().map(|s| s.title.clone()).unwrap_or_default();
+        if let Some(o) = params.as_object_mut()
+            && let Some(sv) = plot_stamp_params(&st.stamp, &title)
+        {
+            o.insert("plotStamp".into(), sv);
+        }
+        crate::exchange::preview_plot(app, ctx, params, info);
         return action;
     }
     if ok {
         let mut params = plot_params(&st, None);
+        let title = app.session.state().map(|s| s.title.clone()).unwrap_or_default();
+        if let Some(o) = params.as_object_mut()
+            && let Some(sv) = plot_stamp_params(&st.stamp, &title)
+        {
+            o.insert("plotStamp".into(), sv);
+        }
         if let Some(pick) = app.services.pick_save.as_ref() {
-            let title = app.session.state().map(|s| s.title.clone()).unwrap_or_default();
             let stem = std::path::Path::new(&title).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty());
             let suggested = format!("{}-{}.{ext}", stem.unwrap_or_else(|| "Drawing".into()), st.target);
             // Cancelling the file dialog keeps the Plot dialog open with its settings.
@@ -2156,6 +2259,7 @@ mod plot_dialog_tests {
             view: String::new(),
             center: true,
             offset_mm: [0.0, 0.0],
+            stamp: PlotStampUi::default(),
         }
     }
 
@@ -2573,6 +2677,64 @@ mod plot_dialog_tests {
         let opts = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).take().expect("the hook ran");
         assert_eq!(opts["plotArea"], json!("view"));
         assert_eq!(opts["window"], json!([[20.0, 0.0], [40.0, 10.0]]), "South's own bounds, not North's: {opts}");
+    }
+
+    #[test]
+    fn plot_stamp_checkbox_reveals_its_settings_and_builds_the_real_plot_option() {
+        // F14 remainder: AutoCAD's "Plot stamp on" checkbox and its settings (fields, corner,
+        // text height) exist in the real Plot dialog, driven exactly like a user would (click
+        // the checkbox). Off by default, no plot option at all; on, the dialog's own state
+        // builds the same `plotStamp` JSON the real `plot` command accepts (proved against the
+        // actual command in `cadcraft-engine`'s `plot_stamp_option_reaches_the_plot_hook_unchanged`
+        // and against real plotted bytes in `cadcraft-io`'s `plot_stamp` tests).
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let mut open = true;
+        set_temp(&ctx, "plot_state", state("Model"));
+
+        // Off by default: no settings grid, no `plotStamp` option.
+        {
+            let st = temp::<PlotState>(&ctx, "plot_state").unwrap();
+            assert!(!st.stamp.on);
+            assert!(plot_stamp_params(&st.stamp, "Drawing1.dwg").is_none());
+        }
+        frame(&mut app, &ctx, &mut open, Vec::new()).drop_without_applying_deltas();
+        let shown_before = frame(&mut app, &ctx, &mut open, Vec::new());
+        let height_row_before =
+            shown_before.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Text height (mm)"));
+        shown_before.drop_without_applying_deltas();
+        assert!(!height_row_before, "the stamp's settings are hidden until the checkbox is on");
+
+        click(&mut app, &ctx, &mut open, "Plot stamp on");
+        assert!(open);
+        let st = temp::<PlotState>(&ctx, "plot_state").unwrap();
+        assert!(st.stamp.on, "clicking the checkbox must turn the stamp on");
+        // The default fields (drawing name + layout on; device/paper/scale off) and corner.
+        let params = plot_stamp_params(&st.stamp, "Site Plan.dwg").expect("on now");
+        assert_eq!(params["on"], json!(true));
+        assert_eq!(params["drawingName"], json!("Site Plan.dwg"));
+        assert_eq!(params["layout"], json!(true));
+        assert_eq!(params["device"], json!(false));
+        assert_eq!(params["corner"], json!("bottomLeft"));
+        assert_eq!(params["height"], json!(2.5));
+
+        // Settings now render, including a working corner combo.
+        let shown_after = frame(&mut app, &ctx, &mut open, Vec::new());
+        let height_row_after =
+            shown_after.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Text height (mm)"));
+        shown_after.drop_without_applying_deltas();
+        assert!(height_row_after, "turning the stamp on reveals its settings");
+
+        click(&mut app, &ctx, &mut open, "Lower left");
+        click(&mut app, &ctx, &mut open, "Upper right");
+        let st = temp::<PlotState>(&ctx, "plot_state").unwrap();
+        assert_eq!(st.stamp.corner, "topRight", "the clicked corner, not the default");
+        assert_eq!(plot_stamp_params(&st.stamp, "x").unwrap()["corner"], json!("topRight"));
+
+        // Turning `drawingName` off drops the drawing's title from the option, not just blanks it.
+        let mut off_name = st.stamp.clone();
+        off_name.drawing_name = false;
+        assert_eq!(plot_stamp_params(&off_name, "Site Plan.dwg").unwrap()["drawingName"], json!(""));
     }
 }
 

@@ -1133,7 +1133,10 @@ fn dwg_native_payload_at_the_matching_version_never_blocks_a_save_and_a_mismatch
     let error = cadcraft_io::write_with(&mismatched, "x.dwg", &other)
         .expect_err("a version mismatch must reject, not silently drop, the native payload")
         .to_string();
-    assert!(error.contains("compatible raw DWG data is required"), "{error}");
+    // #528/FF1 remainder: CADCraft now reports this case itself (count + both versions) before
+    // the writer ever gets a chance to reject one entity at a time with its own opaque message.
+    assert!(error.starts_with("DWG:") && error.contains('1'), "{error}");
+    assert!(error.contains("2013") && error.contains("2004"), "names both the kept and the asked-for version: {error}");
 
     // The rejection must not mutate the live drawing: the mismatched payload is still attached,
     // so correcting the target version (or falling back to DXF) still works afterwards.
@@ -1272,7 +1275,10 @@ fn dwg_native_payload_rejected_across_the_widest_supported_version_downgrade() {
     let oldest = SaveOptions { version: Some(Version::R14), binary: false };
     let error =
         cadcraft_io::write_with(&d, "x.dwg", &oldest).expect_err("a payload captured at 2018 can't be carried to the oldest DWG version").to_string();
-    assert!(error.contains("compatible raw DWG data is required"), "{error}");
+    // #528/FF1 remainder: names the count and both versions instead of the writer's own
+    // one-entity-at-a-time "compatible raw DWG data is required".
+    assert!(error.starts_with("DWG:") && error.contains('1'), "{error}");
+    assert!(error.contains("2018") && error.contains("14"), "names both the kept and the asked-for version: {error}");
 
     // Never mutated, and every other version (including the matching one) still works.
     let still_native = d

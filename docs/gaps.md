@@ -1,11 +1,18 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-26 · **Change:** minor (F14: PLOT's
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-26 · **Change:** minor (F14: PLOT
+> gained a plot stamp — `plotStamp: {on, drawingName?, layout?, device?, paperSize?, scale?,
+> corner?, height?}` draws a small line of identifying text in a sheet corner, independent of
+> model/paper scale, using CADCraft's own single-stroke font (no TrueType dependency); the Plot
+> dialog's own "Plot stamp on" checkbox and field/corner/height controls build the same option;
+> PDF only for now (PNG/SVG don't carry it yet); engine + UI + real-plotted-bytes tests prove it;
+> F14 itself is not closed — system printers/plotter drivers and shaded-viewport plotting remain
+> open); previous change: minor (F14: PLOT's
 > "What to plot" gained the View plot area — `plotArea: "view"` resolves a named model-space view
 > into the same window Extents/Display/Limits/Window already use, with the Plot dialog's own combo
 > listing the drawing's model-space named views; paper-space views of the same name are excluded;
 > engine + UI dialog-interaction tests prove it against real plotted bytes; F14 itself is not
-> closed — system printers/plotter drivers, a plot stamp and shaded-viewport plotting remain open);
+> closed — system printers/plotter drivers and shaded-viewport plotting remain open);
 > previous change: minor (FF9 closed: its
 > `.pc3` plotter-configuration half turned out to already be fully implemented, clean-room, since
 > the initial import — `cadcraft_doc::PlotterConfig`/PLOTTERMANAGER/PAGESETUP's `device` reference,
@@ -1012,8 +1019,27 @@ a phase is fine.
       actual `plot` command, and a UI test drives the real dialog's own comboboxes — picks "View",
       then a specific named view, then OK — asserting the resulting plotted window. Re-checked
       2026-12-26, see F14 row. Still open: a dedicated system-printer/plotter-driver backend beyond
-      CTB/STB (duplicates H3), a plot stamp, and shaded/rendered-viewport plotting (disclosed
+      CTB/STB (duplicates H3), and shaded/rendered-viewport plotting (disclosed
       disabled stub — this build has no 3D visual styles/renderer to back real options)
+- [x] F14 (Plot stamp): AutoCAD's PLOTSTAMP (a small line of identifying text in a sheet corner,
+      "Plot stamp on" plus a field/corner/height checklist) had no equivalent at all. `plot` and
+      `exportpdf` gained `plotStamp: {on, drawingName?, layout?, device?, paperSize?, scale?,
+      corner?, height?}`; the drawing-name/layout/device/paper-size/scale fields join into one
+      line (AutoCAD's own layout), a device named "None" and an unset drawing name are simply
+      omitted rather than printed blank, and the text itself is drawn directly on the plotted
+      page in points (independent of model/paper scale) with CADCraft's own single-stroke font —
+      no TrueType dependency, no glyph outlines to embed. The real Plot dialog's "Plot stamp on"
+      checkbox reveals the same settings a user would expect (fields, a 4-corner location combo,
+      text height), wired through to the real `plot` command. PDF only for this slice; PNG and
+      SVG plots build their own display lists separately and don't carry it yet. Proved against
+      real plotted PDF bytes (`crates/io/tests/plot_stamp.rs`: content grows only when the stamp
+      has something to show, a different corner moves it, a device named "None" is skipped, hostile
+      corner/height/text inputs never panic), the real `plot` command (`cmd/layout.rs`'s
+      `plot_stamp_option_reaches_the_plot_hook_unchanged`), and a click-through of the real Plot
+      dialog checkbox/corner combo (`managers.rs`'s `plot_stamp_checkbox_reveals_its_settings_and_
+      builds_the_real_plot_option`). F14 itself is still open: a dedicated system-printer/
+      plotter-driver backend beyond CTB/STB (duplicates H3), PNG/SVG plot-stamp parity, and
+      shaded/rendered-viewport plotting (disclosed disabled stub) remain
 - [x] F2 (part): XCLIP command/data model landed 2026-11-21 (`50800087`) — rectangular, polygonal,
       picked-polyline boundaries, ON/OFF/Delete/Invert/Generate Polyline, undo/redo and JSON.
       Still open: canvas/plot rendering of the clip, DXF/DWG `SPATIAL_FILTER` persistence (see F2
