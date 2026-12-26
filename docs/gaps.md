@@ -268,6 +268,47 @@ Erase/Layer/Multiple and ROTATE Reference landed 2026-12-15.)
 The older 2026-12-18 entry below is historical: its statement that saved Lookup table editing
 is unsupported was true before this continuation, not after it. F3 and F14 are not closed.
 
+## F3 active update — 2026-12-26 (canvas-driven new-parameter placement proven real, not newly built)
+
+Re-read `authoring_palette.rs`, `canvas.rs` and `cmd/blocks/bparam.rs` before assuming the stale
+"real Block Editor authoring UI remains open" wording still applied. It did not for Linear/Point
+(the two simplest types): the palette's Parameters tab already called `app.start(id)` for every
+`BPARAMETER*` type (`PARAMETERS` table, already present), which runs the exact same generic
+interactive-command machinery LINE/CIRCLE use — and `canvas.rs`'s own `app.session.prompting()`
+branch already turns *any* canvas click into `Input::Point(...)` for whatever command is running,
+with no BEDIT-specific gate blocking it. So clicking "Linear" or "Point" in the Block Authoring
+Palette, then clicking (Linear: twice) directly on the BEDIT canvas, already carried the full
+engine's `LinearParameterM`/`PointParameterM` prompt sequence end to end, including the live
+rubber-band preview and dynamic-input prompt — no new engine or UI wiring was required. What was
+missing was *proof*: every existing test that exercised these buttons (`block_authoring_palette.
+rs`'s `parameter_and_action_tabs_start_existing_prompt_machines`) finished placement by typing
+`cmdline("1,2")`, never by a real pointer click on the canvas widget, so the claim in this file
+("a real Block Editor authoring UI remains open") was never actually re-verified against a canvas
+click and stayed stale.
+- Added `crates/ui-egui/tests/it/bedit_canvas_place_parameter.rs`: three `egui_kittest` tests
+  driving the *full* app UI (ribbon + docked palette + canvas together, via `CadApp::ui`) with
+  real `PointerMoved`/`PointerButton` events — not accesskit clicks — on the canvas itself.
+  `clicking_point_then_the_canvas_authors_and_saves_a_real_point_parameter` clicks the palette's
+  "Point" button then a single canvas point, and checks the resulting `PendingParam::Point` and,
+  after BSAVE, the real saved `ParameterKind::Point` read back from `dynblock::dynamic_block`.
+  `clicking_linear_then_two_canvas_points_authors_and_saves_a_real_linear_parameter` does the same
+  for Linear's two-click base/end placement (disambiguating the palette's "Linear" button from the
+  ribbon's same-named Dimension tool by column position next to "Point"). A third test proves
+  Escape mid-placement cancels the pending parameter, same as the command line. All three passed
+  on first write with zero engine/UI code changes — only the test file and `tests/it/main.rs`'s
+  module list were touched.
+- **Disclosed remainder, unchanged in kind**: this proves the canvas path for exactly Linear and
+  Point, the two simplest parameter types, as the task required. Rotation/XY/Polar/Flip/Alignment/
+  BasePoint/Lookup/Visibility use the same generic palette-button + canvas-click mechanism (their
+  `*ParameterM` factories are structurally identical two-point or one-point `Interactive` impls),
+  so they are very likely already equally real on canvas, but **no test exercises their canvas
+  click path yet** — treat that as open, not confirmed, until each gets its own
+  `bedit_canvas_place_parameter.rs`-style test. The Action Tool side (pairing a placed parameter
+  with Stretch/Move/Rotate/Flip/Lookup) is also untested through real canvas clicks here; only its
+  palette-button dispatch was already covered. Older saved-graph structural/canvas edits beyond
+  parameter grips, broader Alignment/Array/base-point-connection depth and a real Block Editor
+  authoring UI for anything past Linear/Point's canvas-click proof remain open, as before.
+
 ## F3/F14 continuation — 2026-12-18 (six dispatched slices integrated)
 
 - Lookup: the Actions tab now edits the pending table's rows (add/remove, both text cells),
