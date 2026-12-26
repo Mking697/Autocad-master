@@ -1,6 +1,7 @@
 mod animation_effects;
 mod bedit_canvas_place_more_parameters;
 mod bedit_canvas_place_parameter;
+mod bedit_canvas_place_xy_parameter;
 mod bedit_grip_drag;
 mod block_authoring_palette;
 mod chrome_geometry;
