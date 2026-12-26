@@ -250,6 +250,41 @@ still needs its existing JSON flow and is not misrepresented as canvas-interacti
 closes the missing *dockable panel* gap, not all dynamic-block-authoring parity. (OFFSET
 Erase/Layer/Multiple and ROTATE Reference landed 2026-12-15.)
 
+**2026-12-26 re-audit (U1/U3/U4/F1, dynamic input depth):** re-verified against actual source,
+not the row's own prior summary. `dyninput.rs`'s pointer-input boxes were already genuinely
+editable end to end — typing goes straight into the command-line buffer the boxes are a view of,
+Tab types the format separator and cycles X→Y / distance→angle exactly as real AutoCAD dynamic
+input does, a locked second value pins the cursor, clicking a box moves editing into it, and
+Escape cancels the whole command — all already covered by `dyninput.rs`'s own
+`typing_into_the_box_tabs_and_enter_commits_through_cmdline`,
+`clicking_second_box_edits_it_without_placing_a_point` and
+`escape_while_editing_the_box_cancels_the_whole_command` tests (landed earlier, `e0524bf3a`).
+The real, bounded gap found by this audit: `grip_dyn.rs`'s *other* dynamic-input field set — the
+one-field distance box a radius/length prompt shows (CIRCLE's radius, a polyline arc's) and the
+multi-field length/angle boxes a stretched grip shows — had the same typing-and-Tab editing but
+no click support at all; a mouse click on one of those boxes fell through to the plain canvas
+click handler and placed/finished the grip wherever the box happened to be drawn, instead of
+moving editing into it. Closed: `GripDyn` gained `field_rects` (last frame's on-screen field
+boxes, set by `draw()`, mirroring `CmdLine::input_boxes`) and a new `grip_dyn::click(app, idx)`
+(locks the field being left, same as Tab, then makes `idx` active; clicking an already-locked
+field lifts the lock and returns its text to the buffer for re-editing, exactly like clicking a
+locked pointer-input box); `canvas.rs` gained a `grip_box_press`/`editing_grip_field` press-then-
+release interception paralleling the existing `input_box_press`/`editing_box` one, so a press on
+a field box never reaches the point-placement path. Proven by a real `egui_kittest`-style test
+driving actual `PointerButton` events into a live LINE endpoint stretch (two fields: length and
+length change), not by calling the field functions directly:
+`clicking_a_grip_field_edits_it_without_placing_the_grip` (`grip_dyn.rs`) — clicking the second
+field locks the first's typed value and moves focus without placing/finishing the grip, clicking
+a locked field lifts the lock and restores its text, and the command still finishes normally on a
+later Enter. `cargo fmt --check`, `cargo clippy -p cadcraft-ui-egui -p cadcraft-engine
+--all-targets -- -D warnings` and `cargo test -p cadcraft-ui-egui -p cadcraft-engine` all clean.
+Still genuinely open in this area: TRIM/EXTEND standard-mode's own prior "remains open" note above
+was *not* re-audited this session (out of scope here; `trimextend.rs` reading during this audit
+suggested it may also already be fully wired — Quick/Standard, cutting/boundary edge selection,
+Fence, Crossing, mOde, Project, Edge, eRase and Undo all present and reachable from `Stage::Pick`
+— but that needs its own dedicated verification pass before the row is changed, so it is left
+untouched pending that check, not claimed closed here).
+
 ## F3/F14 continuation — 2026-12-18 (saved Lookup editing and Plot Preview navigation)
 
 - F3: after BSAVE/BCLOSE and BEDIT reopen, the Actions tab edits an existing canonical Lookup

@@ -37,6 +37,9 @@ pub struct CmdLine {
     pub input_boxes: Option<[Rect; 2]>,
     /// Box where a mouse press began, retained until release even if the tooltip moves.
     pub input_box_press: Option<usize>,
+    /// Grip dynamic-input field where a mouse press began ([`crate::grip_dyn::GripDyn`]'s
+    /// field boxes), retained until release even if the fields move.
+    pub grip_box_press: Option<usize>,
     /// The IME's composition (pre-edit) text: shown after the buffer while composing, never saved.
     pub preedit: String,
     /// The command line's editing rectangle and caret (screen) from the last frame, for the IME's
