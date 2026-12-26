@@ -1,6 +1,12 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-22 · **Change:** minor (FF9 closed: its
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-26 · **Change:** minor (F14: PLOT's
+> "What to plot" gained the View plot area — `plotArea: "view"` resolves a named model-space view
+> into the same window Extents/Display/Limits/Window already use, with the Plot dialog's own combo
+> listing the drawing's model-space named views; paper-space views of the same name are excluded;
+> engine + UI dialog-interaction tests prove it against real plotted bytes; F14 itself is not
+> closed — system printers/plotter drivers, a plot stamp and shaded-viewport plotting remain open);
+> previous change: minor (FF9 closed: its
 > `.pc3` plotter-configuration half turned out to already be fully implemented, clean-room, since
 > the initial import — `cadcraft_doc::PlotterConfig`/PLOTTERMANAGER/PAGESETUP's `device` reference,
 > found by reading the real Page Setup/Plot code before assuming the row's stale wording; added the
@@ -919,10 +925,19 @@ a phase is fine.
       winit fork subscribes to. See the detailed row below for what a fix needs.
 
 ### Phase 2 — alpha-gate rows, medium (≈4–25h each)
-- [x] F14 (re-audited, not landed by code): the PDF-margin and plot-transparency sub-items were
-      stale/blocked, not actionable — re-checked 2026-11-24, see F14 row. ctb/stb binary reading
-      stays blocked pending a public spec; system printers duplicates H3. Phase 2 closed for this
-      row; H3 (hardware-parity.md) owns the one real remaining task
+- [x] F14 (Plot area: View): PLOT/the Plot dialog's "What to plot" offered Extents/Display/Limits/
+      Window but not AutoCAD's fifth plot area, View, even though named views (VIEW/`view.save`,
+      their own centre/width/height) already existed — `plotArea: "view"` now resolves a named
+      model-space view by name into the same window the plotter already uses (`run_plot`'s
+      `plot_window`), and the Plot dialog's own Plot area combo shows a view-name combo backed by
+      the drawing's model-space named views (paper-space views of the same name are excluded, since
+      a model-space PLOT must not silently pick up a layout's own saved view). Proved end to end:
+      an engine test plots a real saved view's own bounds (not another saved view's) through the
+      actual `plot` command, and a UI test drives the real dialog's own comboboxes — picks "View",
+      then a specific named view, then OK — asserting the resulting plotted window. Re-checked
+      2026-12-26, see F14 row. Still open: a dedicated system-printer/plotter-driver backend beyond
+      CTB/STB (duplicates H3), a plot stamp, and shaded/rendered-viewport plotting (disclosed
+      disabled stub — this build has no 3D visual styles/renderer to back real options)
 - [x] F2 (part): XCLIP command/data model landed 2026-11-21 (`50800087`) — rectangular, polygonal,
       picked-polyline boundaries, ON/OFF/Delete/Invert/Generate Polyline, undo/redo and JSON.
       Still open: canvas/plot rendering of the clip, DXF/DWG `SPATIAL_FILTER` persistence (see F2
