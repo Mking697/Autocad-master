@@ -1146,6 +1146,7 @@ fn area_label(a: &str) -> &str {
         "display" => "Display",
         "limits" => "Limits",
         "window" => "Window",
+        "view" => "View",
         other => other,
     }
 }
@@ -1483,7 +1484,12 @@ pub(crate) fn set_flag(ctx: &egui::Context, id: &str, on: bool) {
 }
 
 /// Plot areas for model space (a layout always plots its sheet).
-const MODEL_AREAS: &[&str] = &["extents", "display", "limits", "window"];
+const MODEL_AREAS: &[&str] = &["extents", "display", "limits", "window", "view"];
+
+/// The drawing's named model-space views (VIEW table, `layout: None`), by name.
+fn model_views(d: &cadcraft_doc::Drawing) -> Vec<&cadcraft_doc::NamedView> {
+    d.views.iter().filter(|v| v.layout.is_none()).collect()
+}
 
 /// The Plot dialog's settings until OK.
 #[derive(Clone)]
@@ -1494,6 +1500,8 @@ struct PlotState {
     page: cadcraft_doc::PageSetup,
     /// Plot area "window" corners in drawing units: [x1, y1, x2, y2].
     window: [f64; 4],
+    /// Plot area "view": the selected named model-space view's name (empty: none picked yet).
+    view: String,
     /// Model-space placement; stays outside PageSetup so layouts keep their existing behavior.
     center: bool,
     offset_mm: [f64; 2],
@@ -1574,6 +1582,9 @@ fn plot_params(st: &PlotState, preview_dpi: Option<f64>) -> Value {
                 let [x1, y1, x2, y2] = st.window;
                 o.insert("window".into(), json!([[x1, y1], [x2, y2]]));
             }
+            if page.plot_area == "view" {
+                o.insert("view".into(), json!(st.view));
+            }
         }
     }
     p
@@ -1603,6 +1614,7 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             page: plot_page(d, &target),
             target,
             window: [ext.min.x, ext.min.y, ext.max.x, ext.max.y],
+            view: model_views(d).first().map(|v| v.name.clone()).unwrap_or_default(),
             center: true,
             offset_mm: [0.0, 0.0],
         }
@@ -1667,6 +1679,25 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                     }
                     ui.label("");
                     pick = ui.button("Window <").on_hover_text("Pick the window's corners in the drawing").clicked();
+                    ui.end_row();
+                }
+                if model && st.page.plot_area == "view" {
+                    let views = model_views(d);
+                    ui.label("View");
+                    if views.is_empty() {
+                        ui.label("No named model-space views (create one with VIEW)");
+                    } else {
+                        egui::ComboBox::from_id_salt("plot_view")
+                            .selected_text(if st.view.is_empty() { "<choose a view>" } else { st.view.as_str() })
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for v in &views {
+                                    if ui.selectable_label(st.view == v.name, &v.name).clicked() {
+                                        st.view = v.name.clone();
+                                    }
+                                }
+                            });
+                    }
                     ui.end_row();
                 }
             });
@@ -2122,6 +2153,7 @@ mod plot_dialog_tests {
             page: plot_page(&d, target),
             target: target.into(),
             window: [0.0, 0.0, 10.0, 10.0],
+            view: String::new(),
             center: true,
             offset_mm: [0.0, 0.0],
         }
@@ -2488,6 +2520,59 @@ mod plot_dialog_tests {
         assert!(s.execute("plot", &params).is_err(), "a degenerate window and non-finite offsets must be rejected, not panic");
         let preview = plot_params(&st, Some(150.0));
         assert!(s.execute("plot", &preview).is_err());
+    }
+
+    #[test]
+    fn selecting_view_plot_area_lists_named_model_space_views_and_plots_the_chosen_one() {
+        // F14: the Plot dialog's "What to plot" offered Extents/Display/Limits/Window but not
+        // View (AutoCAD's fifth plot area: a saved VIEW), even though named views and their own
+        // Plot dialog combo infrastructure (the Window area's picker row) already existed. Drive
+        // the real dialog end to end through the same click/frame helpers the other interaction
+        // tests here use: open the plot-area combo, pick "View", open the now-shown view combo,
+        // pick a specific saved view, and OK it — proving the chosen view's own bounds (not the
+        // other saved view's, and not a stale default) reach the real `plot` command.
+        static CAPTURED: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+        fn fake_plot_capture(_: &cadcraft_doc::Drawing, _: &cadcraft_doc::Space, opts: &Value) -> std::result::Result<Vec<u8>, String> {
+            *CAPTURED.lock().unwrap_or_else(|e| e.into_inner()) = Some(opts.clone());
+            Ok(b"%PDF-1.4 test".to_vec())
+        }
+        use cadcraft_engine::cmd::file::{IoHooks, io, set_io};
+        set_io(IoHooks {
+            read: |_, _| Err("no reader in tests".into()),
+            write: |_, _| Err("no writer in tests".into()),
+            plot: Some(fake_plot_capture),
+        });
+        if io().and_then(|h| h.plot).is_none() {
+            return; // another test installed hooks without a plotter first
+        }
+
+        let mut session = Session::new();
+        session.execute("view", &json!({"option": "window", "name": "North", "p1": [0, 0], "p2": [10, 10]})).unwrap();
+        session.execute("view", &json!({"option": "window", "name": "South", "p1": [20, 0], "p2": [40, 10]})).unwrap();
+        let mut app = CadApp::new(session, crate::Services::default());
+        let ctx = egui::Context::default();
+        let mut open = true;
+        set_temp(&ctx, "plot_state", state("Model"));
+
+        click(&mut app, &ctx, &mut open, "Extents");
+        click(&mut app, &ctx, &mut open, "View");
+        {
+            let st = temp::<PlotState>(&ctx, "plot_state").unwrap();
+            assert_eq!(st.page.plot_area, "view");
+            assert_eq!(st.view, "", "no view picked yet");
+        }
+        click(&mut app, &ctx, &mut open, "<choose a view>");
+        click(&mut app, &ctx, &mut open, "South");
+        {
+            let st = temp::<PlotState>(&ctx, "plot_state").unwrap();
+            assert_eq!(st.view, "South", "the clicked item, not the other saved view");
+        }
+        click(&mut app, &ctx, &mut open, "OK");
+        assert!(!open, "a successful plot closes the dialog");
+        assert_eq!(app.session.log.last().map(String::as_str), Some("Plotted Model (13 bytes of PDF; there is no file dialog here)"));
+        let opts = CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).take().expect("the hook ran");
+        assert_eq!(opts["plotArea"], json!("view"));
+        assert_eq!(opts["window"], json!([[20.0, 0.0], [40.0, 10.0]]), "South's own bounds, not North's: {opts}");
     }
 }
 

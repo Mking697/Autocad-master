@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["File", "Print..."])
             .key("Cmd+P")
             .alias(&["print"])
-            .params("{path? (else returns base64 `data`), layout?: current|\"Model\", paper?, landscape?, fit?: bool, scale?: number | \"1:50\", center?: bool (Model, default true), offset?: [x,y] mm (Model, when center is false; each within ±100000), lineweights?: bool, plotTransparency?: bool (default: the page setup's; PLOTTRANSPARENCYOVERRIDE 0/2 overrides it), plotArea?: extents|display|limits|window (Model) | layout, window?: [[x1,y1],[x2,y2]]} (typed or from the menu: the Plot dialog)")
+            .params("{path? (else returns base64 `data`), layout?: current|\"Model\", paper?, landscape?, fit?: bool, scale?: number | \"1:50\", center?: bool (Model, default true), offset?: [x,y] mm (Model, when center is false; each within ±100000), lineweights?: bool, plotTransparency?: bool (default: the page setup's; PLOTTRANSPARENCYOVERRIDE 0/2 overrides it), plotArea?: extents|display|limits|window|view (Model) | layout, window?: [[x1,y1],[x2,y2]] (plotArea window), view?: name (plotArea view)} (typed or from the menu: the Plot dialog)")
             .noundo(),
         CommandSpec::new("exportpdf", "Export to PDF...", |s, p| run_plot(s, &super::plotters::plot_options(s, p, "exportpdf")?, "exportpdf"))
             .menu(&["File", "Export to PDF..."])
@@ -911,8 +911,8 @@ fn run_plot(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 }
 
 /// The model-space rectangle a plot of `plotArea` covers: `extents` (default) plots everything,
-/// `display` the current model view, `limits` the drawing limits, `window` the `window` corners.
-/// Layouts plot their sheet (`layout`).
+/// `display` the current model view, `limits` the drawing limits, `window` the `window` corners,
+/// `view` a named model-space view (VIEW table) by name. Layouts plot their sheet (`layout`).
 fn plot_window(s: &Session, p: &Value, cmd: &str, space: &Space) -> Result<Option<Bounds2>> {
     let area = str_param(p, "plotArea").map(str::to_ascii_lowercase);
     let w = match (space, area.as_deref()) {
@@ -941,7 +941,18 @@ fn plot_window(s: &Session, p: &Value, cmd: &str, space: &Space) -> Result<Optio
             };
             Bounds2::new(a, b)
         }
-        (Space::Model, Some(_)) => return Err(bad(cmd, "`plotArea` must be extents, display, limits or window (layouts: layout)")),
+        (Space::Model, Some("view")) => {
+            let name = str_param(p, "view").map(str::trim).ok_or_else(|| bad(cmd, "`plotArea` view needs `view`: a named view's name"))?;
+            let d = s.doc()?;
+            let v = d
+                .views
+                .iter()
+                .find(|v| v.layout.is_none() && v.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| bad(cmd, format!("no model-space named view called \"{name}\" (create one with VIEW)")))?;
+            let half = Vec2::new(v.width / 2.0, v.height / 2.0);
+            Bounds2::new(v.center - half, v.center + half)
+        }
+        (Space::Model, Some(_)) => return Err(bad(cmd, "`plotArea` must be extents, display, limits, view or window (layouts: layout)")),
     };
     let ok = w.min.is_finite() && w.max.is_finite() && w.width() > 1e-9 && w.height() > 1e-9;
     if ok { Ok(Some(w)) } else { Err(bad(cmd, "the plot area is empty")) }
@@ -1237,6 +1248,45 @@ mod tests {
             assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    #[test]
+    fn plot_area_view_plots_a_named_views_bounds() {
+        // F14: the Plot dialog's "What to plot" offered Extents/Display/Limits/Window but not
+        // View (AutoCAD's fifth option: plot a saved VIEW), even though named views (VIEW/
+        // `view.save`) and their centre/width/height already existed. PLOT's `plotArea: "view"`
+        // now resolves a named model-space view into the same `window` the plotter already knows
+        // how to use, proved against the real PDF bytes the fake hook echoes back.
+        super::super::file::set_io(super::super::file::IoHooks {
+            read: |_, _| Err("no reader in tests".into()),
+            write: |_, _| Err("no writer in tests".into()),
+            plot: Some(fake_plot),
+        });
+        let mut s = session_with_model();
+        if io().and_then(|h| h.plot).is_none() {
+            return; // another test installed hooks without a plotter first
+        }
+        // A view with no name, or one that is not model-space, is not plottable by name.
+        assert!(s.execute("plot", &json!({"layout": "Model", "plotArea": "view"})).is_err(), "view needs `view`");
+        assert!(s.execute("plot", &json!({"layout": "Model", "plotArea": "view", "view": "Nope"})).is_err(), "no such named view");
+        // A real saved view: VIEW Save around the circle at (50, 25), half-width 20 (window
+        // picked by `view.set`-style center/height; here via the VIEW command's own Window option).
+        s.execute("view", &json!({"option": "window", "name": "CircleView", "p1": [30, 5], "p2": [70, 45]})).unwrap();
+        let opts = |r: Value| String::from_utf8(super::super::file::base64_decode(r["data"].as_str().unwrap()).unwrap()).unwrap();
+        let text = opts(s.execute("plot", &json!({"layout": "Model", "plotArea": "view", "view": "circleview"})).unwrap());
+        assert!(text.contains(r#""window":[[30.0,5.0],[70.0,45.0]]"#), "the named view's own window, case-insensitive name: {text}");
+        // Deleting the view leaves plotArea: view with nothing to resolve.
+        s.execute("view", &json!({"option": "delete", "names": "CircleView"})).unwrap();
+        assert!(s.execute("plot", &json!({"layout": "Model", "plotArea": "view", "view": "CircleView"})).is_err());
+        // A paper-space (layout) view of the same name is not a model-space plot area: PLOT on
+        // Model must not silently pick up a same-named layout view.
+        s.execute("layout.set", &json!({"name": "Layout1"})).unwrap();
+        s.execute("view", &json!({"option": "save", "name": "SheetView"})).unwrap();
+        s.execute("layout.set", &json!({"name": "Model"})).unwrap();
+        assert!(
+            s.execute("plot", &json!({"layout": "Model", "plotArea": "view", "view": "SheetView"})).is_err(),
+            "a layout's own named view is not a model-space plot area"
+        );
     }
 
     #[test]
