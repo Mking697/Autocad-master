@@ -932,6 +932,34 @@ mod tests {
         let _ = dxf_to_dwg_as_native(dxf, "AC1032", &native);
     }
 
+    /// A [`NativePayloads`] map can carry entries for handles the document being written has no
+    /// entity or object for at all — a corrupt/forged handle reference, or leftovers from a
+    /// different capture entirely. [`apply_native`] only ever looks a handle up while walking
+    /// the document's own entities and objects, so a stray entry with no matching record is
+    /// inert: never mis-attached to the wrong record, never a panic (#528/FF1).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_payloads_with_handles_the_document_does_not_have_are_ignored_not_panicking() {
+        // A genuine `Unknown` entity needs its own CLASSES entry (a bare `ACAD_PROXY_ENTITY`
+        // with no class record reads back as acadrust's own built-in proxy type instead, which
+        // can be written with no raw data at all — not what this hostile-handle case needs).
+        let dxf = b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1032\n  0\nENDSEC\n  0\nSECTION\n  2\nCLASSES\n  0\nCLASS\n  1\nACME_WIDGET\n  2\nAcmeWidget\n  3\nAcmeApp\n 90\n1025\n280\n0\n281\n1\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n  0\nACME_WIDGET\n  5\n2\n  8\n0\n100\nAcDbEntity\n100\nAcmeWidget\n  0\nENDSEC\n  0\nEOF\n";
+        let mut native = NativePayloads::new();
+        // Neither of these handles exists in the document at all (the one real entity is 2).
+        native.insert(0xDEAD_BEEF, NativePayload { type_code: 1, handle_bits: 0, version: "AC1032".into(), data: vec![1, 2, 3] });
+        native.insert(u64::MAX, NativePayload { type_code: -1, handle_bits: i64::MAX, version: String::new(), data: vec![] });
+        // Must not panic, and since handle 2's entity still has no raw data attached (no entry
+        // for it), the writer's own validation is expected to reject the write, not accept one
+        // quietly missing the bytes.
+        let error = dxf_to_dwg_as_native(dxf, "AC1032", &native).expect_err("no attachable payload exists for the real entity");
+        assert!(error.contains("compatible raw DWG data is required"), "{error}");
+
+        // Adding a real match (handle 2) alongside the stray entries must still work normally:
+        // the garbage entries stay harmless rather than confusing which record gets which bytes.
+        native.insert(2, NativePayload { type_code: 500, handle_bits: 0, version: "AC1032".into(), data: vec![0xDE, 0xAD, 0xBE, 0xEF] });
+        assert!(dxf_to_dwg_as_native(dxf, "AC1032", &native).is_ok(), "the real match must still attach despite the unrelated stray entries");
+    }
+
     /// A DXF with one DIMENSION per (text, group 70, subclass, points) row.
     #[cfg(not(target_arch = "wasm32"))]
     fn dims_dxf(dims: &[(&str, i64, &str, &[(i32, [f64; 2])])]) -> String {
