@@ -1222,6 +1222,120 @@ pub fn standard_patterns() -> Vec<HatchPattern> {
                 pl(90.0, (0.3, 0.15), (0.6, 0.3), &[0.2, -0.4]),
             ],
         },
+        // --- growth session (174 -> 191): 17 more originally-authored line families, each a
+        // fresh angle/origin/delta/dash tuple inspired only by a generic material or motif
+        // category by name (never transcribed from any Autodesk .pat file or GPL/LGPL project).
+        HatchPattern {
+            name: "AGATE",
+            description: "Banded agate stone: an irregular dashed banding line crossed by a widely spaced dashed vein",
+            lines: vec![pl(10.0, (0.0, 0.0), (0.0, 0.09), &[0.5, -0.08, 0.15, -0.06]), pl(100.0, (0.0, 0.0), (0.4, 0.35), &[0.08, -0.42])],
+        },
+        HatchPattern {
+            name: "TERRACOTTA",
+            description: "Terracotta clay surface: continuous horizontal coursing with a sparse dashed diagonal fleck",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.2), &[]), pl(25.0, (0.0, 0.0), (0.15, 0.13), &[0.03, -0.17])],
+        },
+        HatchPattern {
+            name: "FIELDSTONE",
+            description: "Dry-stacked fieldstone wall: coarse irregular dashed speckle at three wide crossing angles",
+            lines: vec![
+                pl(8.0, (0.0, 0.0), (0.28, 0.24), &[0.1, -0.3, 0.0, -0.16]),
+                pl(100.0, (0.0, 0.0), (0.25, 0.27), &[0.09, -0.28, 0.0, -0.18]),
+                pl(165.0, (0.0, 0.0), (0.3, 0.22), &[0.1, -0.31]),
+            ],
+        },
+        HatchPattern {
+            name: "ASHLAR",
+            description: "Coursed ashlar stone: continuous horizontal bed joints with staggered dashed vertical joints",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.5), &[]),
+                pl(90.0, (0.0, 0.0), (0.7, 0.5), &[0.0, -0.5]),
+                pl(90.0, (0.35, 0.25), (0.7, 0.5), &[0.0, -0.5]),
+            ],
+        },
+        HatchPattern {
+            name: "CINDERBLOCK",
+            description: "Cinder block masonry coursing: tall block courses with staggered dashed joints",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.45), &[]),
+                pl(90.0, (0.0, 0.0), (0.0, 0.9), &[0.45, -0.45]),
+                pl(90.0, (0.45, 0.0), (0.0, 0.9), &[-0.45, 0.45]),
+            ],
+        },
+        HatchPattern {
+            name: "KEYSTONE",
+            description: "Arch voussoir masonry: a horizontal spring-line joint with dashed radiating joints either side",
+            lines: vec![
+                pl(0.0, (0.0, 0.0), (0.0, 0.3), &[]),
+                pl(30.0, (0.0, 0.0), (0.5, 0.4), &[0.08, -0.42]),
+                pl(150.0, (0.0, 0.0), (0.5, 0.4), &[0.08, -0.42]),
+            ],
+        },
+        HatchPattern {
+            name: "CLAPBOARD",
+            description: "Horizontal clapboard siding: continuous board lines with a thin dashed shadow line beneath each",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.35), &[]), pl(0.0, (0.0, 0.04), (0.0, 0.35), &[0.9, -0.1])],
+        },
+        HatchPattern {
+            name: "SHIPLAP",
+            description: "Shiplap board siding: continuous board lines with a dashed overlap groove line",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.4), &[]), pl(0.0, (0.0, 0.08), (0.0, 0.4), &[0.05, -0.35])],
+        },
+        HatchPattern {
+            name: "BOARDBATTEN",
+            description: "Board-and-batten siding: wide continuous boards separated by narrower dashed battens",
+            lines: vec![pl(90.0, (0.0, 0.0), (0.0, 0.6), &[]), pl(90.0, (0.3, 0.0), (0.0, 0.6), &[0.1, -0.5])],
+        },
+        HatchPattern {
+            name: "CORDUROY",
+            description: "Corduroy ribbed fabric: tight continuous vertical ribs with a widely spaced dashed cross tick",
+            lines: vec![pl(90.0, (0.0, 0.0), (0.0, 0.06), &[]), pl(0.0, (0.0, 0.0), (0.3, 0.3), &[0.015, -0.285])],
+        },
+        HatchPattern {
+            name: "HOPSACK",
+            description: "Hopsack basket weave: thick alternating horizontal and vertical dashed strips offset half a cell",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.45), &[0.35, -0.1]), pl(90.0, (0.225, 0.225), (0.0, 0.45), &[0.35, -0.1])],
+        },
+        HatchPattern {
+            name: "GABARDINE",
+            description: "Gabardine twill weave: a tight steep diagonal ridge line paired with an offset shorter counter-ridge",
+            lines: vec![pl(70.0, (0.0, 0.0), (0.0, 0.05), &[0.08, -0.02]), pl(70.0, (0.025, 0.0), (0.0, 0.05), &[0.04, -0.06])],
+        },
+        HatchPattern {
+            name: "DAMASKWEAVE",
+            description: "Damask figured weave: two crossing dashed diagonal families with an irregular three-length rhythm",
+            lines: vec![
+                pl(50.0, (0.0, 0.0), (0.25, 0.22), &[0.1, -0.03, 0.04, -0.02, 0.07, -0.04]),
+                pl(140.0, (0.12, 0.0), (0.22, 0.25), &[0.09, -0.04, 0.03, -0.03]),
+            ],
+        },
+        HatchPattern {
+            name: "CHROMEPLATE",
+            description: "Polished chrome plating: sparse long continuous diagonal reflective streaks",
+            lines: vec![pl(15.0, (0.0, 0.0), (0.0, 0.6), &[]), pl(15.0, (0.3, 0.0), (0.0, 0.6), &[0.4, -0.2])],
+        },
+        HatchPattern {
+            name: "BRUSHEDALUMINUM",
+            description: "Brushed aluminum: dense fine parallel brushing lines with an occasional longer scratch streak",
+            lines: vec![pl(0.0, (0.0, 0.0), (0.0, 0.02), &[]), pl(0.0, (0.0, 0.01), (0.0, 0.08), &[0.9, -0.1])],
+        },
+        HatchPattern {
+            name: "VERMICULITE",
+            description: "Expanded vermiculite insulation: a fine scattered irregular speckle at two crossing angles",
+            lines: vec![
+                pl(18.0, (0.0, 0.0), (0.07, 0.06), &[0.0, -0.065, 0.0, -0.04]),
+                pl(108.0, (0.0, 0.0), (0.065, 0.07), &[0.0, -0.06, 0.0, -0.045]),
+            ],
+        },
+        HatchPattern {
+            name: "PERLITE",
+            description: "Expanded perlite aggregate: a fine scattered speckle at three shallow crossing angles",
+            lines: vec![
+                pl(22.0, (0.0, 0.0), (0.05, 0.045), &[0.0, -0.05, 0.0, -0.03]),
+                pl(95.0, (0.0, 0.0), (0.045, 0.05), &[0.0, -0.045, 0.0, -0.035]),
+                pl(150.0, (0.0, 0.0), (0.055, 0.04), &[0.0, -0.048]),
+            ],
+        },
     ]
 }
 
@@ -1266,13 +1380,14 @@ mod tests {
     /// The 13 new patterns from the 2026-12-19 growth session (gaps F13, 79 -> 92), the 15 from
     /// the next session (92 -> 107), the 16 from the session after that (107 -> 123), the 17
     /// from the session after that (123 -> 140), the 17 from the session after that (140 -> 157),
-    /// and the 17 from this session (157 -> 174): each is present exactly once, has at least one
-    /// line family, every dash value is finite, and scaling for a metric drawing
-    /// ([`pattern_for`]) never panics and keeps the family count unchanged — the never-crash +
-    /// no-duplicate-name guarantee this task asked new entries to carry.
+    /// the 17 from the session after that (157 -> 174), and the 17 from this session
+    /// (174 -> 191): each is present exactly once, has at least one line family, every dash
+    /// value is finite, and scaling for a metric drawing ([`pattern_for`]) never panics and
+    /// keeps the family count unchanged — the never-crash + no-duplicate-name guarantee this
+    /// task asked new entries to carry.
     #[test]
     fn new_patterns_are_well_formed_and_scale_without_panicking() {
-        const NEW: [&str; 95] = [
+        const NEW: [&str; 112] = [
             "LATTICE",
             "CHAINLINK",
             "PAVERS",
@@ -1368,6 +1483,23 @@ mod tests {
             "HAMMEREDMETAL",
             "WIREMESH",
             "SLUMPBLOCK",
+            "AGATE",
+            "TERRACOTTA",
+            "FIELDSTONE",
+            "ASHLAR",
+            "CINDERBLOCK",
+            "KEYSTONE",
+            "CLAPBOARD",
+            "SHIPLAP",
+            "BOARDBATTEN",
+            "CORDUROY",
+            "HOPSACK",
+            "GABARDINE",
+            "DAMASKWEAVE",
+            "CHROMEPLATE",
+            "BRUSHEDALUMINUM",
+            "VERMICULITE",
+            "PERLITE",
         ];
         let all = standard_patterns();
         for name in NEW {
