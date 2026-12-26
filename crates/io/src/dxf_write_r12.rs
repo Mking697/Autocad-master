@@ -35,14 +35,14 @@
 //!   a degenerate (zero-radius or non-finite) ellipse still bounds to a handful of coincident
 //!   points instead of a runaway vertex count. A full ellipse closes the POLYLINE (`70` bit 1) and
 //!   drops the tessellator's duplicated closing vertex; a trimmed elliptical arc stays open.
-//! - DIMENSION: only linear (rotated/horizontal/vertical) and aligned dimensions are written,
-//!   using the real group codes the genuine AutoCAD Release 12 DXF Reference lists for DIMENSION
-//!   (`2`, `3`, `10`/`20`/`30`, `11`/`21`/`31`, `70`, `1`, `13`/`23`/`33`, `14`/`24`/`34`, `50`,
-//!   `53`). Group `70`'s bit `32` is never set: later editions of the same Reference say that bit
-//!   is "always set in R13 and later releases", implying it postdates R12. The pseudo-block
-//!   (group `2`) that would hold the dimension's rendered picture (arrows, lines, text glyphs) is
-//!   written empty rather than generated — see [`dimension_to_r12`]'s own doc comment. Radius,
-//!   diameter, angular (2-line and 3-point), ordinate and arc-length dimensions are left out
+//! - DIMENSION: linear (rotated/horizontal/vertical), aligned, radius and diameter dimensions are
+//!   written, using the real group codes the genuine AutoCAD Release 12 DXF Reference lists for
+//!   DIMENSION (`2`, `3`, `10`/`20`/`30`, `11`/`21`/`31`, `70`, `1`, `13`/`23`/`33`, `14`/`24`/`34`,
+//!   `15`/`25`/`35`, `40`, `50`, `53`). Group `70`'s bit `32` is never set: later editions of the
+//!   same Reference say that bit is "always set in R13 and later releases", implying it postdates
+//!   R12. The pseudo-block (group `2`) that would hold the dimension's rendered picture (arrows,
+//!   lines, text glyphs) is written empty rather than generated — see [`dimension_to_r12`]'s own
+//!   doc comment. Angular (2-line and 3-point), ordinate and arc-length dimensions are left out
 //!   entirely rather than guessed at.
 //! - Colour is ACI only (`62`): a true-colour (24-bit) value is mapped to its nearest ACI index
 //!   with [`Color::to_aci`] (true colour itself did not exist before AutoCAD 2004).
@@ -54,9 +54,9 @@
 //! # What is left out (documented, not silently approximated)
 //! - Paper space / layouts: R12 has no layout tabs (introduced in AC1015/R2000); only model space
 //!   is written.
-//! - Radius, diameter, angular (2-line and 3-point), ordinate and arc-length dimensions, and the
-//!   DIMENSION pseudo-block's own rendered geometry (arrows, extension lines, text glyphs) — see
-//!   the DIMENSION bullet above and [`dimension_to_r12`].
+//! - Angular (2-line and 3-point), ordinate and arc-length dimensions, and the DIMENSION
+//!   pseudo-block's own rendered geometry (arrows, extension lines, text glyphs) — see the
+//!   DIMENSION bullet above and [`dimension_to_r12`].
 //! - Any entity kind besides the ones above (HATCH, SPLINE, 3D solids, images, tables, leaders,
 //!   multileaders, tolerances, viewports…) is left out of the file. Most either postdate R12 or
 //!   have no R12-era equivalent CADCraft can degrade to.
@@ -514,14 +514,31 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity) {
     }
 }
 
-/// DIMENSION degrades to a linear/aligned-only R12 representation, using the real group codes
-/// the genuine AutoCAD Release 12 DXF Reference lists under "DIMENSION" (`2`, `3`, `10`/`20`/`30`,
-/// `11`/`21`/`31`, `70`, `1`, `13`/`23`/`33`, `14`/`24`/`34`, `50`, `53`): R12 predates the
-/// `AcDbDimension` subclass structure but has always had a DIMENSION entity. Group `70` is NOT
-/// OR'd with bit `32` here: that bit ("block reference used only by this dimension") is an
-/// R13-and-later addition — later editions of Autodesk's own DXF Reference say so explicitly
-/// ("value 32 is always set in R13 and later releases"), and R12's own reference table never
-/// mentions it, so this writer treats it as R13+-only rather than guessing.
+/// DIMENSION degrades to a linear/aligned/radius/diameter R12 representation, using the real
+/// group codes the genuine AutoCAD Release 12 DXF Reference lists under "DIMENSION" (`2`, `3`,
+/// `10`/`20`/`30`, `11`/`21`/`31`, `70`, `1`, `13`/`23`/`33`, `14`/`24`/`34`, `15`/`25`/`35`,
+/// `40`, `50`, `53`): R12 predates the `AcDbDimension` subclass structure but has always had a
+/// DIMENSION entity. Group `70` is NOT OR'd with bit `32` here: that bit ("block reference used
+/// only by this dimension") is an R13-and-later addition — later editions of Autodesk's own DXF
+/// Reference say so explicitly ("value 32 is always set in R13 and later releases"), and R12's
+/// own reference table never mentions it, so this writer treats it as R13+-only rather than
+/// guessing.
+///
+/// Radius (dimension type `4`) and diameter (type `3`) write `15`/`25`/`35` as the point on the
+/// circle/arc (`p15`) and `10`/`20`/`30` as the circle's centre (`defpt`): Autodesk's "Radial and
+/// Diameter Dimension Group Codes" table states this explicitly ("the point (15,25,35) specifies
+/// the first point of the dimension line on the circle/arc and the point (10,20,30) specifies the
+/// centre of the circle/arc"), and matches how [`cadcraft_render::dimension_geometry`] and the
+/// DXF *reader* (`dxf_read.rs`) already interpret those same two fields for these two dimension
+/// kinds. Group `40` ("leader length for radius and diameter dimensions") is written as the
+/// distance from that circle point to the rendered text position: CADCraft has no dedicated
+/// dog-leg/leader-length field of its own (the house dimension model, unlike AutoCAD's, keeps no
+/// separate bend point), so this is the straight-leader case of that same measurement rather than
+/// a literal stored value — a documented approximation, not a guess at the group code itself.
+///
+/// Group `13`/`14` (extension-line origins) are written only for linear/aligned dimensions:
+/// Autodesk's own tables list them under "Common Dimension Group Codes" for linear/angular use
+/// only, and `Dimension::p13`/`p14` are meaningless (left at their default) for radius/diameter.
 ///
 /// The pseudo-block (`2`) that would hold the dimension's *rendered* picture (arrows, extension
 /// lines, dimension line, the text glyphs) is written empty: generating that anonymous block's
@@ -531,16 +548,18 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity) {
 /// would see nothing. This is a documented limitation, not a silent gap — see the module doc
 /// comment and `docs/gaps.md`'s FF3 row.
 ///
-/// Radius, diameter, angular (2-line and 3-point), ordinate and arc-length dimensions are left
-/// out entirely rather than guessed at: their own group codes (`15`/`25`/`35`, `16`/`26`/`36`,
-/// `40`) depend on which geometry each subtype's `defpt`/`p13`..`p16` fields actually mean, and
-/// getting that mapping wrong would write a DIMENSION entity that *looks* valid but measures or
-/// draws the wrong thing — worse than omitting it. See the module doc comment.
+/// Angular (2-line and 3-point), ordinate and arc-length dimensions are left out entirely rather
+/// than guessed at: their own group codes (`16`/`26`/`36` and others) depend on which geometry
+/// each subtype's `p13`..`p16` fields actually mean, and getting that mapping wrong would write a
+/// DIMENSION entity that *looks* valid but measures or draws the wrong thing — worse than
+/// omitting it. See the module doc comment.
 fn dimension_to_r12(w: &mut W, d: &Drawing, common: &Common, dm: &Dimension) {
     let (ty, rotation): (i64, Option<f64>) = match dm.kind {
         DimKind::Linear { rotation } => (0, Some(rotation)),
         DimKind::Aligned => (1, None),
-        // Radius/Diameter/Angular/Angular3P/Ordinate/ArcLength: not written for R12 (see above).
+        DimKind::Diameter => (3, None),
+        DimKind::Radius => (4, None),
+        // Angular/Angular3P/Ordinate/ArcLength: not written for R12 (see above).
         _ => return,
     };
     w.s(0, "DIMENSION");
@@ -554,8 +573,17 @@ fn dimension_to_r12(w: &mut W, d: &Drawing, common: &Common, dm: &Dimension) {
     if !dm.text.is_empty() {
         w.s(1, &dm.text);
     }
-    w.p(13, dm.p13);
-    w.p(14, dm.p14);
+    match dm.kind {
+        DimKind::Radius | DimKind::Diameter => {
+            w.p(15, dm.p15);
+            w.f(40, dm.p15.xy().dist(g.text_pos));
+        }
+        // Linear/Aligned (the only other kinds reaching this point): extension-line origins.
+        _ => {
+            w.p(13, dm.p13);
+            w.p(14, dm.p14);
+        }
+    }
     if let Some(rotation) = rotation {
         w.f(50, rotation.to_degrees());
     }
@@ -913,19 +941,75 @@ mod tests {
         assert!(has_pair(&dxf, "1", "7.50"), "{dxf}");
     }
 
+    /// A radius/diameter dimension with `defpt` at the circle's centre and `p15` on the
+    /// circle/arc, overriding just those two fields of [`default_dim`] (whose own `defpt`/`p14`
+    /// values mean extension-line origins for linear/aligned, not centre/circle-point).
+    fn default_radial_dim(kind: cadcraft_doc::DimKind) -> cadcraft_doc::Dimension {
+        cadcraft_doc::Dimension { defpt: Vec3::ZERO, p15: Vec3::new(5.0, 0.0, 0.0), ..default_dim(kind) }
+    }
+
+    #[test]
+    fn radius_dimension_writes_type_four_and_circle_point() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(default_radial_dim(cadcraft_doc::DimKind::Radius))));
+        let dxf = write_r12(&d);
+        assert!(has_pair(&dxf, "0", "DIMENSION"), "{dxf}");
+        // Dimension type 4 = radius (Autodesk's DXF Reference, "Dimension type").
+        assert!(has_pair(&dxf, "70", "4"), "{dxf}");
+        // Centre (10/20/30).
+        assert!(has_pair(&dxf, "10", "0.0"), "{dxf}");
+        assert!(has_pair(&dxf, "20", "0.0"), "{dxf}");
+        // Point on the circle (15/25/35).
+        assert!(has_pair(&dxf, "15", "5.0"), "{dxf}");
+        assert!(has_pair(&dxf, "25", "0.0"), "{dxf}");
+        // No extension-line-origin groups: radius dimensions don't use them.
+        assert!(!has_pair(&dxf, "13", "0.0"), "{dxf}");
+        // Leader length (40, group 40 of the real R12/R13 DIMENSION spec) is written, and is a
+        // finite, non-negative length (the distance from the circle point to the text).
+        let leader = pairs(&dxf).into_iter().find(|(c, _)| c == "40").map(|(_, v)| v.parse::<f64>().unwrap_or(f64::NAN));
+        assert!(leader.is_some_and(|v| v.is_finite() && v >= 0.0), "{dxf}");
+    }
+
+    #[test]
+    fn diameter_dimension_writes_type_three() {
+        let mut d = Drawing::new_imperial();
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(default_radial_dim(cadcraft_doc::DimKind::Diameter))));
+        let dxf = write_r12(&d);
+        assert!(has_pair(&dxf, "0", "DIMENSION"), "{dxf}");
+        // Dimension type 3 = diameter.
+        assert!(has_pair(&dxf, "70", "3"), "{dxf}");
+        assert!(has_pair(&dxf, "15", "5.0"), "{dxf}");
+    }
+
+    #[test]
+    fn hostile_radius_dimension_does_not_panic() {
+        let mut d = Drawing::new_imperial();
+        // Zero-radius (degenerate): centre and circle point coincide.
+        let mut degenerate = default_radial_dim(cadcraft_doc::DimKind::Radius);
+        degenerate.p15 = Vec3::ZERO;
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(degenerate)));
+        // NaN/Infinity centre and circle point.
+        let mut hostile = default_radial_dim(cadcraft_doc::DimKind::Diameter);
+        hostile.defpt = Vec3::new(f64::NAN, f64::INFINITY, 0.0);
+        hostile.p15 = Vec3::new(f64::NAN, f64::NEG_INFINITY, 0.0);
+        hostile.text_rotation = f64::INFINITY;
+        d.model.push(Entity::new(h(2), EntityKind::Dimension(hostile)));
+        let _ = write_r12(&d); // must not panic
+    }
+
     #[test]
     fn unsupported_dimension_kinds_are_left_out_without_panicking() {
         let mut d = Drawing::new_imperial();
-        d.model.push(Entity::new(h(1), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Radius))));
-        d.model.push(Entity::new(h(2), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Diameter))));
-        d.model.push(Entity::new(h(3), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Angular))));
-        d.model.push(Entity::new(h(4), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Angular3P))));
-        d.model.push(Entity::new(h(5), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Ordinate { x_type: true }))));
-        d.model.push(Entity::new(h(6), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::ArcLength))));
-        d.model.push(Entity::new(h(7), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Linear { rotation: 0.0 }))));
+        d.model.push(Entity::new(h(1), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Angular))));
+        d.model.push(Entity::new(h(2), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Angular3P))));
+        d.model.push(Entity::new(h(3), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Ordinate { x_type: true }))));
+        d.model.push(Entity::new(h(4), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::ArcLength))));
+        d.model.push(Entity::new(h(5), EntityKind::Dimension(default_dim(cadcraft_doc::DimKind::Linear { rotation: 0.0 }))));
+        d.model.push(Entity::new(h(6), EntityKind::Dimension(default_radial_dim(cadcraft_doc::DimKind::Radius))));
+        d.model.push(Entity::new(h(7), EntityKind::Dimension(default_radial_dim(cadcraft_doc::DimKind::Diameter))));
         let dxf = write_r12(&d); // must not panic
-        // Only the one genuinely-supported linear dimension is written.
-        assert_eq!(count_pair(&dxf, "0", "DIMENSION"), 1, "{dxf}");
+        // Only the genuinely-supported kinds (linear, radius, diameter) are written.
+        assert_eq!(count_pair(&dxf, "0", "DIMENSION"), 3, "{dxf}");
     }
 
     #[test]
