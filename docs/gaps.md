@@ -1,6 +1,14 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** minor (Phase 1 round 3:
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint30:
+> F14's system-printer item landed — real OS printer names now enumerate (read-only, no unsafe
+> code) into the Plot/Page Setup device list, closing F14's one remaining non-3D-blocked item
+> (actual OS print-spooler delivery still needs unsafe Win32/CUPS FFI this repo forbids, disclosed
+> not attempted); and Phase 3 (3D kernel) has its **first real slice**: UCS (session-only),
+> Box3d (axis-aligned solid primitive, real DXF/DWG round trip via the REGION-style clean-room
+> 3DFACE+xdata convention) and box UNION (exact AABB CSG). See `plan/STATUS.md`'s Sprint30 entry
+> for full detail; Phase 3 remains almost entirely open (2% → low single digits); previous change:
+> minor (Phase 1 round 3:
 > FF1 now preserves `LayoutPrintConfig`/`Format` native DWG bytes, not just `Unknown` records, a
 > real DWG→DXF→DWG silent-content-loss case closed; every selection-based command's own "Select
 > objects:" prompt now honours Shift+click-to-deselect, not just TRIM/EXTEND's Shift-swap; F14's
