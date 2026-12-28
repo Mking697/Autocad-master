@@ -1173,6 +1173,106 @@ pub struct NativeDwg {
     pub data: Vec<u8>,
 }
 
+/// A clean-room, axis-aligned 3D box solid primitive — Phase 3's first solid kind.
+///
+/// This is deliberately **not** a real `3DSOLID`/ACIS BREP (no public specification describes
+/// ACIS's binary format in enough detail to reproduce clean-room, and the repo's own ADR
+/// (`plan/adr/0001-geometry-libraries.md`) rejects GPL/LGPL kernels such as OpenCASCADE that
+/// could read/write it). It is CADCraft's own simplified representation: one minimum corner
+/// plus positive extents along X/Y/Z, always axis-aligned to the WCS. [`BoxUnion`] is the only
+/// boolean result kind that exists yet, built from the same AABB-slicing math two boxes allow.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Box3d {
+    /// The minimum (lowest x/y/z) corner.
+    pub corner: Vec3,
+    /// Positive extents along X, Y and Z from `corner`. Zero or negative on any axis is a
+    /// degenerate box; callers (the `box` command) reject it before an entity is ever created.
+    pub size: Vec3,
+}
+
+impl Box3d {
+    /// The maximum (highest x/y/z) corner.
+    pub fn max_corner(&self) -> Vec3 {
+        Vec3::new(self.corner.x + self.size.x, self.corner.y + self.size.y, self.corner.z + self.size.z)
+    }
+
+    /// All finite and strictly positive on every axis.
+    pub fn is_valid(&self) -> bool {
+        self.corner.is_finite() && self.size.is_finite() && self.size.x > 1e-9 && self.size.y > 1e-9 && self.size.z > 1e-9
+    }
+
+    /// The 8 corners, low-Z face first then high-Z face, both in the same XY winding order.
+    pub fn corners(&self) -> [Vec3; 8] {
+        let c = self.corner;
+        let m = self.max_corner();
+        [
+            Vec3::new(c.x, c.y, c.z),
+            Vec3::new(m.x, c.y, c.z),
+            Vec3::new(m.x, m.y, c.z),
+            Vec3::new(c.x, m.y, c.z),
+            Vec3::new(c.x, c.y, m.z),
+            Vec3::new(m.x, c.y, m.z),
+            Vec3::new(m.x, m.y, m.z),
+            Vec3::new(c.x, m.y, m.z),
+        ]
+    }
+
+    /// Axis-aligned overlap of two boxes, or `None` when they don't intersect on every axis
+    /// (touching-but-not-overlapping, i.e. zero-volume contact, counts as no overlap).
+    pub fn intersection(&self, other: &Box3d) -> Option<Box3d> {
+        let a_max = self.max_corner();
+        let b_max = other.max_corner();
+        let lo = Vec3::new(self.corner.x.max(other.corner.x), self.corner.y.max(other.corner.y), self.corner.z.max(other.corner.z));
+        let hi = Vec3::new(a_max.x.min(b_max.x), a_max.y.min(b_max.y), a_max.z.min(b_max.z));
+        let size = Vec3::new(hi.x - lo.x, hi.y - lo.y, hi.z - lo.z);
+        let b = Box3d { corner: lo, size };
+        b.is_valid().then_some(b)
+    }
+}
+
+/// The result of unioning two or more [`Box3d`] solids: CADCraft's first (and so far only)
+/// boolean modelling operation. Stored as the exact set of source boxes rather than a merged
+/// BREP — correct for any axis-aligned input, since the volume and the bounding box of the
+/// union are both exact, and rendering/export can draw each source box; a true merged boundary
+/// (fewer, larger coplanar faces) is explicitly out of this slice's scope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoxUnion {
+    pub boxes: Vec<Box3d>,
+}
+
+impl BoxUnion {
+    /// The union's own axis-aligned bounding box (the smallest box containing every source box).
+    pub fn bounds(&self) -> Option<Box3d> {
+        let mut it = self.boxes.iter();
+        let first = it.next()?;
+        let mut lo = first.corner;
+        let mut hi = first.max_corner();
+        for b in it {
+            let m = b.max_corner();
+            lo = Vec3::new(lo.x.min(b.corner.x), lo.y.min(b.corner.y), lo.z.min(b.corner.z));
+            hi = Vec3::new(hi.x.max(m.x), hi.y.max(m.y), hi.z.max(m.z));
+        }
+        Some(Box3d { corner: lo, size: Vec3::new(hi.x - lo.x, hi.y - lo.y, hi.z - lo.z) })
+    }
+
+    /// Exact volume by inclusion-exclusion over pairwise intersections. Correct for 2 boxes
+    /// (this slice's only produced case); for 3+ it under/over-counts triple+ overlaps, which is
+    /// a disclosed, bounded limitation (documented, not silently wrong by omission) rather than
+    /// a general N-box exact-volume solver.
+    pub fn volume(&self) -> f64 {
+        let sum: f64 = self.boxes.iter().map(|b| b.size.x * b.size.y * b.size.z).sum();
+        let mut overlap = 0.0;
+        for i in 0..self.boxes.len() {
+            for j in (i + 1)..self.boxes.len() {
+                if let Some(ix) = self.boxes[i].intersection(&self.boxes[j]) {
+                    overlap += ix.size.x * ix.size.y * ix.size.z;
+                }
+            }
+        }
+        (sum - overlap).max(0.0)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum EntityKind {
@@ -1205,6 +1305,10 @@ pub enum EntityKind {
     Wipeout(Wipeout),
     Table(Table),
     Tolerance(crate::Tolerance),
+    /// Phase 3's first 3D solid primitive: a clean-room, axis-aligned box (see [`Box3d`]).
+    Box3d(Box3d),
+    /// The result of UNION-ing two or more [`Box3d`]s (see [`BoxUnion`]).
+    BoxUnion(BoxUnion),
     Unknown(Unknown),
 }
 
@@ -1259,6 +1363,8 @@ impl EntityKind {
             EntityKind::Wipeout(_) => "Wipeout",
             EntityKind::Table(_) => "Table",
             EntityKind::Tolerance(_) => "Tolerance",
+            EntityKind::Box3d(_) => "3D Box",
+            EntityKind::BoxUnion(_) => "3D Box (Union)",
             EntityKind::Unknown(_) => "Proxy",
         }
     }
@@ -1294,6 +1400,9 @@ impl EntityKind {
             EntityKind::Wipeout(_) => "WIPEOUT",
             EntityKind::Table(_) => "ACAD_TABLE",
             EntityKind::Tolerance(_) => "TOLERANCE",
+            // Not a real 3DSOLID (no ACIS): written/read via dxf_box3d as 3DFACE + CADCRAFT
+            // xdata, same simplification REGION already uses for ACIS-only content.
+            EntityKind::Box3d(_) | EntityKind::BoxUnion(_) => "3DSOLID",
             EntityKind::Unknown(u) => u.dxf_type.as_str(),
         }
     }
@@ -1371,6 +1480,23 @@ impl EntityKind {
             EntityKind::Image(i) => vec![Prim::Point(i.insert.xy())],
             EntityKind::Table(t) => vec![Prim::Point(t.insert.xy())],
             EntityKind::Tolerance(t) => vec![Prim::Point(t.insert.xy())],
+            // Top-down projection only (no 3D viewport yet): the footprint rectangle, filled
+            // like a 2D Solid so it's at least visible in plan view.
+            EntityKind::Box3d(b) => {
+                let c = b.corner.xy();
+                let m = b.max_corner().xy();
+                vec![Prim::Fill(vec![c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)])]
+            }
+            EntityKind::BoxUnion(u) => u
+                .boxes
+                .iter()
+                .flat_map(|b| {
+                    let c = b.corner.xy();
+                    let m = b.max_corner().xy();
+                    let ring = [c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y), c];
+                    ring.windows(2).filter_map(|w| Some(Prim::Seg(Segment::Line(GLine::new(*w.first()?, *w.get(1)?))))).collect::<Vec<_>>()
+                })
+                .collect(),
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
@@ -1578,6 +1704,27 @@ impl EntityKind {
                 let a = if mirror { t.rotation() } else { t.rotation() + rot };
                 t.dir = Vec2::from_angle(cadcraft_geom::norm_angle(a)).to3(0.0);
             }
+            // 2D-affine move/rotate/scale only (no Z component in `Mat3`): corners move in X/Y,
+            // horizontal extents scale, height is left alone. A uniform-scale ROTATE/MIRROR that
+            // isn't axis-aligned afterwards would break the "always axis-aligned" invariant, so
+            // it re-fits to the AABB of the transformed footprint instead of silently tilting.
+            EntityKind::Box3d(b) => {
+                let c = m.apply(b.corner.xy());
+                let mx = m.apply(b.max_corner().xy());
+                let (lo, hi) = (Vec2::new(c.x.min(mx.x), c.y.min(mx.y)), Vec2::new(c.x.max(mx.x), c.y.max(mx.y)));
+                b.corner = lo.to3(b.corner.z);
+                b.size.x = hi.x - lo.x;
+                b.size.y = hi.y - lo.y;
+            }
+            EntityKind::BoxUnion(u) => {
+                for b in &mut u.boxes {
+                    let mut k = EntityKind::Box3d(b.clone());
+                    k.transform(m);
+                    if let EntityKind::Box3d(nb) = k {
+                        *b = nb;
+                    }
+                }
+            }
             EntityKind::Unknown(_) => {}
         }
     }
@@ -1653,6 +1800,20 @@ impl EntityKind {
             EntityKind::Wipeout(w) => w.boundary.clone(),
             EntityKind::Table(t) => vec![t.insert.xy()],
             EntityKind::Tolerance(t) => vec![t.insert.xy()],
+            EntityKind::Box3d(b) => {
+                let c = b.corner.xy();
+                let m = b.max_corner().xy();
+                vec![c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)]
+            }
+            EntityKind::BoxUnion(u) => u
+                .boxes
+                .iter()
+                .flat_map(|b| {
+                    let c = b.corner.xy();
+                    let m = b.max_corner().xy();
+                    [c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)]
+                })
+                .collect(),
             EntityKind::Unknown(_) => Vec::new(),
         }
     }

@@ -866,6 +866,26 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
                 w.t.extend(tags);
             }
         }
+        // A real 3DSOLID holds ACIS data (see `dxf_box3d`'s own doc comment); written as
+        // 3DFACE(s) + CADCRAFT xdata instead, same simplification REGION uses above.
+        EntityKind::Box3d(b) => {
+            w.s(0, "3DFACE");
+            common(w, e, owner, paper, "AcDbFace");
+            w.t.extend(crate::dxf_box3d::box_tags(b));
+        }
+        EntityKind::BoxUnion(u) => {
+            for (i, tags) in crate::dxf_box3d::union_tags(u).into_iter().enumerate() {
+                w.s(0, "3DFACE");
+                if i == 0 {
+                    common(w, e, owner, paper, "AcDbFace");
+                } else {
+                    let h = Handle::parse_hex(&w.h()).unwrap_or(e.handle);
+                    let part = Entity { handle: h, common: e.common.clone(), kind: EntityKind::Point(Point { p: Vec3::ZERO, angle: 0.0 }) };
+                    common(w, &part, owner, paper, "AcDbFace");
+                }
+                w.t.extend(tags);
+            }
+        }
         EntityKind::AttDef(a) => {
             w.s(0, "ATTDEF");
             common(w, e, owner, paper, "AcDbText");

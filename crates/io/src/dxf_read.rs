@@ -473,7 +473,10 @@ fn entity_with_table_budget(kind: &str, tags: &[Tag], table_cells_left: &mut usi
             if kind == "SOLID" { EntityKind::Solid(Solid { corners }) } else { EntityKind::Trace(Solid { corners }) }
         }
         "MLINE" => EntityKind::MLine(crate::dxf_mline::read_entity(tags)),
-        "3DFACE" => EntityKind::Face3d(Face3d { corners: [t.p(10), t.p(11), t.p(12), t.p(13)], hidden_edges: t.i(70).unwrap_or(0) as u8 }),
+        "3DFACE" => {
+            let fallback = Face3d { corners: [t.p(10), t.p(11), t.p(12), t.p(13)], hidden_edges: t.i(70).unwrap_or(0) as u8 };
+            crate::dxf_box3d::from_face(tags, fallback)?
+        }
         // MPOLYGON shares HATCH's boundary-path encoding (the DXF Reference documents both
         // under "HATCH (DXF)"); AutoCAD itself implements MPOLYGON as a wrapper around an
         // internal AcDbHatch, so reading it into our Hatch entity isn't a simplification of

@@ -35,6 +35,7 @@ pub mod select;
 pub mod snap;
 pub mod spatial;
 pub mod sysvars;
+pub mod ucs;
 pub mod undoctl;
 pub mod units;
 pub mod xlsx_export;
@@ -151,6 +152,8 @@ pub struct DocState {
     /// The Block Editor (BEDIT), when it is open: `doc` is then the editor's drawing, and the
     /// drawing itself waits in it ([`DocState::drawing`]).
     pub block_edit: Option<blockedit::BlockEdit>,
+    /// Current/named UCS (session-only for now — see [`crate::ucs`]'s own doc comment).
+    pub ucs: ucs::UcsState,
 }
 
 /// Anchor permitted IMAGE resources before losing their source drawing's directory.
@@ -215,6 +218,7 @@ impl DocState {
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             binary_dxf: false,
             block_edit: None,
+            ucs: ucs::UcsState::default(),
         }
     }
     /// The drawing has changes not saved to its file, or the Block Editor has changes not yet

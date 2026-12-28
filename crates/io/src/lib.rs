@@ -239,5 +239,8 @@ pub fn write_dxf(d: &Drawing) -> String {
 /// Regions, written as closed polylines.
 mod dxf_region;
 
+/// Box3d/BoxUnion solids, written as 3DFACEs + CADCRAFT xdata.
+mod dxf_box3d;
+
 #[cfg(test)]
 mod tests;

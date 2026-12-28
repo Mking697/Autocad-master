@@ -95,6 +95,7 @@ mod options_profile;
 mod overkill;
 mod parallel_display_list;
 mod pedit_splinedit;
+mod phase3_solid3d;
 mod pick_text;
 mod pickdrag;
 mod pline_arc_xline_options;
