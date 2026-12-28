@@ -1273,6 +1273,42 @@ impl BoxUnion {
     }
 }
 
+/// A clean-room, axis-aligned, upright circular cylinder solid primitive — AutoCAD's simplest
+/// CYLINDER prompt shape (base centre point, radius, height). Like [`Box3d`], this is
+/// deliberately **not** a real `3DSOLID`/ACIS BREP (see `Box3d`'s own doc comment for why); it
+/// is CADCraft's own simplified representation: no tapered/elliptical cylinder in this slice.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cylinder3d {
+    /// Centre of the base (bottom) circle.
+    pub base_center: Vec3,
+    /// Base and top radius (equal; always a right circular cylinder).
+    pub radius: f64,
+    /// Height along +Z from `base_center`.
+    pub height: f64,
+}
+
+impl Cylinder3d {
+    /// Finite centre, and a finite, strictly positive radius and height.
+    pub fn is_valid(&self) -> bool {
+        self.base_center.is_finite() && self.radius.is_finite() && self.radius > 1e-9 && self.height.is_finite() && self.height > 1e-9
+    }
+}
+
+/// A clean-room sphere solid primitive: centre point and radius. See [`Box3d`]'s own doc
+/// comment for why this isn't a real `3DSOLID`/ACIS BREP.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sphere3d {
+    pub center: Vec3,
+    pub radius: f64,
+}
+
+impl Sphere3d {
+    /// Finite centre and a finite, strictly positive radius.
+    pub fn is_valid(&self) -> bool {
+        self.center.is_finite() && self.radius.is_finite() && self.radius > 1e-9
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum EntityKind {
@@ -1309,6 +1345,10 @@ pub enum EntityKind {
     Box3d(Box3d),
     /// The result of UNION-ing two or more [`Box3d`]s (see [`BoxUnion`]).
     BoxUnion(BoxUnion),
+    /// Phase 3's second 3D solid primitive: an axis-aligned, upright cylinder (see [`Cylinder3d`]).
+    Cylinder3d(Cylinder3d),
+    /// Phase 3's third 3D solid primitive: a sphere (see [`Sphere3d`]).
+    Sphere3d(Sphere3d),
     Unknown(Unknown),
 }
 
@@ -1365,6 +1405,8 @@ impl EntityKind {
             EntityKind::Tolerance(_) => "Tolerance",
             EntityKind::Box3d(_) => "3D Box",
             EntityKind::BoxUnion(_) => "3D Box (Union)",
+            EntityKind::Cylinder3d(_) => "3D Cylinder",
+            EntityKind::Sphere3d(_) => "3D Sphere",
             EntityKind::Unknown(_) => "Proxy",
         }
     }
@@ -1403,6 +1445,9 @@ impl EntityKind {
             // Not a real 3DSOLID (no ACIS): written/read via dxf_box3d as 3DFACE + CADCRAFT
             // xdata, same simplification REGION already uses for ACIS-only content.
             EntityKind::Box3d(_) | EntityKind::BoxUnion(_) => "3DSOLID",
+            // Same simplification, one tier simpler still: written/read via dxf_cylinder3d/
+            // dxf_sphere3d as a plain CIRCLE (the exact footprint) + CADCRAFT xdata.
+            EntityKind::Cylinder3d(_) | EntityKind::Sphere3d(_) => "3DSOLID",
             EntityKind::Unknown(u) => u.dxf_type.as_str(),
         }
     }
@@ -1497,6 +1542,10 @@ impl EntityKind {
                     ring.windows(2).filter_map(|w| Some(Prim::Seg(Segment::Line(GLine::new(*w.first()?, *w.get(1)?))))).collect::<Vec<_>>()
                 })
                 .collect(),
+            // Top-down projection only (same disclosed scope as Box3d): the circular footprint,
+            // reusing the same Prim::Circle a 2D Circle entity already uses.
+            EntityKind::Cylinder3d(c) => vec![Prim::Circle(GCircle::new(c.base_center.xy(), c.radius))],
+            EntityKind::Sphere3d(sph) => vec![Prim::Circle(GCircle::new(sph.center.xy(), sph.radius))],
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
@@ -1725,6 +1774,20 @@ impl EntityKind {
                     }
                 }
             }
+            // Same convention as Box3d: 2D-affine move/rotate/scale only, radius scales with the
+            // mean scale factor, height (cylinder) is left alone.
+            EntityKind::Cylinder3d(c) => {
+                let q = m.apply(c.base_center.xy());
+                c.base_center.x = q.x;
+                c.base_center.y = q.y;
+                c.radius *= s;
+            }
+            EntityKind::Sphere3d(sph) => {
+                let q = m.apply(sph.center.xy());
+                sph.center.x = q.x;
+                sph.center.y = q.y;
+                sph.radius *= s;
+            }
             EntityKind::Unknown(_) => {}
         }
     }
@@ -1814,6 +1877,16 @@ impl EntityKind {
                     [c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)]
                 })
                 .collect(),
+            // Move-only (same disclosed scope as Box3d), using the same 4-quadrant-plus-centre
+            // shape a 2D Circle's own grips already use.
+            EntityKind::Cylinder3d(c) => {
+                let o = c.base_center.xy();
+                vec![o, o + Vec2::X * c.radius, o + Vec2::Y * c.radius, o - Vec2::X * c.radius, o - Vec2::Y * c.radius]
+            }
+            EntityKind::Sphere3d(sph) => {
+                let o = sph.center.xy();
+                vec![o, o + Vec2::X * sph.radius, o + Vec2::Y * sph.radius, o - Vec2::X * sph.radius, o - Vec2::Y * sph.radius]
+            }
             EntityKind::Unknown(_) => Vec::new(),
         }
     }

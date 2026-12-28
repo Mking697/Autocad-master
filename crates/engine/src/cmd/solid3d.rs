@@ -8,6 +8,11 @@
 //! command (`cmd::inquiry::regions`) with a Box3d/BoxUnion path ([`run_box_union`]) instead of
 //! registering a second, colliding `union` id.
 //!
+//! `cylinder` (upright circular [`cadcraft_doc::Cylinder3d`]) and `sphere` ([`cadcraft_doc::Sphere3d`])
+//! are this same slice's second and third solid primitives, following `box`'s exact JSON-only,
+//! WCS-coordinates, no-prompt-sequence shape. Neither participates in `union`'s box-only CSG
+//! path above (disclosed, out of scope here; `boxes_of`/`run_box_union` are untouched).
+//!
 //! Scope, disclosed up front rather than silently assumed:
 //! - `ucs` is in-session only (see `crate::ucs`'s own doc comment) — not yet written to or read
 //!   from DXF/DWG.
@@ -15,12 +20,18 @@
 //!   current UCS does not yet rotate it (a real UCS-aligned box needs a 3D-rotated entity kind,
 //!   which this slice's `Box3d` deliberately doesn't carry — axis-aligned only, see its own doc
 //!   comment). `at`/`corner2` are read as plain `[x, y, z]` world coordinates.
+//! - `cylinder` always creates an upright, axis-aligned [`cadcraft_doc::Cylinder3d`] (base centre,
+//!   radius, height along +Z) — AutoCAD's simplest CYLINDER case; no elliptical or tilted
+//!   cylinder yet, same WCS-only, UCS-unaware scope as `box`.
+//! - `sphere` creates a [`cadcraft_doc::Sphere3d`] (centre, radius); it has no orientation to
+//!   begin with, so the UCS question doesn't apply to it.
 //! - `union`'s box path only accepts [`cadcraft_doc::Box3d`]/[`cadcraft_doc::BoxUnion`] sources
 //!   (CADCraft's only solid kinds so far) and combines them by AABB-based CSG
 //!   (`Box3d::intersection`, `BoxUnion::volume`'s inclusion-exclusion) — correct boolean
-//!   containment/volume math for axis-aligned boxes, not a general BREP/NURBS kernel.
+//!   containment/volume math for axis-aligned boxes, not a general BREP/NURBS kernel. Boolean
+//!   ops involving `Cylinder3d`/`Sphere3d` are explicitly out of this slice's scope.
 
-use cadcraft_doc::{Box3d, BoxUnion, EntityKind, Handle};
+use cadcraft_doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Handle, Sphere3d};
 use cadcraft_geom::Vec3;
 use serde_json::{Value, json};
 
@@ -42,6 +53,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("box", "Box", run_box)
             .menu(&["Draw", "Modeling", "Box"])
             .params("{corner: [x,y,z], size: [dx,dy,dz]} | {corner: [x,y,z], corner2: [x,y,z]}"),
+        CommandSpec::new("cylinder", "Cylinder", run_cylinder)
+            .menu(&["Draw", "Modeling", "Cylinder"])
+            .params("{base: [x,y,z], radius: r, height: h} — upright, axis-aligned, circular only"),
+        CommandSpec::new("sphere", "Sphere", run_sphere).menu(&["Draw", "Modeling", "Sphere"]).params("{center: [x,y,z], radius: r}"),
     ]
 }
 
@@ -109,6 +124,33 @@ fn run_box(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("box", "the box has zero or non-finite extent on at least one axis"));
     }
     let handle = s.add_entity(EntityKind::Box3d(b))?;
+    Ok(json!({ "handle": handle.hex() }))
+}
+
+// ---------------- CYLINDER ----------------
+
+fn run_cylinder(s: &mut Session, p: &Value) -> Result<Value> {
+    let base = vec3_param(p, "base").ok_or_else(|| bad("cylinder", "`base` ([x, y, z]) is required"))?;
+    let radius = p.get("radius").and_then(Value::as_f64).ok_or_else(|| bad("cylinder", "`radius` (number) is required"))?;
+    let height = p.get("height").and_then(Value::as_f64).ok_or_else(|| bad("cylinder", "`height` (number) is required"))?;
+    let c = Cylinder3d { base_center: base, radius, height };
+    if !c.is_valid() {
+        return Err(bad("cylinder", "`radius` and `height` must both be finite and strictly positive"));
+    }
+    let handle = s.add_entity(EntityKind::Cylinder3d(c))?;
+    Ok(json!({ "handle": handle.hex() }))
+}
+
+// ---------------- SPHERE ----------------
+
+fn run_sphere(s: &mut Session, p: &Value) -> Result<Value> {
+    let center = vec3_param(p, "center").ok_or_else(|| bad("sphere", "`center` ([x, y, z]) is required"))?;
+    let radius = p.get("radius").and_then(Value::as_f64).ok_or_else(|| bad("sphere", "`radius` (number) is required"))?;
+    let sph = Sphere3d { center, radius };
+    if !sph.is_valid() {
+        return Err(bad("sphere", "`radius` must be finite and strictly positive"));
+    }
+    let handle = s.add_entity(EntityKind::Sphere3d(sph))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 

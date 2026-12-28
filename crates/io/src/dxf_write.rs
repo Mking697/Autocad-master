@@ -886,6 +886,18 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
                 w.t.extend(tags);
             }
         }
+        // Same simplification, one tier simpler: a plain CIRCLE (the real footprint) +
+        // CADCRAFT xdata, instead of a 3DFACE (no four-sided face represents a circle).
+        EntityKind::Cylinder3d(c) => {
+            w.s(0, "CIRCLE");
+            common(w, e, owner, paper, "AcDbCircle");
+            w.t.extend(crate::dxf_cylinder3d::tags(c));
+        }
+        EntityKind::Sphere3d(sp) => {
+            w.s(0, "CIRCLE");
+            common(w, e, owner, paper, "AcDbCircle");
+            w.t.extend(crate::dxf_sphere3d::tags(sp));
+        }
         EntityKind::AttDef(a) => {
             w.s(0, "ATTDEF");
             common(w, e, owner, paper, "AcDbText");
