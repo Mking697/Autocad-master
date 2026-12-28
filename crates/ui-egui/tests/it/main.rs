@@ -1,4 +1,5 @@
 mod animation_effects;
+mod bedit_canvas_place_last_parameters;
 mod bedit_canvas_place_more_parameters;
 mod bedit_canvas_place_parameter;
 mod bedit_canvas_place_xy_parameter;
