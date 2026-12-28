@@ -99,7 +99,13 @@ impl SelectPhase {
         match i {
             Input::Pick(hs) => {
                 let hs = &self.class_pass(s, hs)?;
-                let changed: Vec<Handle> = if self.removing {
+                // Shift held swaps Add/Remove for this one pick only, the same way TRIM/EXTEND's
+                // Shift-select swaps trim <-> extend (`s.shift_down`): holding Shift and picking
+                // already-selected objects removes them, whatever the typed R/A mode is set to,
+                // without changing that remembered mode (AutoCAD's ordinary Shift+click-to-
+                // deselect, available at every "Select objects:" prompt, not just after typing R).
+                let removing = self.removing ^ s.shift_down;
+                let changed: Vec<Handle> = if removing {
                     let gone: Vec<Handle> = self.picked.iter().copied().filter(|h| hs.contains(h)).collect();
                     self.picked.retain(|h| !hs.contains(h));
                     gone
@@ -117,7 +123,7 @@ impl SelectPhase {
                     if self.history.len() >= MAX_SELECT_HISTORY {
                         self.history.remove(0);
                     }
-                    self.history.push((changed, self.removing));
+                    self.history.push((changed, removing));
                 }
                 let n = hs.len();
                 if n > 0 {
@@ -359,6 +365,75 @@ mod tests {
         assert_eq!(s.selection().len(), 2, "both objects now pick");
         s.input(Input::Enter).unwrap();
         assert_eq!(s.clipboard.len(), 2);
+    }
+
+    /// Shift held while picking at "Select objects:" removes an already-selected object, the
+    /// ordinary AutoCAD Shift+click-to-deselect gesture, available at any selection-based
+    /// command (not just typing the R keyword first) and whatever selection method finds the
+    /// object: a plain pick here, a Window/Crossing/Fence/WP/CP pick is the identical code path
+    /// (`SelectPhase::feed`'s `Input::Pick`) once the mode resolves its points.
+    #[test]
+    fn shift_click_removes_an_already_selected_object_at_any_select_prompt() {
+        let mut s = Session::new();
+        s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+        s.execute("circle", &json!({ "center": [0, 0], "radius": 5 })).unwrap();
+        let hs: Vec<Handle> = s.doc().unwrap().model.iter().map(|e| e.handle).collect();
+        let (line_h, circle_h) = (hs[0], hs[1]);
+
+        s.start("cutclip").unwrap();
+        s.input(Input::Pick(vec![line_h, circle_h])).unwrap();
+        assert_eq!(s.selection().len(), 2, "both picked");
+
+        // Shift-click on the circle (already picked) removes it, without needing typed R first.
+        s.shift_down = true;
+        s.input(Input::Pick(vec![circle_h])).unwrap();
+        assert_eq!(s.selection(), vec![line_h], "shift removed only the circle");
+
+        // Shift-click on an object that isn't selected is a no-op (nothing to remove), matching
+        // AutoCAD: Shift doesn't add.
+        s.input(Input::Pick(vec![circle_h])).unwrap();
+        assert_eq!(s.selection(), vec![line_h], "shift-click on an unselected object adds nothing");
+
+        // Releasing Shift goes back to the ordinary Add behaviour.
+        s.shift_down = false;
+        s.input(Input::Pick(vec![circle_h])).unwrap();
+        assert_eq!(s.selection().len(), 2, "plain click adds it back");
+
+        s.input(Input::Enter).unwrap();
+        assert!(s.running.is_none());
+        assert_eq!(s.clipboard.len(), 2, "both objects were cut, the final selection");
+    }
+
+    /// Shift XORs with a typed R (Remove) mode rather than replacing it: holding Shift while
+    /// already in Remove mode picks as Add instead, and releasing it returns to removing, the
+    /// same convention TRIM/EXTEND's `extending ^ s.shift_down` already uses.
+    #[test]
+    fn shift_xors_with_the_typed_remove_keyword() {
+        let mut s = Session::new();
+        s.execute("line", &json!({ "points": [[0, 0], [10, 0]] })).unwrap();
+        s.execute("circle", &json!({ "center": [0, 0], "radius": 5 })).unwrap();
+        let hs: Vec<Handle> = s.doc().unwrap().model.iter().map(|e| e.handle).collect();
+        let (line_h, circle_h) = (hs[0], hs[1]);
+
+        s.start("cutclip").unwrap();
+        s.input(Input::Pick(vec![line_h, circle_h])).unwrap();
+        s.input(Input::Keyword("R".into())).unwrap();
+        assert!(s.prompt_text().contains("Remove objects"), "{}", s.prompt_text());
+
+        // Remove mode + Shift held: XORs back to Add, so a never-picked object is harmless, and
+        // the typed mode itself is untouched (checked by releasing Shift below).
+        s.shift_down = true;
+        s.input(Input::Pick(vec![line_h])).unwrap();
+        assert_eq!(s.selection().len(), 2, "Shift cancelled Remove mode for this pick: no-op add");
+
+        // Shift released: back to the typed Remove mode, unaffected by the earlier Shift pick.
+        s.shift_down = false;
+        s.input(Input::Pick(vec![line_h])).unwrap();
+        assert_eq!(s.selection(), vec![circle_h], "plain pick still removes, R mode was preserved");
+
+        s.input(Input::Enter).unwrap();
+        assert!(s.running.is_none());
+        assert_eq!(s.clipboard.len(), 1, "only the circle was cut");
     }
 
     /// With a pickfirst selection the commands run at once; JSON calls never prompt.
