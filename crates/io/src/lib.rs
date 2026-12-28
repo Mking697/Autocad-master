@@ -241,6 +241,8 @@ mod dxf_region;
 
 /// Box3d/BoxUnion solids, written as 3DFACEs + CADCRAFT xdata.
 mod dxf_box3d;
+/// Cone3d solids, written as a base-circle CIRCLE + CADCRAFT xdata (same shape as Cylinder3d).
+mod dxf_cone3d;
 /// Cylinder3d solids, written as a base-circle CIRCLE + CADCRAFT xdata.
 mod dxf_cylinder3d;
 /// Sphere3d solids, written as an equator-circle CIRCLE + CADCRAFT xdata.

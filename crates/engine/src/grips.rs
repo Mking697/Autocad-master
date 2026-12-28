@@ -114,6 +114,8 @@ pub fn stretch_grip(kind: &EntityKind, index: usize, to: Vec2) -> Option<EntityK
         EntityKind::Cylinder3d(_) | EntityKind::Sphere3d(_) => return Some(translated(kind, delta)),
         // Same disclosed move-only scope for the wedge primitive.
         EntityKind::Wedge3d(_) => return Some(translated(kind, delta)),
+        // Same disclosed move-only scope for the cone/frustum primitive.
+        EntityKind::Cone3d(_) => return Some(translated(kind, delta)),
         EntityKind::Circle(c) => {
             if index == 0 {
                 return Some(translated(kind, delta));

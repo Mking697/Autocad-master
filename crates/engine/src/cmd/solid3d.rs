@@ -61,7 +61,7 @@
 //!   input (many subtrahends can split exponentially); past the cap the command refuses cleanly
 //!   rather than allocating unbounded memory.
 
-use cadcraft_doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Handle, Sphere3d, Wedge3d};
+use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Sphere3d, Wedge3d};
 use cadcraft_geom::Vec3;
 use serde_json::{Value, json};
 
@@ -90,6 +90,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("wedge", "Wedge", run_wedge).menu(&["Draw", "Modeling", "Wedge"]).params(
             "{corner: [x,y,z], size: [dx,dy,dz]} | {corner: [x,y,z], corner2: [x,y,z]} — \
                  full height at `corner.x`, tapering to zero at `corner.x + size.x` (AutoCAD's own WEDGE convention)",
+        ),
+        CommandSpec::new("cone", "Cone", run_cone).menu(&["Draw", "Modeling", "Cone"]).params(
+            "{base: [x,y,z], baseRadius: r, height: h, topRadius?: r2} — upright, axis-aligned, \
+                 circular only; `topRadius` defaults to 0 (a true point-apex cone); a nonzero \
+                 `topRadius` (even greater than `baseRadius`) produces a frustum",
         ),
     ]
 }
@@ -241,6 +246,30 @@ fn run_wedge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("wedge", "the wedge has zero or non-finite extent on at least one axis"));
     }
     let handle = s.add_entity(EntityKind::Wedge3d(w))?;
+    Ok(json!({ "handle": handle.hex() }))
+}
+
+// ---------------- CONE ----------------
+
+/// Phase 3's fifth solid primitive: AutoCAD's own CONE (base centre, base radius, height along
+/// +Z, and an optional top radius producing a frustum). Same JSON-only, WCS-coordinates,
+/// no-prompt-sequence shape as `cylinder`/`sphere`/`wedge`; it does not participate in
+/// `union`/`intersect`/`subtract`'s box-only CSG path either (disclosed, out of scope, same as
+/// `cylinder`/`sphere`/`wedge`).
+fn run_cone(s: &mut Session, p: &Value) -> Result<Value> {
+    let base = vec3_param(p, "base").ok_or_else(|| bad("cone", "`base` ([x, y, z]) is required"))?;
+    let base_radius = p.get("baseRadius").and_then(Value::as_f64).ok_or_else(|| bad("cone", "`baseRadius` (number) is required"))?;
+    let height = p.get("height").and_then(Value::as_f64).ok_or_else(|| bad("cone", "`height` (number) is required"))?;
+    let top_radius = p.get("topRadius").and_then(Value::as_f64).unwrap_or(0.0);
+    let c = Cone3d { base_center: base, base_radius, height, top_radius };
+    if !c.is_valid() {
+        return Err(bad(
+            "cone",
+            "`baseRadius` and `height` must both be finite and strictly positive, and `topRadius` \
+             (if given) must be finite and non-negative",
+        ));
+    }
+    let handle = s.add_entity(EntityKind::Cone3d(c))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 
