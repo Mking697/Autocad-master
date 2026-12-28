@@ -198,6 +198,10 @@ impl DocState {
     pub fn new(mut doc: Drawing, title: &str, path: Option<String>) -> Self {
         doc.source_path = path.as_deref().and_then(|p| std::path::absolute(p).ok()).or(doc.source_path);
         anchor_image_paths(&mut doc);
+        // Current/named UCS: from the header variables and UCS table a real file carries them in
+        // (see `crate::ucs`'s own doc comment); a brand-new drawing has neither, so this is World
+        // with no named UCS, exactly today's pre-persistence default.
+        let ucs = ucs::UcsState::from_drawing(&doc);
         let doc = Arc::new(doc);
         DocState {
             saved: doc.clone(),
@@ -218,7 +222,7 @@ impl DocState {
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             binary_dxf: false,
             block_edit: None,
-            ucs: ucs::UcsState::default(),
+            ucs,
         }
     }
     /// The drawing has changes not saved to its file, or the Block Editor has changes not yet

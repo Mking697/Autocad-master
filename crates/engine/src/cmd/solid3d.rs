@@ -14,8 +14,9 @@
 //! path above (disclosed, out of scope here; `boxes_of`/`run_box_union` are untouched).
 //!
 //! Scope, disclosed up front rather than silently assumed:
-//! - `ucs` is in-session only (see `crate::ucs`'s own doc comment) — not yet written to or read
-//!   from DXF/DWG.
+//! - `ucs`'s current/named state persists through DXF/DWG save/reopen (see `crate::ucs`'s own
+//!   doc comment for the exact header variables and table used); `BOX`'s own corner/size still
+//!   stay in WCS regardless of the current UCS — unrelated to persistence, see below.
 //! - `box` always creates an axis-aligned [`cadcraft_doc::Box3d`] in WCS coordinates; the
 //!   current UCS does not yet rotate it (a real UCS-aligned box needs a 3D-rotated entity kind,
 //!   which this slice's `Box3d` deliberately doesn't carry — axis-aligned only, see its own doc
