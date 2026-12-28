@@ -613,3 +613,74 @@ fn ucs_box_and_union_never_panic_through_the_crash_guard_under_hostile_params() 
         let _ = s.execute("sphere", &p);
     }
 }
+
+// ---------------- UCS persistence (DXF/DWG save+reopen, Sprint30's disclosed gap) ----------------
+
+/// The current UCS and a named one, round-tripped through a real DXF save/reopen — exactly, not
+/// just "no error" — using the same `$UCSORG`/`$UCSXDIR`/`$UCSYDIR` header variables and `UCS`
+/// symbol table real AutoCAD writes (`cadcraft_engine::ucs`'s own doc comment cites the DXF
+/// Reference group codes).
+#[test]
+fn ucs_dxf_round_trips_current_and_named_through_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [1, 2, 3], "xAxis": [0, 1, 0], "name": "Side" })).unwrap();
+    // The *current* UCS ends up different from the named one, so both paths are exercised.
+    s.execute("ucs", &json!({ "origin": [5, -1, 2], "xAxis": [1, 0, 0] })).unwrap();
+    let before = s.state().unwrap().ucs.clone();
+    assert_ne!(before.current, *before.named.get("Side").unwrap());
+
+    let mut d = s.doc().unwrap().clone();
+    before.sync_into_drawing(&mut d);
+    let bytes = cadcraft_io::write_dxf(&d);
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after = cadcraft_engine::ucs::UcsState::from_drawing(&reopened);
+
+    assert_eq!(after.current, before.current);
+    assert_eq!(after.named.get("Side"), before.named.get("Side"));
+}
+
+/// The same drawing through the real DWG bridge (acadrust) — UCS persistence is standard DXF, so
+/// it is expected to survive the bridge too, verified here rather than assumed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ucs_dwg_round_trips_current_and_named_through_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [1, 2, 3], "xAxis": [0, 1, 0], "name": "Side" })).unwrap();
+    s.execute("ucs", &json!({ "origin": [5, -1, 2], "xAxis": [1, 0, 0] })).unwrap();
+    let before = s.state().unwrap().ucs.clone();
+
+    let mut d = s.doc().unwrap().clone();
+    before.sync_into_drawing(&mut d);
+    let bytes = cadcraft_io::write(&d, "x.dwg").unwrap();
+    let reopened = cadcraft_io::read(&bytes, "x.dwg").unwrap();
+    let after = cadcraft_engine::ucs::UcsState::from_drawing(&reopened);
+
+    let near = |a: cadcraft_engine::geom::Vec3, b: cadcraft_engine::geom::Vec3| {
+        (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6 && (a.z - b.z).abs() < 1e-6
+    };
+    assert!(near(after.current.origin, before.current.origin));
+    assert!(near(after.current.x_axis, before.current.x_axis));
+    let (a, b) = (after.named.get("Side").unwrap(), before.named.get("Side").unwrap());
+    assert!(near(a.origin, b.origin));
+    assert!(near(a.x_axis, b.x_axis));
+}
+
+/// A drawing nothing has ever touched the UCS on (brand-new, or opened from a file written
+/// before this feature existed) keeps reading as World with no named UCS after a save/reopen —
+/// this feature must not change behaviour for files that never used it.
+#[test]
+fn ucs_persistence_does_not_affect_a_drawing_that_never_touched_ucs() {
+    let mut s = Session::new();
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap();
+    let before = s.state().unwrap().ucs.clone();
+    assert_eq!(before.current, Ucs::WORLD);
+    assert!(before.named.is_empty());
+
+    let mut d = s.doc().unwrap().clone();
+    before.sync_into_drawing(&mut d);
+    let bytes = cadcraft_io::write_dxf(&d);
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after = cadcraft_engine::ucs::UcsState::from_drawing(&reopened);
+    assert_eq!(after.current, Ucs::WORLD);
+    assert!(after.named.is_empty());
+}

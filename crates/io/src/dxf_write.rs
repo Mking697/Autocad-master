@@ -342,6 +342,14 @@ const HEADER_VARS: &[(&str, i32)] = &[
     ("INSUNITS", 70),
     ("MEASUREMENT", 70),
     ("PSLTSCALE", 70),
+    // Current UCS (DXF Reference, HEADER Section Group Codes): name, then origin/X/Y axis, all
+    // in WCS. `crate::ucs::UcsState::sync_into_drawing` (engine) sets these before every save;
+    // a drawing nothing has touched them on has no $UCSNAME/$UCSORG/etc and writes none of this,
+    // matching a pre-UCS-persistence file exactly.
+    ("UCSNAME", 2),
+    ("UCSORG", -3),
+    ("UCSXDIR", -3),
+    ("UCSYDIR", -3),
 ];
 
 /// The current dimension style's variables as header variables (`$DIMTXT`, `$DIMDEC`…), after

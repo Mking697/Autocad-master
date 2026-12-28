@@ -166,6 +166,10 @@ fn write_bytes(s: &Session, cmd: &str, path: &str, opts: &SaveAs) -> Result<Vec<
     let mut anchored = d.clone();
     crate::anchor_image_paths(&mut anchored);
     if is_drawing_file(path) {
+        // Fold the session's current/named UCS into the drawing right before writing it
+        // (`crate::ucs`'s own doc comment): the live `Drawing` never carries this itself, so
+        // every save needs this step to keep the file in sync with what `ucs` actually set.
+        crate::ucs::UcsState::sync_into_drawing(&s.state()?.ucs, &mut anchored);
         let stores =
             std::iter::once(&anchored.model).chain(anchored.layouts.iter().map(|l| &l.entities)).chain(anchored.blocks.values().map(|b| &b.entities));
         for e in stores.flat_map(|st| st.iter()) {
