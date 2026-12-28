@@ -3,14 +3,17 @@
 //!
 //! PDF goes to [`crate::pdf`]. PNG draws the sheet on white paper at the device resolution
 //! (capped at [`MAX_PNG_PIXELS`]), with the plot style table and lineweights as PDF uses them.
-//! SVG shows the sheet of a layout or the model-space extents.
+//! SVG shows the sheet of a layout or the model-space extents. The plot stamp ([`pdf::PlotStamp`],
+//! AutoCAD's PLOTSTAMP) draws identically on all three: [`pdf::stamp_text`] composes the same
+//! text and [`pdf::draw_stamp`] the same stroke-font glyphs, each caller converting a physical
+//! millimetre into its own native coordinate space (points for PDF, world/paper units here).
 
 use std::sync::Arc;
 
 use cadcraft_color::Rgb;
 use cadcraft_doc::{Drawing, Space};
 use cadcraft_geom::{Bounds2, Vec2};
-use cadcraft_render::{Sheet, paper, raster};
+use cadcraft_render::{Sheet, build, paper, raster};
 use serde_json::Value;
 
 use crate::{IoError, PdfOptions, Result, pdf};
@@ -93,14 +96,30 @@ fn png(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
     // Plot style ends, joins and fill patterns at the plot scale, as PDF draws them (a layout's
     // are already drawn).
     cadcraft_render::pen::apply(&mut list, s * sheet.unit_mm);
+    // Source/destination origins for the world<->paper mapping, shared by the view below and
+    // (inverted) by the plot stamp, so both agree on where the printable area actually is.
+    let (from, to) = pdf::placement(space, &b, fit, &sheet, &o);
     let view = if fit {
-        let (from, to) = pdf::placement(space, &b, true, &sheet, &o);
         // The world point at the image centre, mapped through the same paper origin as PDF.
         let center = from + (half - to) / s;
         raster::View { center, scale: k * s, width, height }
     } else {
         raster::View { center: half, scale: k, width, height }
     };
+    if let Some(st) = &o.stamp {
+        // A physical millimetre in world units: paper-units-per-world-unit (`s`) times
+        // mm-per-paper-unit (`sheet.unit_mm`) is mm-per-world-unit; its reciprocal converts the
+        // stamp's millimetre sizes into this PNG's own (world) coordinate space, exactly as
+        // `cadcraft-io`'s PDF plotting converts them into points (F14 PNG/SVG stamp parity).
+        let s_safe = if s.is_finite() && s.abs() > 1e-12 { s } else { 1.0 };
+        let unit_per_mm = 1.0 / (s_safe * sheet.unit_mm.max(1e-12));
+        // The printable area in world units: the inverse of the same world->paper mapping `view`
+        // itself uses, so the stamp lands at the same physical sheet corner as PDF/SVG do.
+        let inv = |p: Vec2| (p - to) / s_safe + from;
+        let clip = Bounds2::new(inv(sheet.printable.min), inv(sheet.printable.max));
+        let text = pdf::stamp_text(st, space, &page, s);
+        pdf::draw_stamp(&mut list, clip, st, &text, unit_per_mm);
+    }
     let px_per_mm = if lineweights { (k / sheet.unit_mm) as f32 } else { 0.0 };
     let ro = raster::RasterOptions { background: Rgb(255, 255, 255), hairline: 1.0, px_per_mm, antialias: true };
     raster::render_png(&list, &view, &ro).ok_or_else(|| IoError::Format("render failed".into()))
@@ -111,7 +130,18 @@ fn svg(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
     let Space::Model = space else {
         let (sheet, page) = sheet(d, space, &o)?;
         let transparency = o.plot_transparency.unwrap_or(page.plot_transparency);
-        return Ok(crate::svg::export_window_with(d, space, Some(sheet.bounds()), transparency).into_bytes());
+        // Built the same way `svg::export_window_with` builds it (not plot-style/lineweight
+        // aware for a layout, matching its existing behaviour exactly), just inlined here so
+        // the plot stamp (F14 PNG/SVG parity) can be added to the same list before export.
+        let mut list = build(d, space, &cadcraft_render::Options { transparency, ..cadcraft_render::Options::default() });
+        if let Some(st) = &o.stamp {
+            // A layout's SVG is drawn 1:1 on its own paper (mm), so one physical millimetre is
+            // one paper unit divided by `sheet.unit_mm` (mm per paper unit).
+            let unit_per_mm = 1.0 / sheet.unit_mm.max(1e-12);
+            let text = pdf::stamp_text(st, space, &page, 1.0);
+            pdf::draw_stamp(&mut list, sheet.bounds(), st, &text, unit_per_mm);
+        }
+        return Ok(crate::svg::export_list(&list, Some(sheet.bounds())).into_bytes());
     };
     // Model space as plotted: the plot style table, lineweights, and the table's ends, joins and
     // fills at the scale that fits the window (or the extents) on the device's paper.
@@ -128,6 +158,16 @@ fn svg(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
     let mut list = cadcraft_render::build_plot(d, space, &ropts);
     let s = fit_scale(&window.unwrap_or(list.bounds), &sheet, &o);
     cadcraft_render::pen::apply(&mut list, s * sheet.unit_mm);
+    if let Some(st) = &o.stamp {
+        // A physical millimetre in world (drawing) units: see the identical conversion in
+        // `png` above (F14 PNG/SVG stamp parity) — SVG's viewBox stays in the list's own
+        // native units (no extra pixel/point scale), so no further conversion is needed here.
+        let s_safe = if s.is_finite() && s.abs() > 1e-12 { s } else { 1.0 };
+        let unit_per_mm = 1.0 / (s_safe * sheet.unit_mm.max(1e-12));
+        let clip = window.unwrap_or(list.bounds);
+        let text = pdf::stamp_text(st, space, &page, s);
+        pdf::draw_stamp(&mut list, clip, st, &text, unit_per_mm);
+    }
     Ok(crate::svg::export_list(&list, window).into_bytes())
 }
 
@@ -236,5 +276,125 @@ mod tests {
         let err = plot(&d, &model, &json!({"output": "svg", "center": false, "offset": [0, 0]})).unwrap_err();
         assert!(err.to_string().contains("not supported for SVG"));
         assert!(plot(&d, &model, &json!({"output": "svg", "center": true})).unwrap().starts_with(b"<svg"));
+    }
+
+    /// A cross-shaped drawing whose bounding box corners are never touched by its own strokes
+    /// (the horizontal and vertical bars both stop short of every corner), so a plot stamp
+    /// drawn in any sheet corner never overlaps the drawing's own geometry.
+    fn stamp_drawing() -> Drawing {
+        let mut d = Drawing::new_metric();
+        d.add(&Space::Model, Common::default(), EntityKind::Line(Line { a: Vec3::new(0.0, 50.0, 0.0), b: Vec3::new(80.0, 50.0, 0.0) })).unwrap();
+        d.add(&Space::Model, Common::default(), EntityKind::Line(Line { a: Vec3::new(40.0, 0.0, 0.0), b: Vec3::new(40.0, 100.0, 0.0) })).unwrap();
+        d
+    }
+
+    const STAMP: &str = r#"{"on": true, "drawingName": "Stamp.dwg", "layout": true, "corner": "topRight", "height": 8}"#;
+
+    /// Non-white pixels (any channel below 250) in the PNG's top-right `frac` corner fraction
+    /// (e.g. 0.2 scans the top-left 20% of width and height).
+    fn dark_pixels_in_top_right(png: &[u8], frac: f64) -> usize {
+        let img = image::load_from_memory(png).unwrap().to_rgba8();
+        let (w, h) = (img.width(), img.height());
+        let x0 = w - (f64::from(w) * frac).round().max(1.0) as u32;
+        let y1 = (f64::from(h) * frac).round().max(1.0) as u32;
+        img.enumerate_pixels().filter(|(x, y, _)| *x >= x0 && *y <= y1).filter(|(_, _, p)| p.0[..3].iter().any(|c| *c < 250)).count()
+    }
+
+    #[test]
+    fn png_plot_stamp_draws_in_its_requested_corner_only_when_on() {
+        let d = stamp_drawing();
+        let base = json!({"output": "png", "resolution": 150});
+        let off = plot(&d, &Space::Model, &base).unwrap();
+        assert_eq!(dark_pixels_in_top_right(&off, 0.18), 0, "no stamp: the top-right corner must stay white");
+
+        let mut on = base.clone();
+        on["plotStamp"] = serde_json::from_str(STAMP).unwrap();
+        let png = plot(&d, &Space::Model, &on).unwrap();
+        assert!(dark_pixels_in_top_right(&png, 0.18) > 20, "the stamp text must draw real dark pixels in the top-right corner");
+
+        // A layout at 1:1 gets the same treatment.
+        let layout = Space::Paper(d.layouts[0].name.clone());
+        let layout_off = plot(&d, &layout, &json!({"output": "png", "resolution": 150})).unwrap();
+        assert_eq!(dark_pixels_in_top_right(&layout_off, 0.18), 0);
+        let mut layout_on = json!({"output": "png", "resolution": 150});
+        layout_on["plotStamp"] = serde_json::from_str(STAMP).unwrap();
+        let layout_png = plot(&d, &layout, &layout_on).unwrap();
+        assert!(dark_pixels_in_top_right(&layout_png, 0.18) > 20, "a layout's PNG plot must carry the stamp too");
+    }
+
+    /// Parses the `points="..."` attribute of a `<polyline ...>` tag, returning every numbered
+    /// pair as `(x, y)` in SVG user units.
+    fn polyline_points(svg: &str) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for cap in svg.split("points=\"").skip(1) {
+            let Some(raw) = cap.split('"').next() else { continue };
+            for pair in raw.split_whitespace() {
+                let Some((x, y)) = pair.split_once(',') else { continue };
+                if let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>()) {
+                    out.push((x, y));
+                }
+            }
+        }
+        out
+    }
+
+    /// The SVG's own `viewBox` size (`vw`, `vh`), parsed back out of the markup [`export_list`]
+    /// wrote.
+    fn svg_viewbox(svg: &str) -> (f64, f64) {
+        let after = svg.split("viewBox=\"").nth(1).unwrap();
+        let raw = after.split('"').next().unwrap();
+        let mut it = raw.split_whitespace().skip(2);
+        (it.next().unwrap().parse().unwrap(), it.next().unwrap().parse().unwrap())
+    }
+
+    #[test]
+    fn svg_model_plot_stamp_draws_near_its_requested_corner_only_when_on() {
+        let d = stamp_drawing();
+        let small_stamp = r#"{"on": true, "drawingName": "S", "corner": "topRight", "height": 2}"#;
+        let off = String::from_utf8(plot(&d, &Space::Model, &json!({"output": "svg"})).unwrap()).unwrap();
+        let mut on_opts = json!({"output": "svg"});
+        on_opts["plotStamp"] = serde_json::from_str(small_stamp).unwrap();
+        let on = String::from_utf8(plot(&d, &Space::Model, &on_opts).unwrap()).unwrap();
+        assert!(on.len() > off.len(), "the stamp must add real markup, not just change a flag");
+
+        let (vw, vh) = svg_viewbox(&on);
+        // Top-right in world/SVG space: x near vw, y near 0 (SVG's own y axis, already flipped
+        // by `export_list`'s `ty`), clear of the drawing's own 40..60 square.
+        let extra: Vec<(f64, f64)> = polyline_points(&on).into_iter().filter(|p| !polyline_points(&off).contains(p)).collect();
+        assert!(!extra.is_empty(), "turning the stamp on must add new stroke points");
+        assert!(extra.iter().all(|(x, y)| *x > vw * 0.5 && *y < vh * 0.5), "the stamp's own strokes must sit in the top-right quadrant: {extra:?}");
+    }
+
+    #[test]
+    fn svg_layout_plot_stamp_draws_near_its_requested_corner_only_when_on() {
+        let d = stamp_drawing();
+        let layout = Space::Paper(d.layouts[0].name.clone());
+        let off = String::from_utf8(plot(&d, &layout, &json!({"output": "svg"})).unwrap()).unwrap();
+        let mut on_opts = json!({"output": "svg"});
+        on_opts["plotStamp"] = serde_json::from_str(STAMP).unwrap();
+        let on = String::from_utf8(plot(&d, &layout, &on_opts).unwrap()).unwrap();
+        assert!(on.len() > off.len());
+
+        let (vw, vh) = svg_viewbox(&on);
+        let extra: Vec<(f64, f64)> = polyline_points(&on).into_iter().filter(|p| !polyline_points(&off).contains(p)).collect();
+        assert!(!extra.is_empty());
+        assert!(extra.iter().all(|(x, y)| *x > vw * 0.5 && *y < vh * 0.5), "a layout's stamp must sit in the top-right quadrant too: {extra:?}");
+    }
+
+    #[test]
+    fn plot_stamp_height_and_corner_scale_the_same_way_across_pdf_png_and_svg() {
+        // A taller stamp must cover more of the sheet on every output format, not just PDF.
+        let d = stamp_drawing();
+        let small = r#"{"on": true, "drawingName": "S", "corner": "bottomLeft", "height": 2}"#;
+        let big = r#"{"on": true, "drawingName": "S", "corner": "bottomLeft", "height": 20}"#;
+        for output in ["pdf", "png", "svg"] {
+            let mut small_opts = json!({"output": output, "resolution": 150});
+            small_opts["plotStamp"] = serde_json::from_str(small).unwrap();
+            let mut big_opts = json!({"output": output, "resolution": 150});
+            big_opts["plotStamp"] = serde_json::from_str(big).unwrap();
+            let small_bytes = plot(&d, &Space::Model, &small_opts).unwrap();
+            let big_bytes = plot(&d, &Space::Model, &big_opts).unwrap();
+            assert_ne!(small_bytes, big_bytes, "{output}: a different stamp height must change the plotted bytes");
+        }
     }
 }
