@@ -1,6 +1,11 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint32:
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint33:
+> Phase 3 grew its 4th solid primitive — WEDGE, AutoCAD's own real taper geometry, same clean-room
+> DXF convention as Box3d/Cylinder3d/Sphere3d — and BOX now honours the session's current UCS when
+> it's axis-aligned (World or a 90°-rotation/axis-flip of it), cleanly refusing a genuinely tilted
+> UCS rather than faking rotated geometry `Box3d` can't represent. See `plan/STATUS.md`'s Sprint33
+> entry for full detail; previous change: moderate (Sprint32:
 > Phase 3's UCS now persists through real DXF and DWG save/reopen (the current UCS as
 > `$UCSNAME`/`$UCSORG`/`$UCSXDIR`/`$UCSYDIR` header variables, the named table through DXF's real
 > `UCS` symbol table, which already existed in the writer/reader and just needed engine-side
