@@ -1757,9 +1757,9 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         });
         ui.separator();
         // AutoCAD's PLOTSTAMP: a small line of identifying text (drawing name, layout, device,
-        // paper size, scale) drawn in a sheet corner; off by default. PDF only for now.
+        // paper size, scale) drawn in a sheet corner; off by default.
         ui.horizontal(|ui| {
-            ui.checkbox(&mut st.stamp.on, "Plot stamp on").on_hover_text("Draw a small line of identifying text in a sheet corner (PDF only)");
+            ui.checkbox(&mut st.stamp.on, "Plot stamp on").on_hover_text("Draw a small line of identifying text in a sheet corner");
         });
         if st.stamp.on {
             egui::Grid::new("plot_stamp_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {

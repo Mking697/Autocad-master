@@ -103,7 +103,8 @@ pub struct PdfOptions {
     pub plot_transparency: Option<bool>,
     /// The plot stamp (AutoCAD's PLOTSTAMP): small identifying text drawn in a sheet corner.
     /// `None` (the default, matching AutoCAD's "Plot stamp on" being off by default): nothing
-    /// is drawn. PDF only for now; PNG/SVG plots don't carry it yet.
+    /// is drawn. Drawn the same way on PDF, PNG and SVG plots ([`crate::plotter`] reuses
+    /// [`stamp_text`] and [`draw_stamp`] for the latter two, in their own native units).
     pub stamp: Option<PlotStamp>,
 }
 
@@ -197,7 +198,7 @@ impl PlotStamp {
 /// drawing/layout/device/paper/scale order. Empty when nothing is enabled. `device` is skipped
 /// when there is no device (`"None"`); `scale` shows `Fit` for a scale-to-fit plot, else the
 /// paper-units-per-drawing-unit ratio actually plotted (e.g. `1:50`).
-fn stamp_text(st: &PlotStamp, space: &Space, page: &PageSetup, plotted_scale: f64) -> String {
+pub(crate) fn stamp_text(st: &PlotStamp, space: &Space, page: &PageSetup, plotted_scale: f64) -> String {
     let mut parts = Vec::new();
     let name = st.drawing_name.trim();
     if !name.is_empty() {
@@ -235,24 +236,28 @@ fn scale_ratio_text(s: f64) -> String {
     if s >= 1.0 { format!("{}:1", round3(s)) } else { format!("1:{}", round3(1.0 / s)) }
 }
 
-/// Draw the plot stamp's text directly into `list`, in points, at a sheet corner inset from
-/// `clip_pt` (the printable area already in points): independent of model/paper scale, so it
-/// sits at the same physical spot whatever is plotted. Uses CADCraft's own single-stroke font
-/// (not an installed TrueType one), so it never depends on the optional fonts build input and
-/// never needs glyph outlines/embedding. A degenerate (empty or inverted) `clip_pt` still places
-/// something rather than panicking; `cadcraft_fonts::place` already clamps non-finite height.
-fn draw_stamp(list: &mut cadcraft_render::DisplayList, clip_pt: Bounds2, st: &PlotStamp, text: &str) {
+/// Draw the plot stamp's text directly into `list`, at a sheet corner inset from `clip` (the
+/// printable area, already in the caller's own output units): independent of model/paper
+/// scale, so it sits at the same physical spot whatever is plotted. `unit_per_mm` converts a
+/// physical millimetre (the margin and [`PlotStamp::height_mm`]) into `clip`'s own units: PDF
+/// passes points-per-mm ([`PT_PER_MM`]); [`crate::plotter`]'s PNG/SVG plots pass their own
+/// world- or paper-unit equivalent, so the same stamp lands at the same physical corner on every
+/// plotted format. Uses CADCraft's own single-stroke font (not an installed TrueType one), so it
+/// never depends on the optional fonts build input and never needs glyph outlines/embedding. A
+/// degenerate (empty or inverted) `clip`, or a non-finite `unit_per_mm`, still places something
+/// (or nothing) rather than panicking: `cadcraft_fonts::place` already clamps non-finite height.
+pub(crate) fn draw_stamp(list: &mut cadcraft_render::DisplayList, clip: Bounds2, st: &PlotStamp, text: &str, unit_per_mm: f64) {
     if text.is_empty() {
         return;
     }
-    let margin = PT_PER_MM; // 1 mm inset from the printable area's edge.
-    let height = (st.height_mm.max(0.1)) * PT_PER_MM;
+    let margin = unit_per_mm; // 1 mm inset from the printable area's edge, in the caller's units.
+    let height = (st.height_mm.max(0.1)) * unit_per_mm;
     use cadcraft_fonts::{Align, VAlign};
     let (h, v, insert) = match st.corner {
-        StampCorner::BottomLeft => (Align::Left, VAlign::Bottom, clip_pt.min + Vec2::new(margin, margin)),
-        StampCorner::BottomRight => (Align::Right, VAlign::Bottom, Vec2::new(clip_pt.max.x - margin, clip_pt.min.y + margin)),
-        StampCorner::TopLeft => (Align::Left, VAlign::Top, Vec2::new(clip_pt.min.x + margin, clip_pt.max.y - margin)),
-        StampCorner::TopRight => (Align::Right, VAlign::Top, clip_pt.max - Vec2::new(margin, margin)),
+        StampCorner::BottomLeft => (Align::Left, VAlign::Bottom, clip.min + Vec2::new(margin, margin)),
+        StampCorner::BottomRight => (Align::Right, VAlign::Bottom, Vec2::new(clip.max.x - margin, clip.min.y + margin)),
+        StampCorner::TopLeft => (Align::Left, VAlign::Top, Vec2::new(clip.min.x + margin, clip.max.y - margin)),
+        StampCorner::TopRight => (Align::Right, VAlign::Top, clip.max - Vec2::new(margin, margin)),
     };
     let params = cadcraft_fonts::TextParams { align_pt: Some(insert), h, v, ..cadcraft_fonts::TextParams::new(insert, height) };
     let (shaped, _) = cadcraft_fonts::place(&cadcraft_fonts::TextFont::Stroke, text, &params);
@@ -357,14 +362,19 @@ mod stamp_tests {
     #[test]
     fn draw_stamp_adds_no_primitives_for_empty_text_or_a_degenerate_clip() {
         let mut list = cadcraft_render::DisplayList::default();
-        draw_stamp(&mut list, Bounds2::new(Vec2::ZERO, Vec2::new(100.0, 100.0)), &PlotStamp::default(), "");
+        draw_stamp(&mut list, Bounds2::new(Vec2::ZERO, Vec2::new(100.0, 100.0)), &PlotStamp::default(), "", PT_PER_MM);
         assert!(list.prims.is_empty(), "nothing to draw must add nothing");
         // A zero-area clip rectangle (a degenerate sheet) must not panic.
         let st = PlotStamp { layout: true, ..PlotStamp::default() };
-        draw_stamp(&mut list, Bounds2::new(Vec2::ZERO, Vec2::ZERO), &st, "Model");
+        draw_stamp(&mut list, Bounds2::new(Vec2::ZERO, Vec2::ZERO), &st, "Model", PT_PER_MM);
         // An inverted rectangle (min > max, hostile/corrupted state) must not panic either.
         let mut list2 = cadcraft_render::DisplayList::default();
-        draw_stamp(&mut list2, Bounds2::new(Vec2::new(50.0, 50.0), Vec2::ZERO), &st, "Model");
+        draw_stamp(&mut list2, Bounds2::new(Vec2::new(50.0, 50.0), Vec2::ZERO), &st, "Model", PT_PER_MM);
+        // A non-finite `unit_per_mm` (hostile input from an inverted/degenerate plot scale in a
+        // PNG/SVG caller) must not panic either.
+        let mut list3 = cadcraft_render::DisplayList::default();
+        draw_stamp(&mut list3, Bounds2::new(Vec2::ZERO, Vec2::new(100.0, 100.0)), &st, "Model", f64::NAN);
+        draw_stamp(&mut list3, Bounds2::new(Vec2::ZERO, Vec2::new(100.0, 100.0)), &st, "Model", f64::INFINITY);
     }
 }
 
@@ -798,7 +808,7 @@ fn sheet(d: &Drawing, space: &Space, o: &PdfOptions, links_to: &[(Handle, String
     // subject to it: it's CADCraft's own mark, not drawing geometry).
     if let Some(st) = &o.stamp {
         let text = stamp_text(st, space, &page, map.s);
-        draw_stamp(&mut list, clip_pt, st, &text);
+        draw_stamp(&mut list, clip_pt, st, &text, PT_PER_MM);
     }
     // The layers drawn on, in order of first use.
     let mut layers: Vec<u32> = Vec::new();
