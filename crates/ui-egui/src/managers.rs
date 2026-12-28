@@ -1110,7 +1110,9 @@ struct PageChoices {
 
 impl PageChoices {
     fn new(ctx: &egui::Context, d: &cadcraft_doc::Drawing) -> Self {
-        PageChoices { devices: device_choices(ctx), styles: cadcraft_doc::plot_style_table_names(d) }
+        let mut devices = (*device_choices(ctx)).clone();
+        devices.extend((*system_printer_devices(ctx)).iter().cloned());
+        PageChoices { devices: std::sync::Arc::new(devices), styles: cadcraft_doc::plot_style_table_names(d) }
     }
 }
 
@@ -1126,6 +1128,23 @@ fn device_choices(ctx: &egui::Context) -> std::sync::Arc<Vec<cadcraft_doc::Plott
     }
     let list = std::sync::Arc::new(cadcraft_engine::cmd::plotters::devices());
     set_temp::<Cached>(ctx, "plot_devices", (now, list.clone()));
+    list
+}
+
+/// Installed OS printers, listed after the devices above (F14: real system-printer support
+/// without unsafe OS-spooler FFI, see `cadcraft_engine::cmd::plotters::system_devices`). Read
+/// again at most every 10 s: enumerating them shells out to the OS, heavier than reading a
+/// plotter file.
+fn system_printer_devices(ctx: &egui::Context) -> std::sync::Arc<Vec<cadcraft_doc::PlotterConfig>> {
+    type Cached = (f64, std::sync::Arc<Vec<cadcraft_doc::PlotterConfig>>);
+    let now = crate::now_ms();
+    if let Some((at, list)) = temp::<Cached>(ctx, "plot_system_printers")
+        && now - at < 10_000.0
+    {
+        return list;
+    }
+    let list = std::sync::Arc::new(cadcraft_engine::cmd::plotters::system_devices());
+    set_temp::<Cached>(ctx, "plot_system_printers", (now, list.clone()));
     list
 }
 
@@ -1590,7 +1609,7 @@ fn plot_params(st: &PlotState, preview_dpi: Option<f64>) -> Value {
     });
     if let Some(o) = p.as_object_mut() {
         let device = device_label(page) != "None";
-        let output = cadcraft_engine::cmd::plotters::find_device(&page.device).map_or("pdf", |d| d.output.as_str());
+        let output = cadcraft_engine::cmd::plotters::find_plot_device(&page.device).map_or("pdf", |d| d.output.as_str());
         match preview_dpi {
             // The page's own sheet, so a device's paper and printable area show as they plot.
             Some(dpi) => {
@@ -2288,6 +2307,26 @@ mod plot_dialog_tests {
         assert_eq!((p["device"].as_str(), p["paper"].as_str()), (Some("None"), Some(a3)));
         apply_page_change(&mut st.page, "plotStyleTable", &json!("None"));
         assert!(plot_params(&st, None).get("plotStyleTable").is_none());
+    }
+
+    #[test]
+    fn page_choices_appends_system_printers_after_file_devices_and_never_panics() {
+        let ctx = egui::Context::default();
+        let d = cadcraft_doc::Drawing::new_metric();
+        let choices = PageChoices::new(&ctx, &d);
+        let file_devices = cadcraft_engine::cmd::plotters::devices();
+        assert!(choices.devices.len() >= file_devices.len(), "built-in/user devices are always present");
+        assert_eq!(&choices.devices[..file_devices.len()], &file_devices[..], "file devices come first, unchanged");
+        // Whatever OS printers this machine has (possibly none) show up after them, resolvable
+        // by name the same way a saved device is.
+        for extra in &choices.devices[file_devices.len()..] {
+            assert_eq!(extra.output, cadcraft_doc::PlotOutput::Pdf, "plots PDF until the OS spooler is wired up");
+            let resolved = cadcraft_engine::cmd::plotters::find_plot_device(&extra.name);
+            assert!(resolved.is_some(), "a system printer resolves through find_plot_device");
+        }
+        // Calling it again (within the cache windows) must stay stable and not panic.
+        let choices2 = PageChoices::new(&ctx, &d);
+        assert_eq!(choices.devices.len(), choices2.devices.len());
     }
 
     #[test]
