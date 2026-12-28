@@ -39,6 +39,7 @@ pub(crate) use props::{current_color_value, set_current_color_value};
 mod qselect;
 mod selecttools;
 mod settings;
+mod solid3d;
 mod spline_opts;
 mod table;
 mod tolerance;
@@ -188,6 +189,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(annoscale::specs());
         v.extend(hatch::specs());
         v.extend(overkill::specs());
+        v.extend(solid3d::specs());
         v.extend(blocks::specs());
         v.extend(modify::specs());
         v.extend(draworder::specs());

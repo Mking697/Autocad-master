@@ -191,6 +191,12 @@ fn fold(s: &mut Session, hs: &[Handle], op: Op) -> Result<Value> {
 
 fn run_union(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
+    // Real AutoCAD's UNION works on regions and 3D solids alike by looking at the selection; a
+    // selection containing a Box3d/BoxUnion (CADCraft's only solid kinds so far) dispatches to
+    // the AABB-based solid path instead of this file's region-only merge.
+    if super::super::solid3d::any_box(s, &hs) {
+        return super::super::solid3d::run_box_union(s, &hs);
+    }
     fold(s, &hs, Op::Union)
 }
 
