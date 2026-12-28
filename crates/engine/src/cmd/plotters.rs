@@ -200,6 +200,276 @@ pub fn devices() -> Vec<PlotterConfig> {
     v
 }
 
+/// Description shown on a system-printer device (`system_devices`): plotting is not yet wired
+/// to the OS print spooler (the remaining disclosed-open F14 item), so these devices behave
+/// exactly like `CADCraft PDF` but keep the real printer's name so a user's choice persists.
+const SYSTEM_PRINTER_DESC: &str = "System printer (plots to PDF; not yet connected to the OS print spooler)";
+
+/// OS printer names, cached briefly: enumerating them shells out to the OS
+/// ([`system_printers::list`]), too slow to redo on every lookup (Page Setup/Plot dialogs call
+/// [`system_devices`] every frame). Not cached on wasm32: `Instant::now()` panics on that
+/// target, and the underlying lister already returns an empty list instantly there (no OS shell
+/// to avoid caching).
+#[cfg(not(target_arch = "wasm32"))]
+fn cached_printer_names() -> Vec<String> {
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    const TTL: Duration = Duration::from_secs(5);
+    let Ok(mut guard) = CACHE.lock() else { return system_printers::list() };
+    if let Some((at, names)) = guard.as_ref()
+        && at.elapsed() < TTL
+    {
+        return names.clone();
+    }
+    let names = system_printers::list();
+    *guard = Some((Instant::now(), names.clone()));
+    names
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cached_printer_names() -> Vec<String> {
+    system_printers::list()
+}
+
+/// The installed OS printers as selectable devices, built from `names` (pure; [`system_devices`]
+/// feeds it the real printer list). Each plots PDF with the standard papers, like `CADCraft
+/// PDF`, but keeps the printer's own name so Page Setup/Plot remember which real printer a user
+/// picked. Printers that collide (case-insensitively) with a built-in or user device's name are
+/// dropped, so the Plot dialog never shows two entries with the same name.
+fn system_devices_from(names: Vec<String>, existing: &[PlotterConfig]) -> Vec<PlotterConfig> {
+    names
+        .into_iter()
+        .filter(|n| !existing.iter().any(|d| d.name.eq_ignore_ascii_case(n)))
+        .map(|n| builtin(&n, PlotOutput::Pdf, SYSTEM_PRINTER_DESC))
+        .collect()
+}
+
+/// The installed OS printers as selectable devices (see [`system_devices_from`]). Not listed by
+/// PLOTTERMANAGER ([`devices`]/[`device_names`]): there is no saved file to edit or delete, only
+/// an OS printer to pick in Page Setup/Plot ([`find_plot_device`]).
+pub fn system_devices() -> Vec<PlotterConfig> {
+    system_devices_from(cached_printer_names(), &devices())
+}
+
+/// [`find_device`], with a fallback to an installed OS printer by name. Used by Page Setup/PLOT
+/// (`page_device`, `plot_options`) so picking a real printer there persists and plots; left out
+/// of PLOTTERMANAGER's own lookups (`get`/`set`/`delete`/...), which manage saved `.plotter.json`
+/// files, not OS printers.
+pub fn find_plot_device(name: &str) -> Option<PlotterConfig> {
+    find_device(name).or_else(|| system_devices().into_iter().find(|c| c.name.eq_ignore_ascii_case(name.trim())))
+}
+
+/// Read-only enumeration of OS-installed printers (F14: "system printer" support).
+///
+/// AutoCAD's Plot dialog lists the OS's installed printers next to its own virtual PDF/raster
+/// devices. Actually feeding plotted pages to the OS print spooler needs unsafe FFI (the Win32
+/// Print Spooler API on Windows, a CUPS/IPP client on macOS/Linux/BSD) that this workspace
+/// forbids (`#![forbid(unsafe_code)]`, `AGENTS.md`). What *is* safely boundable without unsafe
+/// code: shelling out to the platform's own read-only printer-listing command (it can only
+/// list, never print or change anything), so a user can pick a real printer's name in the Plot
+/// dialog and have that name persist in the page setup, same as any other device. Until the OS
+/// spooler is actually wired up, choosing one of these names still plots a PDF (like the
+/// built-in `CADCraft PDF` device) — see [`system_devices`].
+///
+/// Kept here (not in `cadcraft-io`, despite being OS/IO-adjacent): `cadcraft-io` is only a
+/// dev-dependency of this crate by design (its PDF/DXF writer is heavier than engine production
+/// code should pull in); [`PlotterStore::settings_folder`] already shells out to the OS
+/// directly for the same reason (`std::fs`/`std::env`, not `cadcraft-io`).
+mod system_printers {
+    use std::process::Command;
+
+    /// Most printer names returned (defensive cap against a hostile/misbehaving command).
+    const MAX_PRINTERS: usize = 256;
+    /// Longest printer name kept (characters).
+    const MAX_NAME_LEN: usize = 200;
+
+    /// The OS's installed printer names, best-effort: an empty list on any failure (no print
+    /// subsystem, the listing command is missing, this build target has no process support),
+    /// never an error. Trimmed, de-duplicated (case-insensitive), sorted, capped at
+    /// [`MAX_PRINTERS`].
+    pub(super) fn list() -> Vec<String> {
+        imp::list()
+    }
+
+    /// A name trimmed, without control characters, at most [`MAX_NAME_LEN`] characters, or
+    /// `None` once empty.
+    fn clean(s: &str) -> Option<String> {
+        let s: String = s.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME_LEN).collect();
+        let s = s.trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// Clean, de-duplicate (case-insensitive), sort and cap a raw name list.
+    fn finalize(names: Vec<String>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in names {
+            let Some(n) = clean(&raw) else { continue };
+            if out.len() >= MAX_PRINTERS {
+                break;
+            }
+            if !out.iter().any(|o: &String| o.eq_ignore_ascii_case(&n)) {
+                out.push(n);
+            }
+        }
+        out.sort_by_key(|s| s.to_lowercase());
+        out
+    }
+
+    /// Run `cmd args...` and return its stdout as text, or `None` if it couldn't be spawned,
+    /// didn't exit successfully, or printed anything that isn't UTF-8.
+    fn run(cmd: &str, args: &[&str]) -> Option<String> {
+        let output = Command::new(cmd).args(args).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()
+    }
+
+    #[cfg(target_os = "windows")]
+    mod imp {
+        use super::{clean, finalize, run};
+
+        /// `Get-Printer` (PowerShell's PrintManagement module, present since Windows
+        /// 8/Server 2012), falling back to the older `wmic` if PowerShell or that module is
+        /// unavailable.
+        pub(super) fn list() -> Vec<String> {
+            if let Some(text) = run("powershell", &["-NoProfile", "-NonInteractive", "-Command", "(Get-Printer -ErrorAction Stop).Name"]) {
+                let names = finalize(text.lines().map(str::to_string).collect());
+                if !names.is_empty() {
+                    return names;
+                }
+            }
+            if let Some(text) = run("wmic", &["printer", "get", "name"]) {
+                // First non-empty line is the `Name` header.
+                let mut saw_header = false;
+                let names: Vec<String> = text
+                    .lines()
+                    .filter_map(|l| {
+                        let c = clean(l)?;
+                        if !saw_header {
+                            saw_header = true;
+                            return None;
+                        }
+                        Some(c)
+                    })
+                    .collect();
+                return finalize(names);
+            }
+            Vec::new()
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "windows")))]
+    mod imp {
+        use super::{finalize, run};
+
+        /// `lpstat -p` (CUPS), present on macOS and most Linux/BSD desktops. Lines look like
+        /// `printer Office_LaserJet is idle. enabled since ...`.
+        pub(super) fn list() -> Vec<String> {
+            let Some(text) = run("lpstat", &["-p"]) else { return Vec::new() };
+            let names: Vec<String> =
+                text.lines().filter_map(|l| l.strip_prefix("printer ")).filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect();
+            finalize(names)
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", unix)))]
+    mod imp {
+        /// No printer-listing command on this target (e.g. the wasm32 web build): never shell
+        /// out, just report no system printers.
+        pub(super) fn list() -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn clean_trims_and_drops_control_characters() {
+            assert_eq!(clean("  Office Printer \t"), Some("Office Printer".to_string()));
+            assert_eq!(clean("Bad\u{0}Name\u{1}"), Some("BadName".to_string()));
+            assert_eq!(clean(""), None);
+            assert_eq!(clean("   "), None);
+            let long = "x".repeat(10_000);
+            assert_eq!(clean(&long).map(|s| s.len()), Some(MAX_NAME_LEN));
+        }
+
+        #[test]
+        fn finalize_dedupes_case_insensitively_sorts_and_caps() {
+            let names = vec!["HP LaserJet".to_string(), "hp laserjet".to_string(), "Canon".to_string(), "".to_string(), "  ".to_string()];
+            let out = finalize(names);
+            assert_eq!(out, vec!["Canon".to_string(), "HP LaserJet".to_string()]);
+
+            let many: Vec<String> = (0..1000).map(|i| format!("Printer {i}")).collect();
+            assert_eq!(finalize(many).len(), MAX_PRINTERS);
+        }
+
+        #[test]
+        fn finalize_never_panics_on_hostile_names() {
+            let hostile = vec!["\u{0}\u{1}\u{2}".to_string(), "x".repeat(1_000_000), String::new(), "normal".to_string()];
+            let out = finalize(hostile);
+            assert!(out.iter().all(|n| !n.is_empty() && n.len() <= MAX_NAME_LEN));
+        }
+
+        /// Windows-only parsing path for the `wmic` fallback: the first non-empty line is the
+        /// `Name` header and must be dropped, not treated as a printer.
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn wmic_header_line_is_dropped() {
+            // Mirrors `imp::list`'s wmic-branch parsing without spawning a process.
+            let text = ["Name                     ", "", "Microsoft Print to PDF   ", "Office LaserJet          ", "", ""].join("\n");
+            let text = text.as_str();
+            let mut saw_header = false;
+            let names: Vec<String> = text
+                .lines()
+                .filter_map(|l| {
+                    let c = clean(l)?;
+                    if !saw_header {
+                        saw_header = true;
+                        return None;
+                    }
+                    Some(c)
+                })
+                .collect();
+            assert_eq!(finalize(names), vec!["Microsoft Print to PDF".to_string(), "Office LaserJet".to_string()]);
+        }
+
+        /// `lpstat -p`'s line format.
+        #[cfg(unix)]
+        #[test]
+        fn lpstat_lines_are_parsed() {
+            let text = "printer Office_LaserJet is idle.  enabled since Mon 01 Jan 2024\nprinter HP_Color is now printing.\nnonsense line\n";
+            let names: Vec<String> =
+                text.lines().filter_map(|l| l.strip_prefix("printer ")).filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect();
+            assert_eq!(finalize(names), vec!["HP_Color".to_string(), "Office_LaserJet".to_string()]);
+        }
+
+        /// Never panics, and whatever it returns is already sanitized: non-empty, trimmed,
+        /// bounded length and count. A machine with zero printers (common on CI/dev VMs) is a
+        /// valid result.
+        #[test]
+        fn list_never_panics_and_is_sanitized() {
+            let names = list();
+            assert!(names.len() <= MAX_PRINTERS);
+            for n in &names {
+                assert_eq!(n.trim(), n.as_str(), "already trimmed");
+                assert!(!n.is_empty());
+                assert!(n.len() <= MAX_NAME_LEN);
+                assert!(!n.chars().any(|c| c.is_control()));
+            }
+            // Sorted case-insensitively and de-duplicated.
+            let mut sorted = names.clone();
+            sorted.sort_by_key(|s| s.to_lowercase());
+            assert_eq!(names, sorted);
+            for w in names.windows(2) {
+                assert!(!w[0].eq_ignore_ascii_case(&w[1]), "duplicate printer name");
+            }
+        }
+    }
+}
+
 /// Device names, built-in ones first.
 pub fn device_names() -> Vec<String> {
     devices().into_iter().map(|c| c.name).collect()
@@ -252,8 +522,8 @@ pub fn page_device(cmd: &str, p: &Value, page: &mut PageSetup) -> Result<bool> {
             page.device = NO_DEVICE.into();
             return Ok(false);
         }
-        Some(n) => Some(find_device(n).ok_or_else(|| unknown_device(cmd, n))?),
-        None => find_device(&page.device),
+        Some(n) => Some(find_plot_device(n).ok_or_else(|| unknown_device(cmd, n))?),
+        None => find_plot_device(&page.device),
     };
     let Some(dev) = dev else { return Ok(false) };
     let switched = !page.device.eq_ignore_ascii_case(&dev.name);
@@ -301,8 +571,8 @@ pub(crate) fn plot_options(s: &Session, p: &Value, cmd: &str) -> Result<Value> {
     };
     let dev = match given {
         Some(n) if n.is_empty() || n.eq_ignore_ascii_case(NO_DEVICE) => None,
-        Some(n) => Some(find_device(n).ok_or_else(|| unknown_device(cmd, n))?),
-        None => layout.as_ref().and_then(|pg| find_device(&pg.device)),
+        Some(n) => Some(find_plot_device(n).ok_or_else(|| unknown_device(cmd, n))?),
+        None => layout.as_ref().and_then(|pg| find_plot_device(&pg.device)),
     };
     let mut out = if p.is_object() { p.clone() } else { json!({}) };
     let (Some(dev), Some(o)) = (dev, out.as_object_mut()) else { return Ok(out) };
@@ -755,5 +1025,64 @@ impl Interactive for PlotterManagerM {
                 Ok(Step::Done)
             }
         }
+    }
+}
+
+// ---------- system printers (F14) ----------
+//
+// `cached_printer_names`/`system_printers::list` shell out to the real OS and so can't be made
+// deterministic here; `system_devices_from` is the pure part (name list -> selectable devices)
+// and is what these tests exercise directly, with `system_devices`/`find_plot_device` checked
+// against the real built-in/user devices (no OS dependency needed for those assertions either).
+
+#[cfg(test)]
+mod system_printer_tests {
+    use super::*;
+
+    #[test]
+    fn system_devices_from_builds_pdf_devices_named_after_the_printer() {
+        let existing = builtins();
+        let devs = system_devices_from(vec!["Office LaserJet".into(), "Home Inkjet".into()], &existing);
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].name, "Office LaserJet");
+        assert_eq!(devs[0].output, PlotOutput::Pdf);
+        assert_eq!(devs[0].description, SYSTEM_PRINTER_DESC);
+        assert!(!devs[0].papers.is_empty(), "same standard papers as a built-in device");
+        assert_eq!(devs[1].name, "Home Inkjet");
+    }
+
+    #[test]
+    fn system_devices_from_drops_names_colliding_with_an_existing_device() {
+        let existing = builtins();
+        // Same name as a built-in, case-insensitively, plus a genuinely new one.
+        let devs = system_devices_from(vec!["cadcraft pdf".into(), "Office LaserJet".into()], &existing);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "Office LaserJet");
+    }
+
+    #[test]
+    fn system_devices_from_is_never_called_with_panicking_hostile_input() {
+        // Empty/blank names, a very long name: `system_devices_from` itself never filters or
+        // sanitizes (that's `system_printers::finalize`'s job) but must still not
+        // panic if it ever saw one, since `builtin()`/`PlotterConfig` accept any `&str` name.
+        let existing = builtins();
+        let hostile = vec![String::new(), "  ".into(), "x".repeat(10_000)];
+        let devs = system_devices_from(hostile, &existing);
+        assert_eq!(devs.len(), 3);
+    }
+
+    #[test]
+    fn find_plot_device_resolves_a_system_printer_name_but_find_device_does_not() {
+        // We can't make a specific printer exist on the test machine, but `find_plot_device`
+        // must still fall through to `system_devices()` and find whatever's really installed,
+        // without ever panicking when there is none.
+        let printers = system_printers::list();
+        if let Some(name) = printers.first() {
+            assert!(find_device(name).is_none() || is_builtin(name), "a real printer isn't a saved `.plotter.json`");
+            let found = find_plot_device(name).unwrap_or_else(|| panic!("`{name}` was just enumerated as a system printer"));
+            assert!(found.name.eq_ignore_ascii_case(name));
+        }
+        assert!(find_plot_device("this printer certainly does not exist, 12345").is_none());
+        assert!(find_plot_device("CADCraft PDF").is_some(), "built-in devices still resolve");
     }
 }
