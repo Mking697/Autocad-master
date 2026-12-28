@@ -125,6 +125,12 @@ fn run_ucs(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------------- BOX ----------------
 
+/// Transform a point given in the current UCS's local coordinate frame into WCS:
+/// `origin + x_axis*local.x + y_axis*local.y + z_axis*local.z`.
+fn ucs_to_wcs_point(u: &Ucs, local: Vec3) -> Vec3 {
+    u.origin + u.x_axis * local.x + u.y_axis * local.y + u.z_axis() * local.z
+}
+
 fn run_box(s: &mut Session, p: &Value) -> Result<Value> {
     let corner = vec3_param(p, "corner").ok_or_else(|| bad("box", "`corner` ([x, y, z]) is required"))?;
     let size = if let Some(size) = vec3_param(p, "size") {
@@ -133,6 +139,34 @@ fn run_box(s: &mut Session, p: &Value) -> Result<Value> {
         Vec3::new(c2.x - corner.x, c2.y - corner.y, c2.z - corner.z)
     } else {
         return Err(bad("box", "`size` ([dx, dy, dz]) or `corner2` ([x, y, z]) is required"));
+    };
+    // `corner`/`size` are given in the session's current UCS, matching real AutoCAD's own BOX
+    // behaviour (picks/coordinates relative to the active UCS). When the current UCS is World,
+    // or any 90-degree-rotation/axis-flip of World, transforming local coordinates into WCS still
+    // yields a perfectly valid axis-aligned box — just potentially re-oriented/relocated — so this
+    // case is honoured exactly. A genuinely non-axis-aligned (tilted) UCS cannot be represented by
+    // `Box3d` (axis-aligned only) without a new, rotated entity kind that is out of this slice's
+    // scope; such a UCS is refused with a clear error rather than silently producing a wrong WCS
+    // box or silently ignoring the UCS.
+    let ucs = s.state()?.ucs.current.clone();
+    let (corner, size) = if ucs == Ucs::WORLD {
+        (corner, size)
+    } else if ucs.is_axis_aligned() {
+        // Transform both the near corner and the opposite corner (corner + size) through the
+        // UCS, then re-derive size from the two transformed WCS points. This handles the sign
+        // flips introduced by a flipped/rotated axis correctly: the transform is affine, so the
+        // opposite corner maps to the true opposite corner in WCS too.
+        let far = Vec3::new(corner.x + size.x, corner.y + size.y, corner.z + size.z);
+        let wcs_corner = ucs_to_wcs_point(&ucs, corner);
+        let wcs_far = ucs_to_wcs_point(&ucs, far);
+        (wcs_corner, wcs_far - wcs_corner)
+    } else {
+        return Err(bad(
+            "box",
+            "the current UCS is not WCS-axis-aligned (not World and not a 90-degree rotation/axis-flip of it); \
+             `box` cannot yet create a UCS-tilted solid — Box3d only represents axis-aligned boxes. \
+             Reset to World (or an axis-aligned UCS) before using `box`, or give coordinates already in WCS.",
+        ));
     };
     // `size` may be given as an opposite corner in any direction; re-anchor to the true minimum
     // corner with positive extents so `Box3d`'s own axis-aligned invariant always holds.

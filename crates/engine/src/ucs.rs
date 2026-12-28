@@ -54,6 +54,25 @@ impl Ucs {
             && self.x_axis.normalized().dot(self.y_axis.normalized()).abs() < 1e-6
     }
 
+    /// True when this UCS's X/Y/Z axes are each a signed unit vector along world X, Y or Z —
+    /// i.e. the UCS is `Ucs::WORLD` itself or a 90°-rotation (and/or axis-flip) of it. For such
+    /// a UCS, transforming a point from local UCS coordinates into WCS never introduces a tilt:
+    /// an axis-aligned box in local coordinates maps to an axis-aligned box in WCS too, so
+    /// `cmd::solid3d::run_box` can honour the UCS without needing a rotated entity kind. A
+    /// general (non-axis-aligned) UCS fails this check and `run_box` refuses cleanly instead.
+    pub fn is_axis_aligned(&self) -> bool {
+        let is_unit_axis = |v: Vec3| -> bool {
+            v.is_finite() && (v.len() - 1.0).abs() < 1e-6 && {
+                let near_unit = |a: f64| (a.abs() - 1.0).abs() < 1e-6;
+                let near_zero = |a: f64| a.abs() < 1e-6;
+                (near_unit(v.x) && near_zero(v.y) && near_zero(v.z))
+                    || (near_zero(v.x) && near_unit(v.y) && near_zero(v.z))
+                    || (near_zero(v.x) && near_zero(v.y) && near_unit(v.z))
+            }
+        };
+        self.is_valid() && is_unit_axis(self.x_axis) && is_unit_axis(self.y_axis) && is_unit_axis(self.z_axis())
+    }
+
     /// A right-handed UCS from an origin and the desired X axis direction, keeping Z as close
     /// to world-up as the X axis allows (same convention AutoCAD's 3-point UCS option uses when
     /// only two independent directions are given). Returns `None` for a degenerate axis.

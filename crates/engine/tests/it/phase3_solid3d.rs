@@ -5,6 +5,7 @@
 use cadcraft_engine::Session;
 use cadcraft_engine::doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Sphere3d};
 use cadcraft_engine::ucs::Ucs;
+use cadcraft_geom::Vec3;
 use serde_json::json;
 
 fn box3d(s: &Session) -> Option<(String, Box3d)> {
@@ -104,6 +105,116 @@ fn box_dxf_round_trips_through_save_and_reopen() {
         .expect("a Box3d after reopen");
     assert_eq!((b.corner.x, b.corner.y, b.corner.z), (1.5, -2.5, 0.25));
     assert_eq!((b.size.x, b.size.y, b.size.z), (3.0, 4.0, 5.0));
+}
+
+// ---------------- BOX under a non-World UCS ----------------
+
+#[test]
+fn box_under_world_ucs_is_unchanged_from_before() {
+    // Non-regression: with no `ucs` command ever run, behaviour is byte-for-byte the pre-UCS-
+    // aware code path (World UCS, identity transform).
+    let mut s = Session::new();
+    let r = s.execute("box", &json!({ "corner": [1, 2, 3], "size": [4, 5, 6] })).unwrap();
+    let (h, b) = box3d(&s).expect("a Box3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((b.corner.x, b.corner.y, b.corner.z), (1.0, 2.0, 3.0));
+    assert_eq!((b.size.x, b.size.y, b.size.z), (4.0, 5.0, 6.0));
+}
+
+#[test]
+fn box_under_90_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // UCS rotated 90 degrees about Z: local +X -> world +Y, local +Y -> world -X. Constructed
+    // directly (not through the `ucs` command's `from_origin_x`, whose own Y-axis convention for
+    // a 2-argument UCS is unrelated to this test's point) so the expected geometry is exact.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(10.0, 0.0, 0.0), x_axis: Vec3::new(0.0, 1.0, 0.0), y_axis: Vec3::new(-1.0, 0.0, 0.0) };
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [2, 3, 1] })).unwrap();
+    let (_, b) = box3d(&s).expect("a Box3d entity");
+    assert_eq!((b.corner.x, b.corner.y, b.corner.z), (7.0, 0.0, 0.0));
+    assert_eq!((b.size.x, b.size.y, b.size.z), (3.0, 2.0, 1.0));
+}
+
+#[test]
+fn box_under_180_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // 180 degrees about Z: local +X -> world -X, local +Y -> world -Y.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(5.0, 5.0, 0.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, -1.0, 0.0) };
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [2, 4, 1] })).unwrap();
+    let (_, b) = box3d(&s).expect("a Box3d entity");
+    assert_eq!((b.corner.x, b.corner.y, b.corner.z), (3.0, 1.0, 0.0));
+    assert_eq!((b.size.x, b.size.y, b.size.z), (2.0, 4.0, 1.0));
+}
+
+#[test]
+fn box_under_270_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // 270 degrees about Z (i.e. -90): local +X -> world -Y, local +Y -> world +X.
+    s.state_mut().unwrap().ucs.current = Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.0, -1.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) };
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [2, 3, 1] })).unwrap();
+    let (_, b) = box3d(&s).expect("a Box3d entity");
+    assert_eq!((b.corner.x, b.corner.y, b.corner.z), (0.0, -2.0, 0.0));
+    assert_eq!((b.size.x, b.size.y, b.size.z), (3.0, 2.0, 1.0));
+}
+
+#[test]
+fn box_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // X flipped relative to World, Y unchanged (so the frame's handedness flips too, and with it
+    // the Z axis — `is_axis_aligned` doesn't care about handedness, only that every axis is a
+    // signed unit vector along a world axis).
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    assert!(s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [3, 2, 1] })).unwrap();
+    let (_, b) = box3d(&s).expect("a Box3d entity");
+    assert_eq!((b.corner.x, b.corner.y, b.corner.z), (-2.0, 1.0, 0.0));
+    assert_eq!((b.size.x, b.size.y, b.size.z), (3.0, 2.0, 1.0));
+}
+
+#[test]
+fn box_under_non_axis_aligned_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    // A genuine 45-degree UCS: neither axis is a signed unit vector along a world axis.
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
+    let err = s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
+    assert!(box3d(&s).is_none(), "no box should have been created under a tilted UCS");
+}
+
+#[test]
+fn box_under_arbitrary_from_origin_x_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [2, -3, 1], "xAxis": [1, 2, 3] })).unwrap();
+    assert!(s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).is_err());
+    assert!(box3d(&s).is_none());
+}
+
+#[test]
+fn box_never_panics_under_hostile_or_degenerate_ucs_state() {
+    // Hand-corrupt the current UCS directly (bypassing `ucs`'s own validation) to simulate a
+    // somehow-corrupted session state, and make sure `box` never panics regardless.
+    for u in [
+        Ucs { origin: Vec3::new(f64::NAN, 0.0, 0.0), x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(f64::INFINITY, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::ZERO, y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.5, 0.5, 0.5), y_axis: Vec3::new(-0.5, 0.5, 0.5) },
+    ] {
+        let mut s = Session::new();
+        s.state_mut().unwrap().ucs.current = u;
+        // Must either refuse cleanly or succeed — never panic. `Session::execute`'s own
+        // `catch_unwind` would turn an escaped panic into an error anyway, so additionally check
+        // that any created box, if one slipped through, is still a valid, finite Box3d.
+        let r = s.execute("box", &json!({ "corner": [1, 2, 3], "size": [4, 5, 6] }));
+        if r.is_err() {
+            assert!(box3d(&s).is_none());
+        } else if let Some((_, b)) = box3d(&s) {
+            assert!(b.is_valid());
+        }
+    }
 }
 
 // ---------------- CYLINDER ----------------
