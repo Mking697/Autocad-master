@@ -205,27 +205,47 @@ mod native {
     /// otherwise-eligible records were left out past that cap, so the caller can tell the user
     /// instead of the save silently losing them later (#528/FF1).
     fn capture_native(doc: &acadrust::CadDocument) -> (super::NativePayloads, usize) {
-        use acadrust::entities::EntityType;
+        use acadrust::entities::{EntityType, ExtendedEntityData};
         use acadrust::objects::ObjectType;
         let mut out = super::NativePayloads::new();
         let mut truncated = 0usize;
         for e in doc.entities() {
-            if let EntityType::Unknown(u) = e
-                && let Some(data) = u.raw_dwg_data.as_ref()
-                && let Some(version) = u.dwg_source_version.and_then(version_code)
-            {
+            let found = match e {
+                EntityType::Unknown(u) => u
+                    .raw_dwg_data
+                    .as_ref()
+                    .zip(u.dwg_source_version.and_then(version_code))
+                    .map(|(data, version)| (u.dwg_type_code, u.dwg_handle_bits, version, data)),
+                // `LAYOUTPRINTCONFIG` and `Format` (`mcsDbObjectFormat`) aren't `Unknown` records —
+                // `acadrust` models them, but its own DXF writer emits only a handful of fixed
+                // fields for them (a flag byte, or nothing at all) and leaves the rest of their
+                // real content out, same as `Unknown`'s own doc comment describes for its own
+                // `raw_dwg_data`. Without capturing these the same way, every DWG→DXF→DWG round
+                // trip through CADCraft's bridge silently empties them out, with no note and no
+                // error (#528/FF1).
+                EntityType::Extended(ext) => match &ext.data {
+                    ExtendedEntityData::LayoutPrintConfig(d) => d
+                        .raw_dwg_data
+                        .as_ref()
+                        .zip(d.raw_dwg_version.and_then(version_code))
+                        .map(|(data, version)| (0i16, d.raw_dwg_handle_bits, version, data)),
+                    ExtendedEntityData::Format(d) => d
+                        .raw_dwg_data
+                        .as_ref()
+                        .zip(d.raw_dwg_version.and_then(version_code))
+                        .map(|(data, version)| (0i16, d.raw_dwg_handle_bits, version, data)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((type_code, handle_bits, version, data)) = found {
                 if out.len() >= super::MAX_NATIVE {
                     truncated += 1;
                     continue;
                 }
                 out.insert(
-                    u.common.handle.value(),
-                    super::NativePayload {
-                        type_code: u.dwg_type_code,
-                        handle_bits: u.dwg_handle_bits,
-                        version: version.to_string(),
-                        data: data.clone(),
-                    },
+                    e.common().handle.value(),
+                    super::NativePayload { type_code, handle_bits, version: version.to_string(), data: data.clone() },
                 );
             }
         }
@@ -271,19 +291,39 @@ mod native {
     /// `acadrust`'s writer already rejects a version mismatch on its own raw data the same way,
     /// so this never hands it bytes it could misread as another version's record.
     fn apply_native(doc: &mut acadrust::CadDocument, native: &super::NativePayloads) {
-        use acadrust::entities::EntityType;
+        use acadrust::entities::{EntityType, ExtendedEntityData};
         use acadrust::objects::ObjectType;
         let Some(target) = version_code(doc.version) else { return };
         for e in doc.entities_mut() {
-            if let EntityType::Unknown(u) = e
-                && let Some(p) = native.get(&u.common.handle.value())
-                && p.version == target
-                && let Some(version) = parse_version(&p.version)
-            {
-                u.raw_dwg_data = Some(p.data.clone());
-                u.dwg_handle_bits = p.handle_bits;
-                u.dwg_type_code = p.type_code;
-                u.dwg_source_version = Some(version);
+            let handle = e.common().handle.value();
+            let Some(p) = native.get(&handle) else { continue };
+            if p.version != target {
+                continue;
+            }
+            let Some(version) = parse_version(&p.version) else { continue };
+            match e {
+                EntityType::Unknown(u) => {
+                    u.raw_dwg_data = Some(p.data.clone());
+                    u.dwg_handle_bits = p.handle_bits;
+                    u.dwg_type_code = p.type_code;
+                    u.dwg_source_version = Some(version);
+                }
+                // See [`capture_native`]'s doc comment: these two carry the same kind of
+                // preservable raw bytes `Unknown` does, outside its own variant (#528/FF1).
+                EntityType::Extended(ext) => match &mut ext.data {
+                    ExtendedEntityData::LayoutPrintConfig(d) => {
+                        d.raw_dwg_data = Some(p.data.clone());
+                        d.raw_dwg_handle_bits = p.handle_bits;
+                        d.raw_dwg_version = Some(version);
+                    }
+                    ExtendedEntityData::Format(d) => {
+                        d.raw_dwg_data = Some(p.data.clone());
+                        d.raw_dwg_handle_bits = p.handle_bits;
+                        d.raw_dwg_version = Some(version);
+                    }
+                    _ => {}
+                },
+                _ => {}
             }
         }
         for o in doc.objects.values_mut() {
@@ -316,14 +356,20 @@ mod native {
     /// `acadrust`'s own writer rejects the whole save on whichever one it happens to reach first
     /// (#528/FF1). Each entry is that payload's own DWG version code (e.g. `"AC1018"`).
     fn version_locked_native(doc: &acadrust::CadDocument, native: &super::NativePayloads) -> Vec<String> {
-        use acadrust::entities::EntityType;
+        use acadrust::entities::{EntityType, ExtendedEntityData};
         use acadrust::objects::ObjectType;
         let mut out = Vec::new();
         for e in doc.entities() {
-            if let EntityType::Unknown(u) = e
-                && u.raw_dwg_data.is_none()
-                && let Some(p) = native.get(&u.common.handle.value())
-            {
+            let raw_is_none = match e {
+                EntityType::Unknown(u) => u.raw_dwg_data.is_none(),
+                EntityType::Extended(ext) => match &ext.data {
+                    ExtendedEntityData::LayoutPrintConfig(d) => d.raw_dwg_data.is_none(),
+                    ExtendedEntityData::Format(d) => d.raw_dwg_data.is_none(),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if raw_is_none && let Some(p) = native.get(&e.common().handle.value()) {
                 out.push(p.version.clone());
             }
         }
@@ -858,7 +904,7 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use acadrust::entities::{EntityType, UnknownEntity};
+        use acadrust::entities::{EntityCommon, EntityType, ExtendedEntity, ExtendedEntityData, FormatData, LayoutPrintConfigData, UnknownEntity};
 
         /// #528/FF1 limitation 2: a document with more unmodelled records carrying preservable
         /// raw bytes than [`super::super::MAX_NATIVE`] has the excess silently dropped instead of
@@ -983,6 +1029,185 @@ mod native {
             assert_eq!(locked, vec!["not a version".to_string()], "only the real, unmatched handle is reported");
             let err = version_locked_native_error(&locked, "AC1032");
             assert!(err.contains("not a version"), "{err}");
+        }
+
+        /// A minimal `ExtendedEntity` wrapping `data`, with `handle` set so it lands in the
+        /// document at a known handle instead of an auto-allocated one.
+        fn extended_entity(handle: u64, data: ExtendedEntityData) -> EntityType {
+            let mut common = EntityCommon::new();
+            common.handle = acadrust::Handle::new(handle);
+            EntityType::Extended(Box::new(ExtendedEntity { common, data }))
+        }
+
+        /// #528/FF1 remainder: `LAYOUTPRINTCONFIG` and `Format` (`mcsDbObjectFormat`) objects
+        /// aren't `EntityType::Unknown` — `acadrust` models them — but its own DXF writer only
+        /// emits a `flag` byte for the first and nothing at all for the second (see
+        /// `capture_native`'s doc comment), so every DWG→DXF→DWG round trip through CADCraft's
+        /// bridge silently emptied out their real content until now, with no note and no error.
+        /// [`capture_native`] must capture both the same way it already does `Unknown`.
+        #[test]
+        fn extended_entity_native_bytes_are_captured_not_dropped() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032;
+            let layout = LayoutPrintConfigData {
+                flag: 3,
+                raw_dwg_data: Some(vec![9, 8, 7, 6, 5]),
+                raw_dwg_handle_bits: 11,
+                raw_dwg_version: Some(doc.version),
+                ..LayoutPrintConfigData::default()
+            };
+            let format =
+                FormatData { raw_dwg_data: Some(vec![1, 2, 3]), raw_dwg_handle_bits: 0, raw_dwg_version: Some(doc.version), raw_dxf_codes: None };
+            doc.add_entity(extended_entity(10, ExtendedEntityData::LayoutPrintConfig(layout))).expect("add_entity");
+            doc.add_entity(extended_entity(11, ExtendedEntityData::Format(format))).expect("add_entity");
+            // A third Extended variant with no preservable bytes (e.g. a camera) must not be
+            // captured at all — only the two that actually carry `raw_dwg_data`.
+            doc.add_entity(extended_entity(12, ExtendedEntityData::Camera { view_handle: acadrust::Handle::NULL })).expect("add_entity");
+
+            let (native, truncated) = capture_native(&doc);
+            assert_eq!(truncated, 0);
+            assert_eq!(native.len(), 2, "exactly LayoutPrintConfig and Format, not the Camera: {native:?}");
+            assert_eq!(native.get(&10).map(|p| p.data.clone()), Some(vec![9, 8, 7, 6, 5]));
+            assert_eq!(native.get(&11).map(|p| p.data.clone()), Some(vec![1, 2, 3]));
+        }
+
+        /// Byte round-trip proof: bytes [`capture_native`] captured from a "source" document
+        /// reattach, unchanged, onto a "target" document whose matching entities have lost them
+        /// (standing in for the DXF text bridge, which can't carry binary data at all) —
+        /// [`apply_native`] must restore `LayoutPrintConfig`/`Format` the same way it already
+        /// does `Unknown` (#528/FF1).
+        #[test]
+        fn extended_entity_native_bytes_round_trip_through_apply() {
+            let mut source = acadrust::CadDocument::new();
+            source.version = acadrust::DxfVersion::AC1032;
+            let layout = LayoutPrintConfigData {
+                flag: 3,
+                raw_dwg_data: Some(vec![9, 8, 7, 6, 5]),
+                raw_dwg_handle_bits: 11,
+                raw_dwg_version: Some(source.version),
+                ..LayoutPrintConfigData::default()
+            };
+            let format =
+                FormatData { raw_dwg_data: Some(vec![1, 2, 3]), raw_dwg_handle_bits: 0, raw_dwg_version: Some(source.version), raw_dxf_codes: None };
+            source.add_entity(extended_entity(10, ExtendedEntityData::LayoutPrintConfig(layout))).expect("add_entity");
+            source.add_entity(extended_entity(11, ExtendedEntityData::Format(format))).expect("add_entity");
+            let (native, truncated) = capture_native(&source);
+            assert_eq!(truncated, 0);
+
+            // Same handles, same version, but the raw bytes are gone — exactly what the DXF
+            // text bridge leaves behind (just `flag`/nothing) after a round trip.
+            let mut target = acadrust::CadDocument::new();
+            target.version = acadrust::DxfVersion::AC1032;
+            target
+                .add_entity(extended_entity(
+                    10,
+                    ExtendedEntityData::LayoutPrintConfig(LayoutPrintConfigData { flag: 3, ..LayoutPrintConfigData::default() }),
+                ))
+                .expect("add_entity");
+            target.add_entity(extended_entity(11, ExtendedEntityData::Format(FormatData::default()))).expect("add_entity");
+
+            apply_native(&mut target, &native);
+            assert!(version_locked_native(&target, &native).is_empty(), "both must now be attached, not locked out");
+
+            let mut found = (false, false);
+            for e in target.entities() {
+                if let EntityType::Extended(ext) = e {
+                    match &ext.data {
+                        ExtendedEntityData::LayoutPrintConfig(d) => {
+                            assert_eq!(d.raw_dwg_data, Some(vec![9, 8, 7, 6, 5]), "LayoutPrintConfig bytes must round-trip exactly");
+                            found.0 = true;
+                        }
+                        ExtendedEntityData::Format(d) => {
+                            assert_eq!(d.raw_dwg_data, Some(vec![1, 2, 3]), "Format bytes must round-trip exactly");
+                            found.1 = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(found, (true, true), "both entities must have been visited and checked");
+        }
+
+        /// The same version-lock diagnostic [`version_locked_native`] already gives `Unknown`
+        /// records must also cover `LayoutPrintConfig`/`Format`: a payload captured at one DWG
+        /// version and saved at another is correctly left unattached by [`apply_native`] (the
+        /// record layout isn't the same across versions), and the caller must be told, not left
+        /// to find an empty `LAYOUTPRINTCONFIG`/`Format` with no idea why (#528/FF1).
+        #[test]
+        fn extended_entity_version_mismatch_is_locked_not_silently_lost() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032; // the save target
+            doc.add_entity(extended_entity(20, ExtendedEntityData::LayoutPrintConfig(LayoutPrintConfigData::default()))).expect("add_entity");
+            doc.add_entity(extended_entity(21, ExtendedEntityData::Format(FormatData::default()))).expect("add_entity");
+            let mut native = super::super::NativePayloads::new();
+            // Captured at AC1024 (2010), not the AC1032 (2018) target.
+            native.insert(20, super::super::NativePayload { type_code: 0, handle_bits: 0, version: "AC1024".into(), data: vec![1, 2] });
+            native.insert(21, super::super::NativePayload { type_code: 0, handle_bits: 0, version: "AC1024".into(), data: vec![3, 4] });
+
+            apply_native(&mut doc, &native);
+            let locked = version_locked_native(&doc, &native);
+            assert_eq!(locked.len(), 2, "both records must be reported, not silently empty: {locked:?}");
+            assert!(locked.iter().all(|v| v == "AC1024"), "{locked:?}");
+
+            let err = version_locked_native_error(&locked, "AC1032");
+            assert!(err.starts_with("DWG:"), "{err}");
+            assert!(err.contains('2'), "{err}");
+            assert!(err.contains("2010") && err.contains("2018"), "{err}");
+        }
+
+        /// Corrupted/hostile native payloads (garbage bytes, a nonsensical handle-bit count, a
+        /// forged handle no entity has) for `LayoutPrintConfig`/`Format` must never panic
+        /// [`capture_native`], [`apply_native`] or [`version_locked_native`] — only ever `Err`
+        /// or a clean (no-op) result, the same guarantee `Unknown` already has (#528/FF1).
+        #[test]
+        fn extended_entity_hostile_native_payload_does_not_panic() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032;
+            let hostile = LayoutPrintConfigData {
+                flag: i16::MIN,
+                raw_dwg_data: Some(vec![0xFF; 3]),
+                raw_dwg_handle_bits: i64::MAX,
+                raw_dwg_version: Some(doc.version),
+                ..LayoutPrintConfigData::default()
+            };
+            doc.add_entity(extended_entity(30, ExtendedEntityData::LayoutPrintConfig(hostile))).expect("add_entity");
+            let (native, _truncated) = capture_native(&doc);
+
+            let mut target = acadrust::CadDocument::new();
+            target.version = acadrust::DxfVersion::AC1032;
+            target.add_entity(extended_entity(30, ExtendedEntityData::LayoutPrintConfig(LayoutPrintConfigData::default()))).expect("add_entity");
+            // A stray entry for a handle the document doesn't have at all, and an empty payload.
+            let mut native = native;
+            native.insert(0xDEAD_BEEF, super::super::NativePayload { type_code: -1, handle_bits: i64::MIN, version: String::new(), data: vec![] });
+
+            apply_native(&mut target, &native);
+            let _ = version_locked_native(&target, &native);
+            let _ = version_locked_native_error(&["garbage version".to_string()], "AC1032");
+        }
+
+        /// The [`super::super::MAX_NATIVE`] cap and its truncation count are shared across
+        /// `Unknown` and the new `LayoutPrintConfig`/`Format` records, not a separate budget per
+        /// kind — otherwise a file with many of one kind and few of the other could both stay
+        /// under the documented cap yet still copy more than it into memory (#528/FF1).
+        #[test]
+        fn extended_entity_native_bytes_share_the_same_cap_as_unknown() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032;
+            for i in 0..(super::super::MAX_NATIVE as u64) {
+                let mut u = UnknownEntity::new("ACAD_PROXY_ENTITY");
+                u.common.handle = acadrust::Handle::new(1000 + i);
+                u.dwg_type_code = 500;
+                u.raw_dwg_data = Some(vec![1]);
+                u.dwg_source_version = Some(doc.version);
+                doc.add_entity(EntityType::Unknown(u)).expect("add_entity");
+            }
+            let layout =
+                LayoutPrintConfigData { raw_dwg_data: Some(vec![9]), raw_dwg_version: Some(doc.version), ..LayoutPrintConfigData::default() };
+            doc.add_entity(extended_entity(1, ExtendedEntityData::LayoutPrintConfig(layout))).expect("add_entity");
+
+            let (native, truncated) = capture_native(&doc);
+            assert_eq!(native.len(), super::super::MAX_NATIVE, "the shared cap must still hold");
+            assert_eq!(truncated, 1, "the LayoutPrintConfig past the cap must be counted, not silently dropped");
         }
     }
 }
