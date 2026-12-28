@@ -1,6 +1,14 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-26 · **Change:** minor (F14: PLOT
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** minor (F3: real
+> canvas-click proof added for the last 4 unproven parameter/action shapes — Polar, Alignment,
+> Lookup (parameter + its paired Lookup action) and Visibility — `egui_kittest` multi-frame tests
+> drive real `PointerMoved`/`PointerButton` events through the full app, same as Point/Linear/
+> Rotation/Flip/BasePoint/XY before them; zero bugs found, the generic canvas-click path already
+> carried all 10 parameter types end to end. This closes the "still unproven by a canvas-click
+> test" checklist item for every BPARAMETER/BACTIONTOOL type; F3's other disclosed scope — the
+> Lookup action row editor/Visibility states editor/Array action's own bounded limitations — is
+> unchanged, and F3/the alpha gate are still not closed); previous change: minor (F14: PLOT
 > gained a plot stamp — `plotStamp: {on, drawingName?, layout?, device?, paperSize?, scale?,
 > corner?, height?}` draws a small line of identifying text in a sheet corner, independent of
 > model/paper scale, using CADCraft's own single-stroke font (no TrueType dependency); the Plot
