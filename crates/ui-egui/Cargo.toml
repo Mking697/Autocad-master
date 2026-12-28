@@ -35,6 +35,9 @@ craft-update = { workspace = true }
 [dev-dependencies]
 # Tests build the dock area as the desktop app does (headless contexts keep floats in-window).
 craft-ui = { workspace = true, features = ["native-windows"] }
+# Pixel-presence checks on `cadcraft_render::raster::render`'s own `Pixmap` output (the same CPU
+# rasteriser `cadcraft-io`'s PNG export already trusts) -- a dev-only dependency, never shipped.
+tiny-skia = { workspace = true }
 # The workspace `egui` dependency enables `default_fonts` and `monochrome_emoji_fonts` in
 # production too; the tests exercise the same installed chain as the app.
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }

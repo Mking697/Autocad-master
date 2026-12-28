@@ -36,6 +36,7 @@ mod ribbon_toggle;
 mod selection_cycling;
 mod shared_controls;
 mod shortcut_menus;
+mod solid3d_canvas_render_proof;
 mod status_bar_toggles;
 mod style_dialogs;
 mod system_cursor;
