@@ -1376,6 +1376,7 @@ pub(crate) fn flatten_kind(k: &mut EntityKind) {
         EntityKind::Box3d(_) | EntityKind::BoxUnion(_) => {}
         EntityKind::Cylinder3d(_) | EntityKind::Sphere3d(_) => {}
         EntityKind::Wedge3d(_) => {}
+        EntityKind::Cone3d(_) => {}
     }
 }
 

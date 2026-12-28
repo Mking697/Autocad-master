@@ -913,6 +913,13 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             common(w, e, owner, paper, "AcDbFace");
             w.t.extend(crate::dxf_wedge3d::tags(wd));
         }
+        // Same simplification as Cylinder3d/Sphere3d (one tier simpler than Box3d/Wedge3d): a
+        // plain CIRCLE on the base footprint + CADCRAFT xdata carrying the exact parameters.
+        EntityKind::Cone3d(cn) => {
+            w.s(0, "CIRCLE");
+            common(w, e, owner, paper, "AcDbCircle");
+            w.t.extend(crate::dxf_cone3d::tags(cn));
+        }
         EntityKind::AttDef(a) => {
             w.s(0, "ATTDEF");
             common(w, e, owner, paper, "AcDbText");

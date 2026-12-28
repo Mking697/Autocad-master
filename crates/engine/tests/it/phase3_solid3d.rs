@@ -3,7 +3,7 @@
 //! degenerate input never panicking.
 
 use cadcraft_engine::Session;
-use cadcraft_engine::doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Sphere3d, Wedge3d};
+use cadcraft_engine::doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Sphere3d, Wedge3d};
 use cadcraft_engine::ucs::Ucs;
 use cadcraft_geom::Vec3;
 use serde_json::json;
@@ -39,6 +39,13 @@ fn sphere3d(s: &Session) -> Option<(String, Sphere3d)> {
 fn wedge3d(s: &Session) -> Option<(String, Wedge3d)> {
     s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
         EntityKind::Wedge3d(w) => Some((e.handle.hex(), w.clone())),
+        _ => None,
+    })
+}
+
+fn cone3d(s: &Session) -> Option<(String, Cone3d)> {
+    s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+        EntityKind::Cone3d(c) => Some((e.handle.hex(), c.clone())),
         _ => None,
     })
 }
@@ -491,6 +498,152 @@ fn wedge_move_transform_shifts_corner_but_leaves_size_unchanged() {
     let (_, w) = wedge3d(&s).unwrap();
     assert_eq!((w.corner.x, w.corner.y, w.corner.z), (5.0, 5.0, 0.0));
     assert_eq!((w.size.x, w.size.y, w.size.z), (2.0, 3.0, 4.0));
+}
+
+// ---------------- CONE ----------------
+
+#[test]
+fn cone_json_creates_a_true_point_apex_cone_by_default() {
+    let mut s = Session::new();
+    let r = s.execute("cone", &json!({ "base": [1, 2, 3], "baseRadius": 4.0, "height": 6.0 })).unwrap();
+    let (h, c) = cone3d(&s).expect("a Cone3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (1.0, 2.0, 3.0));
+    assert_eq!(c.base_radius, 4.0);
+    assert_eq!(c.height, 6.0);
+    assert_eq!(c.top_radius, 0.0);
+    assert!(!c.is_frustum());
+    assert!(c.is_valid());
+}
+
+#[test]
+fn cone_json_with_top_radius_creates_a_frustum() {
+    let mut s = Session::new();
+    let r = s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 5.0, "height": 10.0, "topRadius": 2.0 })).unwrap();
+    let (h, c) = cone3d(&s).expect("a Cone3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!(c.top_radius, 2.0);
+    assert!(c.is_frustum());
+    assert!(c.is_valid());
+}
+
+#[test]
+fn cone_frustum_with_top_radius_wider_than_base_is_still_valid() {
+    // A frustum that widens going up IS a legitimate real AutoCAD CONE; must not be rejected.
+    let mut s = Session::new();
+    let r = s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 2.0, "height": 5.0, "topRadius": 8.0 })).unwrap();
+    let (_, c) = cone3d(&s).expect("a Cone3d entity");
+    assert!(r["handle"].as_str().is_some());
+    assert!(c.is_valid());
+    assert!(c.is_frustum());
+    assert_eq!(c.footprint_radius(), 8.0);
+}
+
+#[test]
+fn cone_grips_and_prims_use_the_larger_of_base_and_top_radius() {
+    let mut s = Session::new();
+    s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 3.0, "height": 5.0, "topRadius": 7.0 })).unwrap();
+    let (h, _) = cone3d(&s).unwrap();
+    let e = s.doc().unwrap().entity(cadcraft_engine::doc::Handle::parse_hex(&h).unwrap()).unwrap().clone();
+    assert_eq!(e.kind.grips().len(), 5);
+    let prims = e.kind.prims();
+    assert_eq!(prims.len(), 1);
+    match &prims[0] {
+        cadcraft_engine::doc::Prim::Circle(c) => assert_eq!(c.radius, 7.0, "footprint must use the larger (top) radius"),
+        other => panic!("expected a circular footprint, got {other:?}"),
+    }
+}
+
+#[test]
+fn cone_rejects_degenerate_and_hostile_input_without_panicking() {
+    let mut s = Session::new();
+    for p in [
+        json!({ "base": [0, 0, 0], "baseRadius": 0.0, "height": 5.0 }),
+        json!({ "base": [0, 0, 0], "baseRadius": -1.0, "height": 5.0 }),
+        json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 0.0 }),
+        json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": -5.0 }),
+        json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 5.0, "topRadius": -1.0 }),
+        json!({ "base": [f64::NAN, 0, 0], "baseRadius": 1.0, "height": 5.0 }),
+        json!({ "base": [0, 0, 0], "baseRadius": f64::NAN, "height": 5.0 }),
+        json!({ "base": [0, 0, 0], "baseRadius": f64::INFINITY, "height": 5.0 }),
+        json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": f64::NAN }),
+        json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": f64::INFINITY }),
+        json!({ "base": [0, 0, 0], "height": 5.0 }),
+        json!({ "baseRadius": 1.0, "height": 5.0 }),
+        json!({}),
+    ] {
+        assert!(s.execute("cone", &p).is_err(), "{p}");
+    }
+    assert!(cone3d(&s).is_none(), "no cone should have been created by any hostile input");
+}
+
+#[test]
+fn cone_dxf_round_trips_through_save_and_reopen_true_cone_and_frustum() {
+    let mut s = Session::new();
+    s.execute("cone", &json!({ "base": [1.5, -2.5, 0.25], "baseRadius": 3.0, "height": 6.0 })).unwrap();
+    s.execute("cone", &json!({ "base": [10, 10, 10], "baseRadius": 2.0, "height": 4.0, "topRadius": 1.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let cones: Vec<Cone3d> = reopened
+        .model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Cone3d(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cones.len(), 2, "both cones must round trip");
+    let true_cone = cones.iter().find(|c| c.base_radius == 3.0).expect("the true cone");
+    assert_eq!((true_cone.base_center.x, true_cone.base_center.y, true_cone.base_center.z), (1.5, -2.5, 0.25));
+    assert_eq!(true_cone.height, 6.0);
+    assert_eq!(true_cone.top_radius, 0.0);
+    let frustum = cones.iter().find(|c| c.base_radius == 2.0).expect("the frustum");
+    assert_eq!((frustum.base_center.x, frustum.base_center.y, frustum.base_center.z), (10.0, 10.0, 10.0));
+    assert_eq!(frustum.height, 4.0);
+    assert_eq!(frustum.top_radius, 1.0);
+}
+
+#[test]
+fn cone_dxf_without_cadcraft_xdata_reads_as_a_plain_circle() {
+    // A foreign CIRCLE (no CADCRAFT marker) must stay an ordinary Circle, never be misread as
+    // a cone, and must not be confused with a cylinder or sphere either.
+    let mut s = Session::new();
+    s.execute("circle", &json!({ "center": [0, 0, 0], "radius": 5.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert!(!reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Cone3d(_))));
+    assert!(reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Circle(_))));
+}
+
+#[test]
+fn cone_cylinder_and_sphere_all_in_one_file_round_trip_independently() {
+    // The CIRCLE-based CADCRAFT xdata markers (CONE3D vs CYLINDER3D vs SPHERE3D) must not
+    // cross-read into the wrong entity kind.
+    let mut s = Session::new();
+    s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("cylinder", &json!({ "base": [5, 5, 5], "radius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("sphere", &json!({ "center": [10, 10, 10], "radius": 3.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let cones = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cone3d(_))).count();
+    let cylinders = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cylinder3d(_))).count();
+    let spheres = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Sphere3d(_))).count();
+    assert_eq!(cones, 1);
+    assert_eq!(cylinders, 1);
+    assert_eq!(spheres, 1);
+}
+
+#[test]
+fn cone_move_transform_shifts_base_center_and_scales_both_radii() {
+    let mut s = Session::new();
+    s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 2.0, "height": 5.0, "topRadius": 1.0 })).unwrap();
+    let (h, _) = cone3d(&s).unwrap();
+    s.execute("move", &json!({ "handles": [h], "from": [0, 0, 0], "to": [5, 5, 0] })).unwrap();
+    let (_, c) = cone3d(&s).unwrap();
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (5.0, 5.0, 0.0));
+    assert_eq!(c.base_radius, 2.0);
+    assert_eq!(c.top_radius, 1.0);
+    assert_eq!(c.height, 5.0);
 }
 
 // ---------------- UNION (box path; dispatched from `cmd::inquiry::regions::run_union`) ----------------

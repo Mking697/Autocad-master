@@ -1341,6 +1341,55 @@ impl Wedge3d {
     }
 }
 
+/// A clean-room, axis-aligned, upright circular cone/frustum solid primitive — AutoCAD's own
+/// CONE prompt shape (base centre point, base radius, height along +Z, and an optional top
+/// radius for a frustum). Like [`Cylinder3d`], this is deliberately **not** a real
+/// `3DSOLID`/ACIS BREP (see [`Box3d`]'s own doc comment for why); it is CADCraft's own
+/// simplified representation: no elliptical or tilted cone in this slice. `top_radius`
+/// defaults to `0.0` for a true point-apex cone, but a nonzero value is equally valid — real
+/// AutoCAD's own CONE command produces a frustum (truncated cone) from the same entity family
+/// when a top radius is given, and a frustum whose `top_radius` is *greater* than
+/// `base_radius` (widening going up) is a legitimate AutoCAD CONE too, not rejected here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cone3d {
+    /// Centre of the base (bottom) circle.
+    pub base_center: Vec3,
+    /// Base radius.
+    pub base_radius: f64,
+    /// Height along +Z from `base_center`.
+    pub height: f64,
+    /// Top (apex) radius: `0.0` for a true cone, positive for a frustum. Serde-defaulted so
+    /// older/foreign JSON omitting it still deserialises as a true cone.
+    #[serde(default)]
+    pub top_radius: f64,
+}
+
+impl Cone3d {
+    /// Finite centre; finite, strictly positive base radius and height; finite, non-negative
+    /// top radius (`0.0` = point apex). `top_radius` is allowed to exceed `base_radius` — a
+    /// widening frustum is a valid real AutoCAD CONE, not a degenerate one.
+    pub fn is_valid(&self) -> bool {
+        self.base_center.is_finite()
+            && self.base_radius.is_finite()
+            && self.base_radius > 1e-9
+            && self.height.is_finite()
+            && self.height > 1e-9
+            && self.top_radius.is_finite()
+            && self.top_radius >= 0.0
+    }
+
+    /// `true` when this is a truncated cone (frustum) rather than a true point-apex cone.
+    pub fn is_frustum(&self) -> bool {
+        self.top_radius > 1e-9
+    }
+
+    /// The larger of the base/top radius — the cone/frustum's top-down plan-view footprint
+    /// radius (the widest circle the solid projects to when viewed from above).
+    pub fn footprint_radius(&self) -> f64 {
+        self.base_radius.max(self.top_radius)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum EntityKind {
@@ -1383,6 +1432,8 @@ pub enum EntityKind {
     Sphere3d(Sphere3d),
     /// Phase 3's fourth solid primitive: an axis-aligned wedge (see [`Wedge3d`]).
     Wedge3d(Wedge3d),
+    /// Phase 3's fifth solid primitive: an upright cone/frustum (see [`Cone3d`]).
+    Cone3d(Cone3d),
     Unknown(Unknown),
 }
 
@@ -1442,6 +1493,13 @@ impl EntityKind {
             EntityKind::Cylinder3d(_) => "3D Cylinder",
             EntityKind::Sphere3d(_) => "3D Sphere",
             EntityKind::Wedge3d(_) => "3D Wedge",
+            EntityKind::Cone3d(c) => {
+                if c.is_frustum() {
+                    "3D Frustum"
+                } else {
+                    "3D Cone"
+                }
+            }
             EntityKind::Unknown(_) => "Proxy",
         }
     }
@@ -1486,6 +1544,9 @@ impl EntityKind {
             // Same simplification as Box3d (identical rectangular footprint): written/read via
             // dxf_wedge3d as a 3DFACE + CADCRAFT xdata.
             EntityKind::Wedge3d(_) => "3DSOLID",
+            // Same simplification, one tier simpler: written/read via dxf_cone3d as a plain
+            // CIRCLE (the exact base footprint) + CADCRAFT xdata, same as Cylinder3d/Sphere3d.
+            EntityKind::Cone3d(_) => "3DSOLID",
             EntityKind::Unknown(u) => u.dxf_type.as_str(),
         }
     }
@@ -1593,6 +1654,10 @@ impl EntityKind {
                 let m = wd.max_corner().xy();
                 vec![Prim::Fill(vec![c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)])]
             }
+            // Top-down projection only (same disclosed scope as Box3d/Cylinder3d): the
+            // circular footprint, using the larger of base/top radius so a widening frustum's
+            // true plan-view extent is shown, not just its base.
+            EntityKind::Cone3d(cn) => vec![Prim::Circle(GCircle::new(cn.base_center.xy(), cn.footprint_radius()))],
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
@@ -1845,6 +1910,15 @@ impl EntityKind {
                 wd.size.x = hi.x - lo.x;
                 wd.size.y = hi.y - lo.y;
             }
+            // Same convention as Cylinder3d: 2D-affine move/rotate/scale only, both radii scale
+            // with the mean scale factor, height is left alone.
+            EntityKind::Cone3d(cn) => {
+                let q = m.apply(cn.base_center.xy());
+                cn.base_center.x = q.x;
+                cn.base_center.y = q.y;
+                cn.base_radius *= s;
+                cn.top_radius *= s;
+            }
             EntityKind::Unknown(_) => {}
         }
     }
@@ -1949,6 +2023,13 @@ impl EntityKind {
                 let c = wd.corner.xy();
                 let m = wd.max_corner().xy();
                 vec![c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)]
+            }
+            // Move-only (same disclosed scope as Cylinder3d), same 4-quadrant-plus-centre
+            // shape, using the larger of base/top radius as the footprint radius.
+            EntityKind::Cone3d(cn) => {
+                let o = cn.base_center.xy();
+                let r = cn.footprint_radius();
+                vec![o, o + Vec2::X * r, o + Vec2::Y * r, o - Vec2::X * r, o - Vec2::Y * r]
             }
             EntityKind::Unknown(_) => Vec::new(),
         }

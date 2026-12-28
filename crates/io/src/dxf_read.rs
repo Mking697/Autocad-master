@@ -385,11 +385,14 @@ fn entity_with_table_budget(kind: &str, tags: &[Tag], table_cells_left: &mut usi
         "POINT" => EntityKind::Point(Point { p: t.p(10), angle: t.fd(50, 0.0).to_radians() }),
         "CIRCLE" => {
             let fallback = Circle { center: ocs(&c, t.p(10)), radius: t.fd(40, 1.0).abs() };
-            // Tried in turn: a Cylinder3d's base footprint, then a Sphere3d's equator, then an
-            // ordinary foreign/plain circle (same cascading-fallback shape `dxf_box3d::from_face`
-            // uses for Box3d/BoxUnion/Face3d).
+            // Tried in turn: a Cylinder3d's base footprint, then a Cone3d's base footprint,
+            // then a Sphere3d's equator, then an ordinary foreign/plain circle (same cascading-
+            // fallback shape `dxf_box3d::from_face` uses for Box3d/BoxUnion/Face3d).
             match crate::dxf_cylinder3d::from_circle(tags, fallback.clone()) {
-                EntityKind::Circle(_) => crate::dxf_sphere3d::from_circle(tags, fallback),
+                EntityKind::Circle(_) => match crate::dxf_cone3d::from_circle(tags, fallback.clone()) {
+                    EntityKind::Circle(_) => crate::dxf_sphere3d::from_circle(tags, fallback),
+                    other => other,
+                },
                 other => other,
             }
         }
