@@ -3,7 +3,7 @@
 //! degenerate input never panicking.
 
 use cadcraft_engine::Session;
-use cadcraft_engine::doc::{Box3d, BoxUnion, EntityKind};
+use cadcraft_engine::doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Sphere3d};
 use cadcraft_engine::ucs::Ucs;
 use serde_json::json;
 
@@ -17,6 +17,20 @@ fn box3d(s: &Session) -> Option<(String, Box3d)> {
 fn box_union(s: &Session) -> Option<(String, BoxUnion)> {
     s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
         EntityKind::BoxUnion(u) => Some((e.handle.hex(), u.clone())),
+        _ => None,
+    })
+}
+
+fn cylinder3d(s: &Session) -> Option<(String, Cylinder3d)> {
+    s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+        EntityKind::Cylinder3d(c) => Some((e.handle.hex(), c.clone())),
+        _ => None,
+    })
+}
+
+fn sphere3d(s: &Session) -> Option<(String, Sphere3d)> {
+    s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+        EntityKind::Sphere3d(sp) => Some((e.handle.hex(), sp.clone())),
         _ => None,
     })
 }
@@ -92,7 +106,163 @@ fn box_dxf_round_trips_through_save_and_reopen() {
     assert_eq!((b.size.x, b.size.y, b.size.z), (3.0, 4.0, 5.0));
 }
 
-// ---------------- UNION ----------------
+// ---------------- CYLINDER ----------------
+
+#[test]
+fn cylinder_json_creates_an_upright_axis_aligned_cylinder() {
+    let mut s = Session::new();
+    let r = s.execute("cylinder", &json!({ "base": [1, 2, 3], "radius": 5.0, "height": 10.0 })).unwrap();
+    let (h, c) = cylinder3d(&s).expect("a Cylinder3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (1.0, 2.0, 3.0));
+    assert_eq!(c.radius, 5.0);
+    assert_eq!(c.height, 10.0);
+    assert!(c.is_valid());
+}
+
+#[test]
+fn cylinder_grips_and_prims_are_the_top_down_circular_footprint() {
+    let mut s = Session::new();
+    s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 3.0, "height": 7.0 })).unwrap();
+    let (h, _) = cylinder3d(&s).unwrap();
+    let e = s.doc().unwrap().entity(cadcraft_engine::doc::Handle::parse_hex(&h).unwrap()).unwrap().clone();
+    assert_eq!(e.kind.grips().len(), 5);
+    let prims = e.kind.prims();
+    assert_eq!(prims.len(), 1);
+    match &prims[0] {
+        cadcraft_engine::doc::Prim::Circle(c) => assert_eq!(c.radius, 3.0),
+        other => panic!("expected a circle footprint, got {other:?}"),
+    }
+}
+
+#[test]
+fn cylinder_rejects_zero_negative_and_non_finite_input_without_panicking() {
+    let mut s = Session::new();
+    for p in [
+        json!({ "base": [0, 0, 0], "radius": 0.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "radius": -1.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "radius": 1.0, "height": 0.0 }),
+        json!({ "base": [0, 0, 0], "radius": 1.0, "height": -1.0 }),
+        json!({ "base": [f64::NAN, 0, 0], "radius": 1.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "radius": f64::INFINITY, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "radius": 1.0 }),
+        json!({ "radius": 1.0, "height": 1.0 }),
+        json!({}),
+    ] {
+        assert!(s.execute("cylinder", &p).is_err(), "{p}");
+    }
+    assert!(cylinder3d(&s).is_none(), "no cylinder should have been created by any hostile input");
+}
+
+#[test]
+fn cylinder_dxf_round_trips_through_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("cylinder", &json!({ "base": [1.5, -2.5, 0.25], "radius": 3.0, "height": 8.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let c = reopened
+        .model
+        .iter()
+        .find_map(|e| match &e.kind {
+            EntityKind::Cylinder3d(c) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("a Cylinder3d after reopen");
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (1.5, -2.5, 0.25));
+    assert_eq!(c.radius, 3.0);
+    assert_eq!(c.height, 8.0);
+}
+
+#[test]
+fn cylinder_dxf_without_cadcraft_xdata_reads_as_a_plain_circle() {
+    // A foreign CIRCLE (no CADCRAFT marker) must stay an ordinary Circle, never be
+    // misread as a cylinder.
+    let mut s = Session::new();
+    s.execute("circle", &json!({ "center": [0, 0, 0], "radius": 2.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert!(reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Circle(_))));
+    assert!(!reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Cylinder3d(_))));
+}
+
+// ---------------- SPHERE ----------------
+
+#[test]
+fn sphere_json_creates_a_sphere() {
+    let mut s = Session::new();
+    let r = s.execute("sphere", &json!({ "center": [1, 2, 3], "radius": 4.0 })).unwrap();
+    let (h, sp) = sphere3d(&s).expect("a Sphere3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((sp.center.x, sp.center.y, sp.center.z), (1.0, 2.0, 3.0));
+    assert_eq!(sp.radius, 4.0);
+    assert!(sp.is_valid());
+}
+
+#[test]
+fn sphere_grips_and_prims_are_the_equator_circle_footprint() {
+    let mut s = Session::new();
+    s.execute("sphere", &json!({ "center": [0, 0, 0], "radius": 6.0 })).unwrap();
+    let (h, _) = sphere3d(&s).unwrap();
+    let e = s.doc().unwrap().entity(cadcraft_engine::doc::Handle::parse_hex(&h).unwrap()).unwrap().clone();
+    assert_eq!(e.kind.grips().len(), 5);
+    let prims = e.kind.prims();
+    assert_eq!(prims.len(), 1);
+    match &prims[0] {
+        cadcraft_engine::doc::Prim::Circle(c) => assert_eq!(c.radius, 6.0),
+        other => panic!("expected a circle footprint, got {other:?}"),
+    }
+}
+
+#[test]
+fn sphere_rejects_zero_negative_and_non_finite_radius_without_panicking() {
+    let mut s = Session::new();
+    for p in [
+        json!({ "center": [0, 0, 0], "radius": 0.0 }),
+        json!({ "center": [0, 0, 0], "radius": -5.0 }),
+        json!({ "center": [f64::NAN, 0, 0], "radius": 1.0 }),
+        json!({ "center": [0, 0, 0], "radius": f64::INFINITY }),
+        json!({ "center": [0, 0, 0] }),
+        json!({ "radius": 1.0 }),
+        json!({}),
+    ] {
+        assert!(s.execute("sphere", &p).is_err(), "{p}");
+    }
+    assert!(sphere3d(&s).is_none(), "no sphere should have been created by any hostile input");
+}
+
+#[test]
+fn sphere_dxf_round_trips_through_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("sphere", &json!({ "center": [2.5, -1.0, 0.5], "radius": 9.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let sp = reopened
+        .model
+        .iter()
+        .find_map(|e| match &e.kind {
+            EntityKind::Sphere3d(sp) => Some(sp.clone()),
+            _ => None,
+        })
+        .expect("a Sphere3d after reopen");
+    assert_eq!((sp.center.x, sp.center.y, sp.center.z), (2.5, -1.0, 0.5));
+    assert_eq!(sp.radius, 9.0);
+}
+
+#[test]
+fn cylinder_and_sphere_both_in_one_file_round_trip_independently() {
+    // The CIRCLE-based CADCRAFT xdata markers (CYLINDER3D vs SPHERE3D) must not cross-read.
+    let mut s = Session::new();
+    s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("sphere", &json!({ "center": [10, 10, 10], "radius": 3.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let cylinders = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cylinder3d(_))).count();
+    let spheres = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Sphere3d(_))).count();
+    assert_eq!(cylinders, 1);
+    assert_eq!(spheres, 1);
+}
+
+// ---------------- UNION (box path; dispatched from `cmd::inquiry::regions::run_union`) ----------------
 
 #[test]
 fn union_combines_two_overlapping_boxes_with_exact_volume_and_bounds() {
@@ -439,5 +609,7 @@ fn ucs_box_and_union_never_panic_through_the_crash_guard_under_hostile_params() 
         let _ = s.execute("box", &p);
         let _ = s.execute("union", &p);
         let _ = s.execute("ucs", &p);
+        let _ = s.execute("cylinder", &p);
+        let _ = s.execute("sphere", &p);
     }
 }

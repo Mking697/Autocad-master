@@ -110,6 +110,8 @@ pub fn stretch_grip(kind: &EntityKind, index: usize, to: Vec2) -> Option<EntityK
         EntityKind::Hatch(_) | EntityKind::Tolerance(_) => return Some(translated(kind, delta)),
         // Grips move the whole box/union only (no per-corner resize grip yet — disclosed scope).
         EntityKind::Box3d(_) | EntityKind::BoxUnion(_) => return Some(translated(kind, delta)),
+        // Same disclosed move-only scope for the cylinder/sphere primitives.
+        EntityKind::Cylinder3d(_) | EntityKind::Sphere3d(_) => return Some(translated(kind, delta)),
         EntityKind::Circle(c) => {
             if index == 0 {
                 return Some(translated(kind, delta));

@@ -1374,6 +1374,7 @@ pub(crate) fn flatten_kind(k: &mut EntityKind) {
         // FLATTEN zeroes Z for 2D-ish entities; a 3D solid has no meaningful flattened form
         // yet (no projection-to-2D-region support), so it's left untouched, same as Region.
         EntityKind::Box3d(_) | EntityKind::BoxUnion(_) => {}
+        EntityKind::Cylinder3d(_) | EntityKind::Sphere3d(_) => {}
     }
 }
 
