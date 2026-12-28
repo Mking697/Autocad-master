@@ -13,6 +13,15 @@
 //! WCS-coordinates, no-prompt-sequence shape. Neither participates in `union`'s box-only CSG
 //! path above (disclosed, out of scope here; `boxes_of`/`run_box_union` are untouched).
 //!
+//! `wedge` ([`cadcraft_doc::Wedge3d`]) is this slice's fourth solid primitive: AutoCAD's own
+//! documented WEDGE geometry, defined exactly like `box` (`corner` + `size`), but understood as
+//! a right-triangular prism whose top face's `+X` edge is collapsed to the bottom, tapering the
+//! full height (`size.z`) at `corner.x` down to zero at `corner.x + size.x` — real AutoCAD's own
+//! documented convention (WEDGE always slopes "in the positive X-axis direction of the UCS").
+//! Same JSON-only, WCS-only, no-prompt-sequence shape as `box`/`cylinder`/`sphere`; it does not
+//! participate in `union`/`intersect`/`subtract`'s box-only CSG path either (disclosed, out of
+//! scope here, same as `cylinder`/`sphere`).
+//!
 //! Scope, disclosed up front rather than silently assumed:
 //! - `ucs`'s current/named state persists through DXF/DWG save/reopen (see `crate::ucs`'s own
 //!   doc comment for the exact header variables and table used); `BOX`'s own corner/size still
@@ -26,6 +35,9 @@
 //!   cylinder yet, same WCS-only, UCS-unaware scope as `box`.
 //! - `sphere` creates a [`cadcraft_doc::Sphere3d`] (centre, radius); it has no orientation to
 //!   begin with, so the UCS question doesn't apply to it.
+//! - `wedge` always creates an axis-aligned [`cadcraft_doc::Wedge3d`] in WCS coordinates, the
+//!   same way `box` does (and with the same UCS caveat: not yet UCS-rotated). `corner`/`size`
+//!   are read exactly like `box`'s own.
 //! - `union`'s box path only accepts [`cadcraft_doc::Box3d`]/[`cadcraft_doc::BoxUnion`] sources
 //!   (CADCraft's only solid kinds so far) and combines them by AABB-based CSG
 //!   (`Box3d::intersection`, `BoxUnion::volume`'s inclusion-exclusion) — correct boolean
@@ -49,7 +61,7 @@
 //!   input (many subtrahends can split exponentially); past the cap the command refuses cleanly
 //!   rather than allocating unbounded memory.
 
-use cadcraft_doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Handle, Sphere3d};
+use cadcraft_doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Handle, Sphere3d, Wedge3d};
 use cadcraft_geom::Vec3;
 use serde_json::{Value, json};
 
@@ -75,6 +87,10 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Draw", "Modeling", "Cylinder"])
             .params("{base: [x,y,z], radius: r, height: h} — upright, axis-aligned, circular only"),
         CommandSpec::new("sphere", "Sphere", run_sphere).menu(&["Draw", "Modeling", "Sphere"]).params("{center: [x,y,z], radius: r}"),
+        CommandSpec::new("wedge", "Wedge", run_wedge).menu(&["Draw", "Modeling", "Wedge"]).params(
+            "{corner: [x,y,z], size: [dx,dy,dz]} | {corner: [x,y,z], corner2: [x,y,z]} — \
+                 full height at `corner.x`, tapering to zero at `corner.x + size.x` (AutoCAD's own WEDGE convention)",
+        ),
     ]
 }
 
@@ -169,6 +185,28 @@ fn run_sphere(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("sphere", "`radius` must be finite and strictly positive"));
     }
     let handle = s.add_entity(EntityKind::Sphere3d(sph))?;
+    Ok(json!({ "handle": handle.hex() }))
+}
+
+// ---------------- WEDGE ----------------
+
+fn run_wedge(s: &mut Session, p: &Value) -> Result<Value> {
+    let corner = vec3_param(p, "corner").ok_or_else(|| bad("wedge", "`corner` ([x, y, z]) is required"))?;
+    let size = if let Some(size) = vec3_param(p, "size") {
+        size
+    } else if let Some(c2) = vec3_param(p, "corner2") {
+        Vec3::new(c2.x - corner.x, c2.y - corner.y, c2.z - corner.z)
+    } else {
+        return Err(bad("wedge", "`size` ([dx, dy, dz]) or `corner2` ([x, y, z]) is required"));
+    };
+    // Same re-anchor-to-minimum-corner convention as `box`: `size`/`corner2` may point in any
+    // direction, so the wedge always ends up with a positive extent and the true minimum corner.
+    let lo = Vec3::new(corner.x.min(corner.x + size.x), corner.y.min(corner.y + size.y), corner.z.min(corner.z + size.z));
+    let w = Wedge3d { corner: lo, size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()) };
+    if !w.is_valid() {
+        return Err(bad("wedge", "the wedge has zero or non-finite extent on at least one axis"));
+    }
+    let handle = s.add_entity(EntityKind::Wedge3d(w))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 

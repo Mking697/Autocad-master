@@ -1309,6 +1309,38 @@ impl Sphere3d {
     }
 }
 
+/// A clean-room, axis-aligned solid wedge primitive — AutoCAD's simplest WEDGE prompt shape:
+/// defined exactly like [`Box3d`] (minimum corner plus positive X/Y/Z extents), but the top
+/// face's edge at `corner.x + size.x` (the "other corner" side) is collapsed to the bottom, so
+/// the solid tapers from full height `size.z` at the low-X end down to zero at the high-X end —
+/// real AutoCAD's own documented convention (its WEDGE command always slopes "in the positive
+/// X-axis direction of the UCS", full height at the first corner, zero at the other corner).
+/// Like `Box3d`, this is deliberately **not** a real `3DSOLID`/ACIS BREP (see `Box3d`'s own doc
+/// comment for why); it is CADCraft's own simplified representation: no rotated/centred wedge
+/// in this slice, same scope `Box3d` itself discloses.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Wedge3d {
+    /// The minimum (lowest x/y/z) corner — the tall end of the slope.
+    pub corner: Vec3,
+    /// Positive extents along X, Y and Z from `corner`. The slope runs along X: full height
+    /// (`size.z`) at `corner.x`, zero height at `corner.x + size.x`. Zero or negative on any
+    /// axis is a degenerate wedge; callers (the `wedge` command) reject it before an entity is
+    /// ever created.
+    pub size: Vec3,
+}
+
+impl Wedge3d {
+    /// The maximum (highest x/y/z) corner of the wedge's bounding box (the box it tapers from).
+    pub fn max_corner(&self) -> Vec3 {
+        Vec3::new(self.corner.x + self.size.x, self.corner.y + self.size.y, self.corner.z + self.size.z)
+    }
+
+    /// All finite and strictly positive on every axis (same invariant as [`Box3d::is_valid`]).
+    pub fn is_valid(&self) -> bool {
+        self.corner.is_finite() && self.size.is_finite() && self.size.x > 1e-9 && self.size.y > 1e-9 && self.size.z > 1e-9
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum EntityKind {
@@ -1349,6 +1381,8 @@ pub enum EntityKind {
     Cylinder3d(Cylinder3d),
     /// Phase 3's third 3D solid primitive: a sphere (see [`Sphere3d`]).
     Sphere3d(Sphere3d),
+    /// Phase 3's fourth solid primitive: an axis-aligned wedge (see [`Wedge3d`]).
+    Wedge3d(Wedge3d),
     Unknown(Unknown),
 }
 
@@ -1407,6 +1441,7 @@ impl EntityKind {
             EntityKind::BoxUnion(_) => "3D Box (Union)",
             EntityKind::Cylinder3d(_) => "3D Cylinder",
             EntityKind::Sphere3d(_) => "3D Sphere",
+            EntityKind::Wedge3d(_) => "3D Wedge",
             EntityKind::Unknown(_) => "Proxy",
         }
     }
@@ -1448,6 +1483,9 @@ impl EntityKind {
             // Same simplification, one tier simpler still: written/read via dxf_cylinder3d/
             // dxf_sphere3d as a plain CIRCLE (the exact footprint) + CADCRAFT xdata.
             EntityKind::Cylinder3d(_) | EntityKind::Sphere3d(_) => "3DSOLID",
+            // Same simplification as Box3d (identical rectangular footprint): written/read via
+            // dxf_wedge3d as a 3DFACE + CADCRAFT xdata.
+            EntityKind::Wedge3d(_) => "3DSOLID",
             EntityKind::Unknown(u) => u.dxf_type.as_str(),
         }
     }
@@ -1546,6 +1584,15 @@ impl EntityKind {
             // reusing the same Prim::Circle a 2D Circle entity already uses.
             EntityKind::Cylinder3d(c) => vec![Prim::Circle(GCircle::new(c.base_center.xy(), c.radius))],
             EntityKind::Sphere3d(sph) => vec![Prim::Circle(GCircle::new(sph.center.xy(), sph.radius))],
+            // Top-down projection only (same disclosed scope as Box3d): the wedge's plan-view
+            // footprint IS its full rectangular base — the slope only changes height/Z, which
+            // this 2D top-down view doesn't show yet, so it's the exact same filled rectangle
+            // Box3d's own arm above produces.
+            EntityKind::Wedge3d(wd) => {
+                let c = wd.corner.xy();
+                let m = wd.max_corner().xy();
+                vec![Prim::Fill(vec![c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)])]
+            }
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
@@ -1788,6 +1835,16 @@ impl EntityKind {
                 sph.center.y = q.y;
                 sph.radius *= s;
             }
+            // Same convention as Box3d: 2D-affine move/rotate/scale only, re-anchored to the
+            // AABB of the transformed footprint; the slope (height along Z) is left alone.
+            EntityKind::Wedge3d(wd) => {
+                let c = m.apply(wd.corner.xy());
+                let mx = m.apply(wd.max_corner().xy());
+                let (lo, hi) = (Vec2::new(c.x.min(mx.x), c.y.min(mx.y)), Vec2::new(c.x.max(mx.x), c.y.max(mx.y)));
+                wd.corner = lo.to3(wd.corner.z);
+                wd.size.x = hi.x - lo.x;
+                wd.size.y = hi.y - lo.y;
+            }
             EntityKind::Unknown(_) => {}
         }
     }
@@ -1886,6 +1943,12 @@ impl EntityKind {
             EntityKind::Sphere3d(sph) => {
                 let o = sph.center.xy();
                 vec![o, o + Vec2::X * sph.radius, o + Vec2::Y * sph.radius, o - Vec2::X * sph.radius, o - Vec2::Y * sph.radius]
+            }
+            // Move-only (same disclosed scope as Box3d): the 4 base-rectangle corners.
+            EntityKind::Wedge3d(wd) => {
+                let c = wd.corner.xy();
+                let m = wd.max_corner().xy();
+                vec![c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)]
             }
             EntityKind::Unknown(_) => Vec::new(),
         }

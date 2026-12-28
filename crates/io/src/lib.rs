@@ -245,6 +245,8 @@ mod dxf_box3d;
 mod dxf_cylinder3d;
 /// Sphere3d solids, written as an equator-circle CIRCLE + CADCRAFT xdata.
 mod dxf_sphere3d;
+/// Wedge3d solids, written as a base-rectangle 3DFACE + CADCRAFT xdata (same footprint as Box3d).
+mod dxf_wedge3d;
 
 #[cfg(test)]
 mod tests;
