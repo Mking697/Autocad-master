@@ -1,6 +1,12 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** minor (F3: real
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** minor (Phase 1 round 3:
+> FF1 now preserves `LayoutPrintConfig`/`Format` native DWG bytes, not just `Unknown` records, a
+> real DWG→DXF→DWG silent-content-loss case closed; every selection-based command's own "Select
+> objects:" prompt now honours Shift+click-to-deselect, not just TRIM/EXTEND's Shift-swap; F14's
+> PLOTSTAMP now draws identically on PNG/SVG, not PDF only. See `plan/STATUS.md`'s Sprint29 entry
+> for full detail; F3/FF1/U1,U3,U4,F1/F14 and the alpha gate are still not fully closed); previous
+> change: minor (F3: real
 > canvas-click proof added for the last 4 unproven parameter/action shapes — Polar, Alignment,
 > Lookup (parameter + its paired Lookup action) and Visibility — `egui_kittest` multi-frame tests
 > drive real `PointerMoved`/`PointerButton` events through the full app, same as Point/Linear/
