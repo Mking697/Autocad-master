@@ -906,6 +906,13 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             common(w, e, owner, paper, "AcDbCircle");
             w.t.extend(crate::dxf_sphere3d::tags(sp));
         }
+        // Same simplification as Box3d (identical rectangular footprint): a 3DFACE + CADCRAFT
+        // xdata, never fabricated ACIS data.
+        EntityKind::Wedge3d(wd) => {
+            w.s(0, "3DFACE");
+            common(w, e, owner, paper, "AcDbFace");
+            w.t.extend(crate::dxf_wedge3d::tags(wd));
+        }
         EntityKind::AttDef(a) => {
             w.s(0, "ATTDEF");
             common(w, e, owner, paper, "AcDbText");

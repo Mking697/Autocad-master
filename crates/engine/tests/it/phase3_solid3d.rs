@@ -3,7 +3,7 @@
 //! degenerate input never panicking.
 
 use cadcraft_engine::Session;
-use cadcraft_engine::doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Sphere3d};
+use cadcraft_engine::doc::{Box3d, BoxUnion, Cylinder3d, EntityKind, Sphere3d, Wedge3d};
 use cadcraft_engine::ucs::Ucs;
 use cadcraft_geom::Vec3;
 use serde_json::json;
@@ -32,6 +32,13 @@ fn cylinder3d(s: &Session) -> Option<(String, Cylinder3d)> {
 fn sphere3d(s: &Session) -> Option<(String, Sphere3d)> {
     s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
         EntityKind::Sphere3d(sp) => Some((e.handle.hex(), sp.clone())),
+        _ => None,
+    })
+}
+
+fn wedge3d(s: &Session) -> Option<(String, Wedge3d)> {
+    s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+        EntityKind::Wedge3d(w) => Some((e.handle.hex(), w.clone())),
         _ => None,
     })
 }
@@ -371,6 +378,119 @@ fn cylinder_and_sphere_both_in_one_file_round_trip_independently() {
     let spheres = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Sphere3d(_))).count();
     assert_eq!(cylinders, 1);
     assert_eq!(spheres, 1);
+}
+
+// ---------------- WEDGE ----------------
+
+#[test]
+fn wedge_json_creates_an_axis_aligned_wedge() {
+    let mut s = Session::new();
+    let r = s.execute("wedge", &json!({ "corner": [1, 2, 3], "size": [4, 5, 6] })).unwrap();
+    let (h, w) = wedge3d(&s).expect("a Wedge3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (1.0, 2.0, 3.0));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (4.0, 5.0, 6.0));
+    assert!(w.is_valid());
+}
+
+#[test]
+fn wedge_corner2_form_re_anchors_to_the_minimum_corner() {
+    let mut s = Session::new();
+    s.execute("wedge", &json!({ "corner": [10, 10, 10], "corner2": [0, 0, 0] })).unwrap();
+    let (_, w) = wedge3d(&s).unwrap();
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (0.0, 0.0, 0.0));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (10.0, 10.0, 10.0));
+}
+
+#[test]
+fn wedge_grips_and_prims_are_the_top_down_rectangular_footprint() {
+    // The wedge's plan-view footprint IS its full rectangular base (same as Box3d's): the
+    // slope only changes height/Z, invisible in a 2D top-down view.
+    let mut s = Session::new();
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [2, 3, 4] })).unwrap();
+    let (h, _) = wedge3d(&s).unwrap();
+    let e = s.doc().unwrap().entity(cadcraft_engine::doc::Handle::parse_hex(&h).unwrap()).unwrap().clone();
+    assert_eq!(e.kind.grips().len(), 4);
+    let prims = e.kind.prims();
+    assert_eq!(prims.len(), 1);
+    match &prims[0] {
+        cadcraft_engine::doc::Prim::Fill(pts) => assert_eq!(pts.len(), 4),
+        other => panic!("expected a filled rectangle footprint, got {other:?}"),
+    }
+}
+
+#[test]
+fn wedge_rejects_zero_and_degenerate_sizes_without_panicking() {
+    let mut s = Session::new();
+    for p in [
+        json!({ "corner": [0, 0, 0], "size": [0, 1, 1] }),
+        json!({ "corner": [0, 0, 0], "size": [1, 0, 1] }),
+        json!({ "corner": [0, 0, 0], "size": [1, 1, 0] }),
+        json!({ "corner": [0, 0, 0], "corner2": [0, 5, 5] }),
+        json!({ "corner": [f64::NAN, 0, 0], "size": [1, 1, 1] }),
+        json!({ "corner": [0, 0, 0], "size": [f64::INFINITY, 1, 1] }),
+        json!({ "corner": [0, 0, 0] }),
+        json!({ "size": [1, 1, 1] }),
+        json!({}),
+    ] {
+        assert!(s.execute("wedge", &p).is_err(), "{p}");
+    }
+    assert!(wedge3d(&s).is_none(), "no wedge should have been created by any hostile input");
+}
+
+#[test]
+fn wedge_dxf_round_trips_through_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("wedge", &json!({ "corner": [1.5, -2.5, 0.25], "size": [3.0, 4.0, 5.0] })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let w = reopened
+        .model
+        .iter()
+        .find_map(|e| match &e.kind {
+            EntityKind::Wedge3d(w) => Some(w.clone()),
+            _ => None,
+        })
+        .expect("a Wedge3d after reopen");
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (1.5, -2.5, 0.25));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (3.0, 4.0, 5.0));
+}
+
+#[test]
+fn wedge_dxf_without_cadcraft_xdata_reads_as_a_plain_3dface() {
+    // A foreign 3DFACE (no CADCRAFT marker) must stay an ordinary Face3d, never be misread as
+    // a wedge, and must not be confused with a Box3d either.
+    let mut s = Session::new();
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert!(!reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Wedge3d(_))));
+    assert!(reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Box3d(_))));
+}
+
+#[test]
+fn wedge_and_box_both_in_one_file_round_trip_independently() {
+    // The 3DFACE-based CADCRAFT xdata markers (WEDGE3D vs BOX3D) must not cross-read.
+    let mut s = Session::new();
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap();
+    s.execute("box", &json!({ "corner": [10, 10, 10], "size": [2, 2, 2] })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let wedges = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Wedge3d(_))).count();
+    let boxes = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Box3d(_))).count();
+    assert_eq!(wedges, 1);
+    assert_eq!(boxes, 1);
+}
+
+#[test]
+fn wedge_move_transform_shifts_corner_but_leaves_size_unchanged() {
+    let mut s = Session::new();
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [2, 3, 4] })).unwrap();
+    let (h, _) = wedge3d(&s).unwrap();
+    s.execute("move", &json!({ "handles": [h], "from": [0, 0, 0], "to": [5, 5, 0] })).unwrap();
+    let (_, w) = wedge3d(&s).unwrap();
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (5.0, 5.0, 0.0));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (2.0, 3.0, 4.0));
 }
 
 // ---------------- UNION (box path; dispatched from `cmd::inquiry::regions::run_union`) ----------------
@@ -722,6 +842,7 @@ fn ucs_box_and_union_never_panic_through_the_crash_guard_under_hostile_params() 
         let _ = s.execute("ucs", &p);
         let _ = s.execute("cylinder", &p);
         let _ = s.execute("sphere", &p);
+        let _ = s.execute("wedge", &p);
     }
 }
 
