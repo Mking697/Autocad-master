@@ -1,6 +1,10 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint33:
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint34:
+> Phase 3 grew its 5th solid primitive — CONE/frustum, real AutoCAD geometry, same clean-room DXF
+> convention as the other 4 — and UCS-aware placement (axis-aligned current UCS honoured, a
+> tilted one cleanly refused) now covers all of box/cylinder/sphere/wedge uniformly. See
+> `plan/STATUS.md`'s Sprint34 entry for full detail; previous change: moderate (Sprint33:
 > Phase 3 grew its 4th solid primitive — WEDGE, AutoCAD's own real taper geometry, same clean-room
 > DXF convention as Box3d/Cylinder3d/Sphere3d — and BOX now honours the session's current UCS when
 > it's axis-aligned (World or a 90°-rotation/axis-flip of it), cleanly refusing a genuinely tilted
