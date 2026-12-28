@@ -310,6 +310,98 @@ fn cylinder_dxf_without_cadcraft_xdata_reads_as_a_plain_circle() {
     assert!(!reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Cylinder3d(_))));
 }
 
+// ---------------- CYLINDER under a non-World UCS ----------------
+
+#[test]
+fn cylinder_under_world_ucs_is_unchanged_from_before() {
+    // Non-regression: with no `ucs` command ever run, behaviour is byte-for-byte the pre-UCS-
+    // aware code path (World UCS, identity transform).
+    let mut s = Session::new();
+    let r = s.execute("cylinder", &json!({ "base": [1, 2, 3], "radius": 5.0, "height": 10.0 })).unwrap();
+    let (h, c) = cylinder3d(&s).expect("a Cylinder3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (1.0, 2.0, 3.0));
+    assert_eq!(c.radius, 5.0);
+    assert_eq!(c.height, 10.0);
+}
+
+#[test]
+fn cylinder_under_90_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // UCS rotated 90 degrees about Z: local +X -> world +Y, local +Y -> world -X.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(10.0, 0.0, 0.0), x_axis: Vec3::new(0.0, 1.0, 0.0), y_axis: Vec3::new(-1.0, 0.0, 0.0) };
+    s.execute("cylinder", &json!({ "base": [2, 3, 0], "radius": 1.0, "height": 1.0 })).unwrap();
+    let (_, c) = cylinder3d(&s).expect("a Cylinder3d entity");
+    // local (2,3,0) -> world origin + x_axis*2 + y_axis*3 = (10,0,0) + (0,2,0) + (-3,0,0) = (7,2,0)
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (7.0, 2.0, 0.0));
+}
+
+#[test]
+fn cylinder_under_180_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // 180 degrees about Z: local +X -> world -X, local +Y -> world -Y.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(5.0, 5.0, 0.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, -1.0, 0.0) };
+    s.execute("cylinder", &json!({ "base": [1, 2, 0], "radius": 1.0, "height": 1.0 })).unwrap();
+    let (_, c) = cylinder3d(&s).expect("a Cylinder3d entity");
+    // local (1,2,0) -> (5,5,0) + (-1,0,0) + (0,-2,0) = (4,3,0)
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (4.0, 3.0, 0.0));
+}
+
+#[test]
+fn cylinder_under_270_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // 270 degrees about Z (i.e. -90): local +X -> world -Y, local +Y -> world +X.
+    s.state_mut().unwrap().ucs.current = Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.0, -1.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) };
+    s.execute("cylinder", &json!({ "base": [2, 3, 0], "radius": 1.0, "height": 1.0 })).unwrap();
+    let (_, c) = cylinder3d(&s).expect("a Cylinder3d entity");
+    // local (2,3,0) -> (0,-2,0) + (3,0,0) = (3,-2,0)
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (3.0, -2.0, 0.0));
+}
+
+#[test]
+fn cylinder_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    assert!(s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("cylinder", &json!({ "base": [3, 2, 0], "radius": 1.0, "height": 1.0 })).unwrap();
+    let (_, c) = cylinder3d(&s).expect("a Cylinder3d entity");
+    // local (3,2,0) -> (1,1,1) + (-3,0,0) + (0,2,0) = (-2,3,1)
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (-2.0, 3.0, 1.0));
+}
+
+#[test]
+fn cylinder_under_non_axis_aligned_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
+    let err = s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 1.0, "height": 1.0 })).unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
+    assert!(cylinder3d(&s).is_none(), "no cylinder should have been created under a tilted UCS");
+}
+
+#[test]
+fn cylinder_never_panics_under_hostile_or_degenerate_ucs_state() {
+    for u in [
+        Ucs { origin: Vec3::new(f64::NAN, 0.0, 0.0), x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(f64::INFINITY, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::ZERO, y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.5, 0.5, 0.5), y_axis: Vec3::new(-0.5, 0.5, 0.5) },
+    ] {
+        let mut s = Session::new();
+        s.state_mut().unwrap().ucs.current = u;
+        let r = s.execute("cylinder", &json!({ "base": [1, 2, 3], "radius": 4.0, "height": 5.0 }));
+        if r.is_err() {
+            assert!(cylinder3d(&s).is_none());
+        } else if let Some((_, c)) = cylinder3d(&s) {
+            assert!(c.is_valid());
+        }
+    }
+}
+
 // ---------------- SPHERE ----------------
 
 #[test]
@@ -371,6 +463,88 @@ fn sphere_dxf_round_trips_through_save_and_reopen() {
         .expect("a Sphere3d after reopen");
     assert_eq!((sp.center.x, sp.center.y, sp.center.z), (2.5, -1.0, 0.5));
     assert_eq!(sp.radius, 9.0);
+}
+
+// ---------------- SPHERE under a non-World UCS ----------------
+
+#[test]
+fn sphere_under_world_ucs_is_unchanged_from_before() {
+    let mut s = Session::new();
+    let r = s.execute("sphere", &json!({ "center": [1, 2, 3], "radius": 4.0 })).unwrap();
+    let (h, sp) = sphere3d(&s).expect("a Sphere3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((sp.center.x, sp.center.y, sp.center.z), (1.0, 2.0, 3.0));
+    assert_eq!(sp.radius, 4.0);
+}
+
+#[test]
+fn sphere_under_90_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(10.0, 0.0, 0.0), x_axis: Vec3::new(0.0, 1.0, 0.0), y_axis: Vec3::new(-1.0, 0.0, 0.0) };
+    s.execute("sphere", &json!({ "center": [2, 3, 0], "radius": 1.0 })).unwrap();
+    let (_, sp) = sphere3d(&s).expect("a Sphere3d entity");
+    assert_eq!((sp.center.x, sp.center.y, sp.center.z), (7.0, 2.0, 0.0));
+}
+
+#[test]
+fn sphere_under_180_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(5.0, 5.0, 0.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, -1.0, 0.0) };
+    s.execute("sphere", &json!({ "center": [1, 2, 0], "radius": 1.0 })).unwrap();
+    let (_, sp) = sphere3d(&s).expect("a Sphere3d entity");
+    assert_eq!((sp.center.x, sp.center.y, sp.center.z), (4.0, 3.0, 0.0));
+}
+
+#[test]
+fn sphere_under_270_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current = Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.0, -1.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) };
+    s.execute("sphere", &json!({ "center": [2, 3, 0], "radius": 1.0 })).unwrap();
+    let (_, sp) = sphere3d(&s).expect("a Sphere3d entity");
+    assert_eq!((sp.center.x, sp.center.y, sp.center.z), (3.0, -2.0, 0.0));
+}
+
+#[test]
+fn sphere_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    assert!(s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("sphere", &json!({ "center": [3, 2, 0], "radius": 1.0 })).unwrap();
+    let (_, sp) = sphere3d(&s).expect("a Sphere3d entity");
+    assert_eq!((sp.center.x, sp.center.y, sp.center.z), (-2.0, 3.0, 1.0));
+}
+
+#[test]
+fn sphere_under_non_axis_aligned_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
+    let err = s.execute("sphere", &json!({ "center": [0, 0, 0], "radius": 1.0 })).unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
+    assert!(sphere3d(&s).is_none(), "no sphere should have been created under a tilted UCS");
+}
+
+#[test]
+fn sphere_never_panics_under_hostile_or_degenerate_ucs_state() {
+    for u in [
+        Ucs { origin: Vec3::new(f64::NAN, 0.0, 0.0), x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(f64::INFINITY, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::ZERO, y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.5, 0.5, 0.5), y_axis: Vec3::new(-0.5, 0.5, 0.5) },
+    ] {
+        let mut s = Session::new();
+        s.state_mut().unwrap().ucs.current = u;
+        let r = s.execute("sphere", &json!({ "center": [1, 2, 3], "radius": 4.0 }));
+        if r.is_err() {
+            assert!(sphere3d(&s).is_none());
+        } else if let Some((_, sp)) = sphere3d(&s) {
+            assert!(sp.is_valid());
+        }
+    }
 }
 
 #[test]
@@ -644,6 +818,109 @@ fn cone_move_transform_shifts_base_center_and_scales_both_radii() {
     assert_eq!(c.base_radius, 2.0);
     assert_eq!(c.top_radius, 1.0);
     assert_eq!(c.height, 5.0);
+}
+
+// ---------------- WEDGE under a non-World UCS ----------------
+
+#[test]
+fn wedge_under_world_ucs_is_unchanged_from_before() {
+    // Non-regression: with no `ucs` command ever run, behaviour is byte-for-byte the pre-UCS-
+    // aware code path (World UCS, identity transform).
+    let mut s = Session::new();
+    let r = s.execute("wedge", &json!({ "corner": [1, 2, 3], "size": [4, 5, 6] })).unwrap();
+    let (h, w) = wedge3d(&s).expect("a Wedge3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (1.0, 2.0, 3.0));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (4.0, 5.0, 6.0));
+}
+
+#[test]
+fn wedge_under_90_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // UCS rotated 90 degrees about Z: local +X -> world +Y, local +Y -> world -X.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(10.0, 0.0, 0.0), x_axis: Vec3::new(0.0, 1.0, 0.0), y_axis: Vec3::new(-1.0, 0.0, 0.0) };
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [2, 3, 1] })).unwrap();
+    let (_, w) = wedge3d(&s).expect("a Wedge3d entity");
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (7.0, 0.0, 0.0));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (3.0, 2.0, 1.0));
+}
+
+#[test]
+fn wedge_under_180_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // 180 degrees about Z: local +X -> world -X, local +Y -> world -Y.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(5.0, 5.0, 0.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, -1.0, 0.0) };
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [2, 4, 1] })).unwrap();
+    let (_, w) = wedge3d(&s).expect("a Wedge3d entity");
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (3.0, 1.0, 0.0));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (2.0, 4.0, 1.0));
+}
+
+#[test]
+fn wedge_under_270_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // 270 degrees about Z (i.e. -90): local +X -> world -Y, local +Y -> world +X.
+    s.state_mut().unwrap().ucs.current = Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.0, -1.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) };
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [2, 3, 1] })).unwrap();
+    let (_, w) = wedge3d(&s).expect("a Wedge3d entity");
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (0.0, -2.0, 0.0));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (3.0, 2.0, 1.0));
+}
+
+#[test]
+fn wedge_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // X flipped relative to World, Y unchanged — same axis-flip case as `box`'s own test.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    assert!(s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [3, 2, 1] })).unwrap();
+    let (_, w) = wedge3d(&s).expect("a Wedge3d entity");
+    assert_eq!((w.corner.x, w.corner.y, w.corner.z), (-2.0, 1.0, 0.0));
+    assert_eq!((w.size.x, w.size.y, w.size.z), (3.0, 2.0, 1.0));
+}
+
+#[test]
+fn wedge_under_non_axis_aligned_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    // A genuine 45-degree UCS: neither axis is a signed unit vector along a world axis.
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
+    let err = s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
+    assert!(wedge3d(&s).is_none(), "no wedge should have been created under a tilted UCS");
+}
+
+#[test]
+fn wedge_under_arbitrary_from_origin_x_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [2, -3, 1], "xAxis": [1, 2, 3] })).unwrap();
+    assert!(s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).is_err());
+    assert!(wedge3d(&s).is_none());
+}
+
+#[test]
+fn wedge_never_panics_under_hostile_or_degenerate_ucs_state() {
+    // Hand-corrupt the current UCS directly (bypassing `ucs`'s own validation) to simulate a
+    // somehow-corrupted session state, and make sure `wedge` never panics regardless.
+    for u in [
+        Ucs { origin: Vec3::new(f64::NAN, 0.0, 0.0), x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(f64::INFINITY, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::ZERO, y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.5, 0.5, 0.5), y_axis: Vec3::new(-0.5, 0.5, 0.5) },
+    ] {
+        let mut s = Session::new();
+        s.state_mut().unwrap().ucs.current = u;
+        let r = s.execute("wedge", &json!({ "corner": [1, 2, 3], "size": [4, 5, 6] }));
+        if r.is_err() {
+            assert!(wedge3d(&s).is_none());
+        } else if let Some((_, w)) = wedge3d(&s) {
+            assert!(w.is_valid());
+        }
+    }
 }
 
 // ---------------- UNION (box path; dispatched from `cmd::inquiry::regions::run_union`) ----------------

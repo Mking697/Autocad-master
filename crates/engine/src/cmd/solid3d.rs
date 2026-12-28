@@ -26,18 +26,17 @@
 //! - `ucs`'s current/named state persists through DXF/DWG save/reopen (see `crate::ucs`'s own
 //!   doc comment for the exact header variables and table used); `BOX`'s own corner/size still
 //!   stay in WCS regardless of the current UCS — unrelated to persistence, see below.
-//! - `box` always creates an axis-aligned [`cadcraft_doc::Box3d`] in WCS coordinates; the
-//!   current UCS does not yet rotate it (a real UCS-aligned box needs a 3D-rotated entity kind,
-//!   which this slice's `Box3d` deliberately doesn't carry — axis-aligned only, see its own doc
-//!   comment). `at`/`corner2` are read as plain `[x, y, z]` world coordinates.
-//! - `cylinder` always creates an upright, axis-aligned [`cadcraft_doc::Cylinder3d`] (base centre,
-//!   radius, height along +Z) — AutoCAD's simplest CYLINDER case; no elliptical or tilted
-//!   cylinder yet, same WCS-only, UCS-unaware scope as `box`.
-//! - `sphere` creates a [`cadcraft_doc::Sphere3d`] (centre, radius); it has no orientation to
-//!   begin with, so the UCS question doesn't apply to it.
-//! - `wedge` always creates an axis-aligned [`cadcraft_doc::Wedge3d`] in WCS coordinates, the
-//!   same way `box` does (and with the same UCS caveat: not yet UCS-rotated). `corner`/`size`
-//!   are read exactly like `box`'s own.
+//! - `box`/`cylinder`/`sphere`/`wedge` all honour an axis-aligned current UCS the same way: their
+//!   point/center/corner parameters are read in the session's current UCS's local frame and
+//!   transformed into WCS (`ucs_to_wcs_point`) whenever that UCS is `Ucs::WORLD` or any
+//!   90-degree-rotation/axis-flip of it (`Ucs::is_axis_aligned`); a genuinely tilted UCS is
+//!   refused with a clear, named error rather than silently producing wrong or rotated geometry
+//!   — none of `Box3d`/`Cylinder3d`/`Sphere3d`/`Wedge3d` carry a 3D rotation, so that's the limit
+//!   of what they can represent. `box`/`wedge` additionally re-derive their extent/size from the
+//!   transformed near and far corners (handling axis-flip sign correctly, since the transform is
+//!   affine); `cylinder`/`sphere` only reposition their single point — a radius/height is never
+//!   negative in either frame, so no sign handling applies to them. `sphere`'s radius has no
+//!   orientation either way, so only its center's position is ever in question.
 //! - `union`'s box path only accepts [`cadcraft_doc::Box3d`]/[`cadcraft_doc::BoxUnion`] sources
 //!   (CADCraft's only solid kinds so far) and combines them by AABB-based CSG
 //!   (`Box3d::intersection`, `BoxUnion::volume`'s inclusion-exclusion) — correct boolean
@@ -202,10 +201,39 @@ fn run_box(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------------- CYLINDER ----------------
 
+/// Transform a single point parameter (`base`/`center`) through the session's current UCS,
+/// exactly mirroring `run_box`'s own boundary: World is an identity fast path, any other
+/// axis-aligned UCS (90-degree rotation and/or axis-flip) transforms the point into WCS via
+/// [`ucs_to_wcs_point`], and a genuinely tilted UCS is refused with a clear, named error rather
+/// than silently placing the entity at the wrong point. Unlike `run_box`'s extent/size, a single
+/// point has no sign to get wrong, so no axis-flip sign handling is needed here — callers
+/// (`run_cylinder`/`run_sphere`) only need the repositioned point back.
+fn ucs_aware_point(s: &Session, cmd: &str, local: Vec3) -> Result<Vec3> {
+    let ucs = s.state()?.ucs.current.clone();
+    if ucs == Ucs::WORLD {
+        return Ok(local);
+    }
+    if ucs.is_axis_aligned() {
+        return Ok(ucs_to_wcs_point(&ucs, local));
+    }
+    Err(bad(
+        cmd,
+        format!(
+            "the current UCS is not WCS-axis-aligned (not World and not a 90-degree rotation/axis-flip of it); \
+             `{cmd}` cannot yet create a UCS-tilted solid. \
+             Reset to World (or an axis-aligned UCS) before using `{cmd}`, or give coordinates already in WCS."
+        ),
+    ))
+}
+
 fn run_cylinder(s: &mut Session, p: &Value) -> Result<Value> {
     let base = vec3_param(p, "base").ok_or_else(|| bad("cylinder", "`base` ([x, y, z]) is required"))?;
     let radius = p.get("radius").and_then(Value::as_f64).ok_or_else(|| bad("cylinder", "`radius` (number) is required"))?;
     let height = p.get("height").and_then(Value::as_f64).ok_or_else(|| bad("cylinder", "`height` (number) is required"))?;
+    // `base` is given in the session's current UCS, matching `run_box`'s own convention (see its
+    // doc comment). A radius/height is never negative in either frame, so — unlike `box`'s
+    // extent/size — no axis-flip sign handling is needed; only the base point needs repositioning.
+    let base = ucs_aware_point(s, "cylinder", base)?;
     let c = Cylinder3d { base_center: base, radius, height };
     if !c.is_valid() {
         return Err(bad("cylinder", "`radius` and `height` must both be finite and strictly positive"));
@@ -219,6 +247,9 @@ fn run_cylinder(s: &mut Session, p: &Value) -> Result<Value> {
 fn run_sphere(s: &mut Session, p: &Value) -> Result<Value> {
     let center = vec3_param(p, "center").ok_or_else(|| bad("sphere", "`center` ([x, y, z]) is required"))?;
     let radius = p.get("radius").and_then(Value::as_f64).ok_or_else(|| bad("sphere", "`radius` (number) is required"))?;
+    // `center` is given in the session's current UCS, same convention as `box`/`cylinder`. A
+    // sphere has no orientation to begin with, so only its single point needs repositioning.
+    let center = ucs_aware_point(s, "sphere", center)?;
     let sph = Sphere3d { center, radius };
     if !sph.is_valid() {
         return Err(bad("sphere", "`radius` must be finite and strictly positive"));
@@ -237,6 +268,31 @@ fn run_wedge(s: &mut Session, p: &Value) -> Result<Value> {
         Vec3::new(c2.x - corner.x, c2.y - corner.y, c2.z - corner.z)
     } else {
         return Err(bad("wedge", "`size` ([dx, dy, dz]) or `corner2` ([x, y, z]) is required"));
+    };
+    // `corner`/`size` are given in the session's current UCS, exactly like `run_box`'s own
+    // corner/size (wedge has the same corner+size extent shape as box, with the taper always
+    // along the UCS's local +X). Duplicated rather than extracted into a shared helper with
+    // `run_box`: `run_box`'s own body is untouched by this change (see this file's own
+    // instructions), and the two differ in entity kind, so inlining avoids any risk of altering
+    // `run_box`'s already-tested behaviour.
+    let ucs = s.state()?.ucs.current.clone();
+    let (corner, size) = if ucs == Ucs::WORLD {
+        (corner, size)
+    } else if ucs.is_axis_aligned() {
+        // Transform both the near corner and the opposite corner (corner + size) through the
+        // UCS, then re-derive size from the two transformed WCS points — handles axis-flip sign
+        // flips correctly, exactly as `run_box` does, since the transform is affine.
+        let far = Vec3::new(corner.x + size.x, corner.y + size.y, corner.z + size.z);
+        let wcs_corner = ucs_to_wcs_point(&ucs, corner);
+        let wcs_far = ucs_to_wcs_point(&ucs, far);
+        (wcs_corner, wcs_far - wcs_corner)
+    } else {
+        return Err(bad(
+            "wedge",
+            "the current UCS is not WCS-axis-aligned (not World and not a 90-degree rotation/axis-flip of it); \
+             `wedge` cannot yet create a UCS-tilted solid — Wedge3d only represents axis-aligned wedges. \
+             Reset to World (or an axis-aligned UCS) before using `wedge`, or give coordinates already in WCS.",
+        ));
     };
     // Same re-anchor-to-minimum-corner convention as `box`: `size`/`corner2` may point in any
     // direction, so the wedge always ends up with a positive extent and the true minimum corner.
