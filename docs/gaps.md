@@ -1,6 +1,13 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint31:
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint32:
+> Phase 3's UCS now persists through real DXF and DWG save/reopen (the current UCS as
+> `$UCSNAME`/`$UCSORG`/`$UCSXDIR`/`$UCSYDIR` header variables, the named table through DXF's real
+> `UCS` symbol table, which already existed in the writer/reader and just needed engine-side
+> wiring) — closes Sprint30's own disclosed gap. Also proved (zero bugs, zero code changes
+> needed) that the existing 2D canvas already renders Box3d/Cylinder3d/Sphere3d/BoxUnion
+> footprints correctly through its generic `prims()` fallback. See `plan/STATUS.md`'s Sprint32
+> entry for full detail; previous change: moderate (Sprint31:
 > Phase 3 grew its 2nd/3rd solid primitives — CYLINDER and SPHERE, following Box3d's exact
 > pattern (DXF round trip as a real CIRCLE + CADCRAFT xdata, never fabricated ACIS) — and real
 > exact SUBTRACT/INTERSECT for axis-aligned boxes (6-slab box-difference for SUBTRACT, pairwise
