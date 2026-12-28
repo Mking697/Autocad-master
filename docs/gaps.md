@@ -1,6 +1,13 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint30:
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint31:
+> Phase 3 grew its 2nd/3rd solid primitives — CYLINDER and SPHERE, following Box3d's exact
+> pattern (DXF round trip as a real CIRCLE + CADCRAFT xdata, never fabricated ACIS) — and real
+> exact SUBTRACT/INTERSECT for axis-aligned boxes (6-slab box-difference for SUBTRACT, pairwise
+> AABB distribution for INTERSECT, both wired into the existing union/intersect/subtract commands,
+> no new command ids). Cylinder/sphere don't yet participate in boolean ops (disclosed). See
+> `plan/STATUS.md`'s Sprint31 entry for full detail; Phase 3 remains a small single-digit % of its
+> full scope; previous change: moderate (Sprint30:
 > F14's system-printer item landed — real OS printer names now enumerate (read-only, no unsafe
 > code) into the Plot/Page Setup device list, closing F14's one remaining non-3D-blocked item
 > (actual OS print-spooler delivery still needs unsafe Win32/CUPS FFI this repo forbids, disclosed
