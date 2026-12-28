@@ -202,6 +202,11 @@ fn run_union(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_intersect(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
+    // Same box-aware dispatch as UNION: a selection containing a Box3d/BoxUnion goes through the
+    // AABB-based solid path instead of this file's region-only merge.
+    if super::super::solid3d::any_box(s, &hs) {
+        return super::super::solid3d::run_box_intersect(s, &hs);
+    }
     fold(s, &hs, Op::Intersect)
 }
 
@@ -211,6 +216,11 @@ fn handles(p: &Value, key: &str) -> Result<Vec<Handle>> {
 }
 
 fn subtract(s: &mut Session, from: &[Handle], remove: &[Handle]) -> Result<Value> {
+    // Same box-aware dispatch as UNION/INTERSECT: a selection containing a Box3d/BoxUnion goes
+    // through the AABB-based box-difference path instead of this function's region-only merge.
+    if super::super::solid3d::any_box(s, &from.iter().chain(remove).copied().collect::<Vec<_>>()) {
+        return super::super::solid3d::run_box_subtract(s, from, remove);
+    }
     let (a, b) = (regions(s, from)?, regions(s, remove)?);
     let Some(((h0, first), rest)) = a.split_first() else { return Err(other("Select regions to subtract from.")) };
     let mut acc = first.clone();

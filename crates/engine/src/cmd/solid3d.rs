@@ -19,6 +19,23 @@
 //!   (CADCraft's only solid kinds so far) and combines them by AABB-based CSG
 //!   (`Box3d::intersection`, `BoxUnion::volume`'s inclusion-exclusion) — correct boolean
 //!   containment/volume math for axis-aligned boxes, not a general BREP/NURBS kernel.
+//!
+//! `intersect` and `subtract` extend the same box path ([`run_box_intersect`],
+//! [`run_box_subtract`]), dispatched from `cmd::inquiry::regions` exactly like `union`'s:
+//! - **INTERSECT** distributes pairwise `Box3d::intersection` across every source box of every
+//!   selected target (a target is one box for a `Box3d`, or all its member boxes for a
+//!   `BoxUnion`), so `intersect(A, B1 ∪ B2) = (A∩B1) ∪ (A∩B2)` comes out exact, not just the
+//!   single-box-per-target case.
+//! - **SUBTRACT** is the harder case: subtracting one AABB from another isn't always another
+//!   single AABB, so [`subtract_box`] splits the minuend into up to 6 axis-aligned slabs around
+//!   the overlap (a well-known, exact box-difference decomposition — see its own doc comment for
+//!   the proof) and keeps only the non-degenerate remainder pieces. Multiple subtrahends are
+//!   applied one at a time, re-splitting every surviving fragment; the result is stored as a
+//!   `BoxUnion` of the remaining fragments (or a single `Box3d` when exactly one survives) —
+//!   `BoxUnion` already holds an arbitrary box list, so this is a correct, exact reuse, not a new
+//!   kind. `MAX_SPLIT_PIECES`/`MAX_INTERSECT_BOXES` bound the fragment count against hostile
+//!   input (many subtrahends can split exponentially); past the cap the command refuses cleanly
+//!   rather than allocating unbounded memory.
 
 use cadcraft_doc::{Box3d, BoxUnion, EntityKind, Handle};
 use cadcraft_geom::Vec3;
@@ -155,6 +172,181 @@ pub(crate) fn run_box_union(s: &mut Session, hs: &[Handle]) -> Result<Value> {
     for h in hs {
         dm.remove_entity(*h);
     }
+    let handle = s.add_entity(EntityKind::BoxUnion(union))?;
+    Ok(
+        json!({ "handle": handle.hex(), "boundsCorner": [bounds.corner.x, bounds.corner.y, bounds.corner.z], "boundsSize": [bounds.size.x, bounds.size.y, bounds.size.z], "volume": volume }),
+    )
+}
+
+// ---------------- INTERSECT (box path; dispatched from `cmd::inquiry::regions::run_intersect`) ----------------
+
+/// Most boxes a single INTERSECT may ever produce (pairwise distribution over `BoxUnion`
+/// members can multiply, not just add, box counts) — a hostile/huge selection refuses cleanly
+/// instead of allocating unbounded memory.
+const MAX_INTERSECT_BOXES: usize = 1_000;
+
+/// `handles[0] ∩ handles[1] ∩ … ∩ handles[n-1]`, exact for axis-aligned boxes. Each target
+/// contributes its own *region* (a lone box, or a `BoxUnion`'s full member list understood as
+/// their union); the N-way intersection is formed by repeatedly distributing
+/// `Box3d::intersection` over every pair of surviving box from the running result and the next
+/// target's boxes — `A ∩ (B1 ∪ B2) = (A∩B1) ∪ (A∩B2)` — so a `BoxUnion` input is handled
+/// correctly, not flattened into a meaningless box soup.
+pub(crate) fn run_box_intersect(s: &mut Session, hs: &[Handle]) -> Result<Value> {
+    if hs.len() < 2 {
+        return Err(bad("intersect", "`intersect` needs at least 2 objects (Box3d or BoxUnion)"));
+    }
+    let d = s.doc()?;
+    let mut groups: Vec<Vec<Box3d>> = Vec::with_capacity(hs.len());
+    for h in hs {
+        let e = d.entity(*h).ok_or_else(|| bad("intersect", format!("no such object `{}`", h.hex())))?;
+        let bs = boxes_of(&e.kind).ok_or_else(|| bad("intersect", "every object to intersect must be a Box3d or BoxUnion"))?;
+        groups.push(bs);
+    }
+    let mut groups = groups.into_iter();
+    // `hs.len() >= 2` was checked above, so `groups` has at least 2 entries and this never fires.
+    let Some(mut result) = groups.next() else { return Err(bad("intersect", "`intersect` needs at least 2 objects (Box3d or BoxUnion)")) };
+    for g in groups {
+        if result.is_empty() {
+            break; // already empty: no overlap can ever reappear from further distribution.
+        }
+        let mut next = Vec::new();
+        for a in &result {
+            for b in &g {
+                if let Some(ix) = a.intersection(b) {
+                    next.push(ix);
+                }
+            }
+            if next.len() > MAX_INTERSECT_BOXES {
+                return Err(bad("intersect", format!("too many boxes to intersect ({} > {MAX_INTERSECT_BOXES})", next.len())));
+            }
+        }
+        result = next;
+    }
+    let dm = s.doc_mut()?;
+    for h in hs {
+        dm.remove_entity(*h);
+    }
+    if result.is_empty() {
+        return Ok(json!({ "handle": Value::Null, "message": "The result is empty: the boxes don't overlap and were erased." }));
+    }
+    if result.len() == 1 {
+        let b = result.remove(0);
+        let volume = b.size.x * b.size.y * b.size.z;
+        let (corner, size) = (b.corner, b.size);
+        let handle = s.add_entity(EntityKind::Box3d(b))?;
+        return Ok(
+            json!({ "handle": handle.hex(), "boundsCorner": [corner.x, corner.y, corner.z], "boundsSize": [size.x, size.y, size.z], "volume": volume }),
+        );
+    }
+    let union = BoxUnion { boxes: result };
+    let bounds = union.bounds().ok_or_else(|| EngineError::Other("intersect produced no geometry".into()))?;
+    let volume = union.volume();
+    let handle = s.add_entity(EntityKind::BoxUnion(union))?;
+    Ok(
+        json!({ "handle": handle.hex(), "boundsCorner": [bounds.corner.x, bounds.corner.y, bounds.corner.z], "boundsSize": [bounds.size.x, bounds.size.y, bounds.size.z], "volume": volume }),
+    )
+}
+
+// ---------------- SUBTRACT (box path; dispatched from `cmd::inquiry::regions::run_subtract`) ----------------
+
+/// Most fragments a single SUBTRACT may ever keep: each subtrahend can split every surviving
+/// fragment into up to 6 pieces, so N subtrahends can multiply the count by up to 6^N — a
+/// hostile/huge selection refuses cleanly instead of growing unbounded memory.
+const MAX_SPLIT_PIECES: usize = 10_000;
+
+/// `m \ s`: the exact axis-aligned remainder of box `m` after removing its overlap with box `s`.
+///
+/// A box minus a box is not generally a single box (think of punching a hole through the middle
+/// of a face), so when the two overlap this slices `m` into up to 6 axis-aligned slabs around
+/// the overlap region `ov = m ∩ s`, a standard, exact box-difference decomposition:
+///
+/// - 2 "outer" slabs spanning `m`'s full Y/Z extent, to the left/right of `ov` on X;
+/// - 2 "middle" slabs spanning `ov`'s X range and `m`'s full Z extent, below/above `ov` on Y;
+/// - 2 "inner" slabs spanning `ov`'s X and Y range, below/above `ov` on Z.
+///
+/// Every point of `m` outside `ov` falls in exactly one slab (whichever axis first takes it
+/// outside `ov`'s range, checked X then Y then Z), so the slabs exactly tile `m \ ov` with no
+/// overlap and no gap; summing their volumes algebraically telescopes to
+/// `volume(m) - volume(ov)` for any interval lengths, not just the test cases checked here.
+/// Degenerate (zero-width) slabs — e.g. when `s` fully contains `m` on some axis — are dropped
+/// via [`Box3d::is_valid`], so a fully-contained `m` correctly yields no pieces at all.
+fn subtract_box(m: &Box3d, s: &Box3d) -> Vec<Box3d> {
+    let Some(ov) = m.intersection(s) else { return vec![m.clone()] };
+    let (mc, mm) = (m.corner, m.max_corner());
+    let (oc, om) = (ov.corner, ov.max_corner());
+    let mut pieces = vec![
+        // X- slab: full Y/Z extent of `m`, X from `m`'s low face to the overlap's low face.
+        Box3d { corner: mc, size: Vec3::new(oc.x - mc.x, mm.y - mc.y, mm.z - mc.z) },
+        // X+ slab: full Y/Z extent of `m`, X from the overlap's high face to `m`'s high face.
+        Box3d { corner: Vec3::new(om.x, mc.y, mc.z), size: Vec3::new(mm.x - om.x, mm.y - mc.y, mm.z - mc.z) },
+        // Y- slab: overlap's X range, full Z extent of `m`, Y below the overlap.
+        Box3d { corner: Vec3::new(oc.x, mc.y, mc.z), size: Vec3::new(om.x - oc.x, oc.y - mc.y, mm.z - mc.z) },
+        // Y+ slab: overlap's X range, full Z extent of `m`, Y above the overlap.
+        Box3d { corner: Vec3::new(oc.x, om.y, mc.z), size: Vec3::new(om.x - oc.x, mm.y - om.y, mm.z - mc.z) },
+        // Z- slab: overlap's X and Y range, Z below the overlap.
+        Box3d { corner: Vec3::new(oc.x, oc.y, mc.z), size: Vec3::new(om.x - oc.x, om.y - oc.y, oc.z - mc.z) },
+        // Z+ slab: overlap's X and Y range, Z above the overlap.
+        Box3d { corner: Vec3::new(oc.x, oc.y, om.z), size: Vec3::new(om.x - oc.x, om.y - oc.y, mm.z - om.z) },
+    ];
+    pieces.retain(Box3d::is_valid);
+    pieces
+}
+
+/// `from` minus `remove`, exact for axis-aligned boxes: each target contributes its own box list
+/// (as [`run_box_intersect`] does), every minuend box is split by [`subtract_box`] against every
+/// subtrahend box in turn (each subtrahend re-splits every fragment surviving so far), and the
+/// union of whatever fragments remain is the result. Fragments produced by splitting the *same*
+/// minuend are always mutually disjoint by construction (the slabs above tile without overlap);
+/// fragments from *different* original minuends can still overlap if the `from` selection itself
+/// had overlapping boxes, in which case the result `BoxUnion`'s `volume()` inherits that type's
+/// own disclosed 3+-overlap limitation — unchanged behaviour, not a new one introduced here.
+pub(crate) fn run_box_subtract(s: &mut Session, from: &[Handle], remove: &[Handle]) -> Result<Value> {
+    let d = s.doc()?;
+    let mut minuends = Vec::new();
+    for h in from {
+        let e = d.entity(*h).ok_or_else(|| bad("subtract", format!("no such object `{}`", h.hex())))?;
+        let bs = boxes_of(&e.kind).ok_or_else(|| bad("subtract", "every object to subtract from must be a Box3d or BoxUnion"))?;
+        minuends.extend(bs);
+    }
+    if minuends.is_empty() {
+        return Err(bad("subtract", "`subtract` needs at least one Box3d/BoxUnion to subtract from"));
+    }
+    let mut subtrahends = Vec::new();
+    for h in remove {
+        let e = d.entity(*h).ok_or_else(|| bad("subtract", format!("no such object `{}`", h.hex())))?;
+        let bs = boxes_of(&e.kind).ok_or_else(|| bad("subtract", "every object to subtract must be a Box3d or BoxUnion"))?;
+        subtrahends.extend(bs);
+    }
+    let mut result = minuends;
+    for sub in &subtrahends {
+        let mut next = Vec::with_capacity(result.len());
+        for m in &result {
+            next.extend(subtract_box(m, sub));
+            if next.len() > MAX_SPLIT_PIECES {
+                return Err(bad("subtract", format!("too many fragments from box subtraction (> {MAX_SPLIT_PIECES})")));
+            }
+        }
+        result = next;
+    }
+    let dm = s.doc_mut()?;
+    for h in from.iter().chain(remove) {
+        dm.remove_entity(*h);
+    }
+    if result.is_empty() {
+        return Ok(json!({ "handle": Value::Null, "message": "The result is empty: the boxes were erased." }));
+    }
+    if result.len() == 1 {
+        let b = result.remove(0);
+        let volume = b.size.x * b.size.y * b.size.z;
+        let (corner, size) = (b.corner, b.size);
+        let handle = s.add_entity(EntityKind::Box3d(b))?;
+        return Ok(
+            json!({ "handle": handle.hex(), "boundsCorner": [corner.x, corner.y, corner.z], "boundsSize": [size.x, size.y, size.z], "volume": volume }),
+        );
+    }
+    let union = BoxUnion { boxes: result };
+    let bounds = union.bounds().ok_or_else(|| EngineError::Other("subtract produced no geometry".into()))?;
+    let volume = union.volume();
     let handle = s.add_entity(EntityKind::BoxUnion(union))?;
     Ok(
         json!({ "handle": handle.hex(), "boundsCorner": [bounds.corner.x, bounds.corner.y, bounds.corner.z], "boundsSize": [bounds.size.x, bounds.size.y, bounds.size.z], "volume": volume }),
