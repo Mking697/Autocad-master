@@ -13,7 +13,7 @@ use std::sync::Arc;
 use cadcraft_color::Rgb;
 use cadcraft_doc::{Drawing, Space};
 use cadcraft_geom::{Bounds2, Vec2};
-use cadcraft_render::{Sheet, build, paper, raster};
+use cadcraft_render::{Sheet, build_plot, paper, raster};
 use serde_json::Value;
 
 use crate::{IoError, PdfOptions, Result, pdf};
@@ -130,10 +130,22 @@ fn svg(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
     let Space::Model = space else {
         let (sheet, page) = sheet(d, space, &o)?;
         let transparency = o.plot_transparency.unwrap_or(page.plot_transparency);
-        // Built the same way `svg::export_window_with` builds it (not plot-style/lineweight
-        // aware for a layout, matching its existing behaviour exactly), just inlined here so
-        // the plot stamp (F14 PNG/SVG parity) can be added to the same list before export.
-        let mut list = build(d, space, &cadcraft_render::Options { transparency, ..cadcraft_render::Options::default() });
+        // A real plot (this is the `plot`/`exportpdf{output:"svg"}` hook, not the screen-export
+        // `svg::export` family) always honours the page setup's plot style table and lineweight
+        // setting, exactly as the PDF and PNG siblings in this same file do — never gated on the
+        // "Display plot styles" flag, which only affects on-screen display/export, not plotting
+        // (that flag is `style_table`'s own `!plotting` branch in `cadcraft-render`, never
+        // reached from `build_plot`). Previously this branch called `build` with a table-less,
+        // lineweight-less `Options`, silently matching `svg::export_window_with`'s screen
+        // semantics instead: a layout plotted to SVG dropped its plot style table (colours,
+        // screening, linetype/lineweight overrides, end/join/fill patterns) and its lineweights
+        // whenever "Display plot styles" happened to be off, and kept "do not plot" layers
+        // (`build` instead of `build_plot`) — all while the identical layout plotted to PDF or
+        // PNG through this same `plot` call got every one of those right.
+        let lineweights = o.lineweights.unwrap_or(page.lineweights);
+        let plot_style_table = cadcraft_doc::plot_style_table(d, &page.plot_style_table).map(Arc::new);
+        let ropts = cadcraft_render::Options { lineweights, plot_style_table, transparency, ..cadcraft_render::Options::default() };
+        let mut list = build_plot(d, space, &ropts);
         if let Some(st) = &o.stamp {
             // A layout's SVG is drawn 1:1 on its own paper (mm), so one physical millimetre is
             // one paper unit divided by `sheet.unit_mm` (mm per paper unit).
