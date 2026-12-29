@@ -281,6 +281,18 @@ fn first_center(d: &Drawing, hs: &[Handle]) -> Option<Vec2> {
     hs.first().and_then(|h| d.entity(*h)).map(|e| cadcraft_doc::entity_bounds(d, e, 0).center()).filter(|c| c.is_finite())
 }
 
+/// The nearest key point (Endpoint, Midpoint, Center, Geometric Center, Node, Quadrant,
+/// Insertion) of `objs` to `p`, within the usual pick aperture — `None` when `p` does not land
+/// on any feature of the array's own source objects (a plain nearby point is not a key point).
+fn nearest_key_point(s: &Session, objs: &[Handle], p: Vec2) -> Option<Vec2> {
+    if !p.is_finite() {
+        return None;
+    }
+    let d = s.doc().ok()?;
+    let tol = (s.pixel_size() * s.settings.pickbox.max(1.0) * 1.5).max(1e-6);
+    crate::snap::key_points_of(d, &s.space(), objs).into_iter().filter(|q| q.dist(p) <= tol).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)))
+}
+
 /// MAXARRAY: refuse an array of `items` copies of `objs` objects that would exceed the limit
 /// (instead of creating fewer copies than asked for).
 pub(crate) fn check_size(s: &Session, items: u64, objs: usize) -> Result<()> {
@@ -519,6 +531,8 @@ enum RStage {
     Main,
     Assoc,
     Base,
+    /// Base's Key point option: the next point must land on a key point of the source objects.
+    KeyPoint,
     /// COUnt: columns, then rows.
     CountCols,
     CountRows,
@@ -709,6 +723,7 @@ impl Interactive for RectM {
                 .default("eXit"),
             Assoc => assoc_prompt(self.assoc),
             Base => Prompt::new("Specify base point", Accept::POINT).kw(&["Key point"]).default("centroid"),
+            KeyPoint => Prompt::new("Specify key point", Accept::POINT),
             CountCols | ColsCount => cols(),
             CountRows | RowsCount => rows(),
             SpaceCols => dist("Specify the distance between columns", self.cs).kw(&["Unit cell"]),
@@ -758,9 +773,24 @@ impl Interactive for RectM {
                 self.base = self.centroid;
                 Main
             }
+            (Base, Input::Keyword(k)) if k == "Key point" => KeyPoint,
             (Base, Input::Keyword(_)) => {
-                s.echo("Key points are not available yet; specify a point.");
+                s.echo("Invalid option keyword.");
                 Base
+            }
+            (KeyPoint, Input::Point(p)) => match nearest_key_point(s, &self.objs, *p) {
+                Some(q) => {
+                    self.base = q;
+                    Main
+                }
+                None => {
+                    s.echo("Pick a point on one of the array's source objects.");
+                    KeyPoint
+                }
+            },
+            (KeyPoint, _) => {
+                s.echo("Requires a point on the source objects.");
+                KeyPoint
             }
             (CountCols | ColsCount, _) => match count(&i, self.cols, max_count(s, self.rows.saturating_mul(self.levels), n))? {
                 Some(c) => {
@@ -904,6 +934,9 @@ enum PStage {
     Main,
     Assoc,
     Base,
+    /// Base's/CenterBase's Key point option: the next point must land on a key point of the
+    /// source objects; `after_key_point` says which stage to return to.
+    KeyPoint,
     Items,
     Between,
     Fill,
@@ -939,6 +972,8 @@ struct PolarM {
     ls: f64,
     /// Base point: the point non-rotated copies are moved by (default: the first object's centre).
     base: Option<Vec2>,
+    /// Which stage [`PStage::KeyPoint`] returns to once a valid key point is given.
+    after_key_point: PStage,
 }
 
 impl Default for PolarM {
@@ -958,6 +993,7 @@ impl Default for PolarM {
             levels: 1,
             ls: 1.0,
             base: None,
+            after_key_point: PStage::Main,
         }
     }
 }
@@ -1113,6 +1149,7 @@ impl Interactive for PolarM {
         match self.stage {
             Center => Prompt::new("Specify center point of array", Accept::POINT).kw(&["Base point", "Axis of rotation"]),
             CenterBase | Base => Prompt::new("Specify base point", Accept::POINT).kw(&["Key point"]).default("centroid"),
+            KeyPoint => Prompt::new("Specify key point", Accept::POINT),
             Main => Prompt::new("Select grip to edit array", Accept::POINT)
                 .kw(&["ASsociative", "Base point", "Items", "Angle between", "Fill angle", "ROWs", "Levels", "ROTate items", "eXit"])
                 .default("eXit"),
@@ -1171,9 +1208,27 @@ impl Interactive for PolarM {
                 self.base = None;
                 if stage == CenterBase { Center } else { Main }
             }
+            (CenterBase | Base, Input::Keyword(k)) if k == "Key point" => {
+                self.after_key_point = if stage == CenterBase { Center } else { Main };
+                KeyPoint
+            }
             (CenterBase | Base, Input::Keyword(_)) => {
-                s.echo("Key points are not available yet; specify a point.");
+                s.echo("Invalid option keyword.");
                 stage
+            }
+            (KeyPoint, Input::Point(p)) => match nearest_key_point(s, &self.objs, *p) {
+                Some(q) => {
+                    self.base = Some(q);
+                    self.after_key_point
+                }
+                None => {
+                    s.echo("Pick a point on one of the array's source objects.");
+                    KeyPoint
+                }
+            },
+            (KeyPoint, _) => {
+                s.echo("Requires a point on the source objects.");
+                KeyPoint
             }
             (Items, _) => match count(&i, self.items, max_count(s, self.rows.saturating_mul(self.levels), n))? {
                 Some(c) => {
@@ -1420,5 +1475,76 @@ mod tests {
         let ArrayKind::Polar(created) = last_array(&s).kind else { panic!("not a polar array") };
         assert_eq!(created.items, 5, "the Items grip pick changed the count, not an error");
         assert!((created.fill - 360.0).abs() < 1e-6, "the fill angle is kept");
+    }
+
+    /// ARRAYRECT's Base point "Key point" option: the point must snap onto a key point
+    /// (Endpoint/Midpoint/Center…) of the array's own source objects, as AutoCAD's ARRAYRECT
+    /// documents ("Key point — specifies a valid constraint … on the source objects"), not be
+    /// used literally as typed — closing the "Key points are not available yet" stub.
+    #[test]
+    fn arrayrect_key_point_snaps_to_an_endpoint_of_the_source_objects() {
+        let mut s = Session::new();
+        let h = line_handle(&mut s, [0.0, 0.0], [10.0, 0.0]);
+        start_with(&mut s, "arrayrect", h);
+        s.input(Input::Keyword("Base point".into())).unwrap();
+        assert!(s.prompt_text().to_lowercase().contains("base point"), "{}", s.prompt_text());
+        s.input(Input::Keyword("Key point".into())).unwrap();
+        assert!(s.prompt_text().to_lowercase().contains("key point"), "{}", s.prompt_text());
+        // Typed near the line's far endpoint (10, 0), not exactly on it.
+        let typed = Vec2::new(10.02, -0.01);
+        s.input(Input::Point(typed)).unwrap();
+        assert!(s.running.is_some(), "a valid key point keeps editing the array, not an error");
+        s.input(Input::Keyword("eXit".into())).unwrap();
+        assert!(s.running.is_none());
+        let d = s.doc().unwrap();
+        let e = d.model.last().expect("the array reference");
+        let EntityKind::Insert(ins) = &e.kind else { panic!("not an array reference") };
+        assert!(ins.insert.xy().near(Vec2::new(10.0, 0.0), 1e-9), "base did not snap to the endpoint: {:?}", ins.insert.xy());
+        assert!(!ins.insert.xy().near(typed, 1e-6), "base used the typed point literally instead of snapping to a key point");
+    }
+
+    /// ARRAYRECT's Key point option rejects a point that is not on any key point of the source
+    /// objects (far from every endpoint/midpoint/etc. of the selected line): the command keeps
+    /// asking for a key point rather than silently accepting an arbitrary location.
+    #[test]
+    fn arrayrect_key_point_rejects_a_point_off_the_source_objects() {
+        let mut s = Session::new();
+        let h = line_handle(&mut s, [0.0, 0.0], [10.0, 0.0]);
+        start_with(&mut s, "arrayrect", h);
+        s.input(Input::Keyword("Base point".into())).unwrap();
+        s.input(Input::Keyword("Key point".into())).unwrap();
+        s.input(Input::Point(Vec2::new(100.0, 100.0))).unwrap();
+        assert!(s.running.is_some(), "a rejected key point keeps the command running");
+        assert!(s.prompt_text().to_lowercase().contains("key point"), "still at the key-point prompt: {}", s.prompt_text());
+        // A real key point (the line's midpoint) is then accepted normally.
+        s.input(Input::Point(Vec2::new(5.0, 0.0))).unwrap();
+        s.input(Input::Keyword("eXit".into())).unwrap();
+        assert!(s.running.is_none());
+        let d = s.doc().unwrap();
+        let e = d.model.last().expect("the array reference");
+        let EntityKind::Insert(ins) = &e.kind else { panic!("not an array reference") };
+        assert!(ins.insert.xy().near(Vec2::new(5.0, 0.0), 1e-9), "the accepted midpoint key point: {:?}", ins.insert.xy());
+    }
+
+    /// ARRAYPOLAR's Base point "Key point" option works the same way, and returns to the
+    /// Center prompt afterwards when Key point was reached from there (CenterBase), not to Main.
+    #[test]
+    fn arraypolar_center_base_key_point_snaps_then_returns_to_center() {
+        let mut s = Session::new();
+        let h = line_handle(&mut s, [0.0, 0.0], [10.0, 0.0]);
+        start_with(&mut s, "arraypolar", h);
+        assert!(s.prompt_text().to_lowercase().contains("center"), "{}", s.prompt_text());
+        s.input(Input::Keyword("Base point".into())).unwrap();
+        s.input(Input::Keyword("Key point".into())).unwrap();
+        s.input(Input::Point(Vec2::new(0.02, 0.01))).unwrap();
+        assert!(s.running.is_some());
+        assert!(s.prompt_text().to_lowercase().contains("center"), "returned to Center, not Main: {}", s.prompt_text());
+        s.input(Input::Point(Vec2::new(20.0, 0.0))).unwrap();
+        s.input(Input::Keyword("eXit".into())).unwrap();
+        assert!(s.running.is_none());
+        let d = s.doc().unwrap();
+        let e = d.model.last().expect("the array reference");
+        let EntityKind::Insert(ins) = &e.kind else { panic!("not an array reference") };
+        assert!(ins.insert.xy().near(Vec2::ZERO, 1e-9), "base did not snap to the near endpoint: {:?}", ins.insert.xy());
     }
 }

@@ -7,7 +7,7 @@ mod viewport;
 
 pub use viewport::ViewportPoint;
 
-use cadcraft_doc::{Drawing, EntityKind, Insert, MAX_BLOCK_DEPTH, Prim, Space};
+use cadcraft_doc::{Drawing, EntityKind, Handle, Insert, MAX_BLOCK_DEPTH, Prim, Space};
 use cadcraft_geom::{Bounds2, Circle, EPS, Ellipse, Mat3, PI, Segment, Vec2, intersect_ext};
 use serde::Serialize;
 
@@ -209,6 +209,27 @@ pub fn osnap(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmode: u3
     }
     let ix = crate::spatial::index(d, space);
     osnap_with(d, space, &ix, cursor, aperture, osmode, base, deferred)
+}
+
+/// The point-like key points (Endpoint, Midpoint, Center, Geometric Center, Node, Quadrant,
+/// Insertion) of exactly `handles`, ignoring everything else in the drawing. Unlike [`osnap`]
+/// and [`gather`] (which search *nearby* geometry regardless of identity), this is restricted to
+/// the given objects — used by ARRAYRECT/ARRAYPOLAR's "Key point" base-point option, which must
+/// land on a feature of the array's own source objects, not merely something nearby them.
+pub(crate) fn key_points_of(d: &Drawing, space: &Space, handles: &[Handle]) -> Vec<Vec2> {
+    const KP: u32 = mode::END | mode::MID | mode::CEN | mode::GCEN | mode::NOD | mode::QUA | mode::INS;
+    let Some(store) = d.space(space) else { return Vec::new() };
+    let mut cands: Vec<(u32, Vec2)> = Vec::new();
+    let mut near: Vec<Prim> = Vec::new();
+    for h in handles {
+        let Some(e) = store.get(*h) else { continue };
+        if !d.is_visible(e) {
+            continue;
+        }
+        let mut sink = Sink { osmode: KP, aperture: 1.0, probe: Bounds2::EMPTY, cands: &mut cands, near: &mut near };
+        sink.object(&e.kind, None);
+    }
+    cands.into_iter().map(|(_, p)| p).filter(|p| p.is_finite()).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
