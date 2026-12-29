@@ -1943,6 +1943,9 @@ struct PublishState {
     sheets: Vec<String>,
     /// Parallel to `sheets`: whether PUBLISH includes it.
     included: Vec<bool>,
+    /// AutoCAD's Publish Options "Multi-sheet File": combine every checked sheet into one
+    /// multi-page PDF instead of a separate file per sheet.
+    multi_sheet: bool,
 }
 
 /// Every sheet PUBLISH can plot, in its default order (same rule as the engine's `run_publish`
@@ -1965,7 +1968,7 @@ fn publish_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Act
     let generation = PUBLISH_GEN.load(Ordering::Relaxed);
     let mut st = temp::<PublishState>(ctx, "publish_state").filter(|s| s.generation == generation).unwrap_or_else(|| {
         let sheets = publish_sheets(d);
-        PublishState { generation, included: vec![true; sheets.len()], sheets }
+        PublishState { generation, included: vec![true; sheets.len()], sheets, multi_sheet: false }
     });
     let (mut cancel, mut ok) = (false, false);
     let center = ctx.content_rect().center();
@@ -1989,6 +1992,7 @@ fn publish_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Act
                     ui.label("This drawing has no sheets to publish.");
                 }
             });
+            ui.checkbox(&mut st.multi_sheet, "Combine into a single multi-sheet PDF");
             ui.separator();
             let any = st.included.iter().any(|c| *c);
             ui.horizontal(|ui| {
@@ -2012,7 +2016,7 @@ fn publish_dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Act
             // Cancelling the file dialog keeps the Publish dialog open with its selection.
             let path = pick(&suggested)?;
             *open = false;
-            let params = json!({ "path": path, "layouts": chosen });
+            let params = json!({ "path": path, "layouts": chosen, "multiSheet": st.multi_sheet });
             if let Err(e) = app.run("publish", params) {
                 app.session.echo(e);
                 *open = true;
@@ -2175,6 +2179,56 @@ mod publish_dialog_tests {
         click(&mut app, &ctx, "Publish...");
         assert_eq!(asked.borrow().len(), 1, "the file dialog was asked once");
         assert_eq!(app.ui.dialog.as_deref(), Some("publish"), "cancelling the save keeps the dialog open");
+    }
+
+    /// AutoCAD's Publish Options "Multi-sheet File": checking the new "Combine into a single
+    /// multi-sheet PDF" box must change what PUBLISH actually writes to disk — one combined file
+    /// at the chosen path instead of one suffixed file per sheet — proven by the real files a
+    /// full dialog interaction (click checkbox, click Publish..., answer the save picker)
+    /// produces. (`IoHooks` is a process-wide `OnceLock`: reusing `ensure_plot_hook`'s own
+    /// plotter, like every other test in this module, rather than installing a capturing one of
+    /// our own, which a sibling test's earlier `ensure_plot_hook()` call would have already
+    /// permanently pre-empted.)
+    #[test]
+    fn multi_sheet_checkbox_combines_every_sheet_into_one_written_file() {
+        assert!(ensure_plot_hook(), "another test installed hooks without a plotter first");
+        let dir = std::env::temp_dir().join("cadcraft-publish-multisheet-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("Drawing1.pdf");
+        let suffixed = [dir.join("Drawing1-Model.pdf"), dir.join("Drawing1-Layout1.pdf"), dir.join("Drawing1-Layout2.pdf")];
+        for f in [&path].into_iter().chain(&suffixed) {
+            let _ = std::fs::remove_file(f);
+        }
+        let (mut app, _) = app_with_picker(Some(path.to_string_lossy().to_string()));
+        app.session.execute("point", &json!({ "at": [0.0, 0.0] })).unwrap();
+        app.ui.dialog = Some("publish".into());
+        let ctx = egui::Context::default();
+
+        click(&mut app, &ctx, "Combine into a single multi-sheet PDF");
+        click(&mut app, &ctx, "Publish...");
+        assert!(app.ui.dialog.is_none(), "the dialog closed after a successful publish");
+        assert!(path.exists(), "checked: one combined PDF at the chosen path itself");
+        for f in &suffixed {
+            assert!(!f.exists(), "checked: no separate per-sheet file {f:?}");
+        }
+        let combined_len = std::fs::metadata(&path).unwrap().len();
+        let _ = std::fs::remove_file(&path);
+
+        // Unchecked (the default, same as before this box existed): back to one file per sheet,
+        // none of them the bare chosen name. A fresh context: Publish's dialog state persists in
+        // egui temp storage keyed by generation, and this test drives the dialog directly
+        // (`app.ui.dialog = ...`) rather than through `route`'s generation bump.
+        let (mut app, _) = app_with_picker(Some(path.to_string_lossy().to_string()));
+        app.session.execute("point", &json!({ "at": [0.0, 0.0] })).unwrap();
+        app.ui.dialog = Some("publish".into());
+        let ctx = egui::Context::default();
+        click(&mut app, &ctx, "Publish...");
+        assert!(!path.exists(), "unchecked: no single combined file at the bare chosen path");
+        assert!(suffixed.iter().all(|f| f.exists()), "unchecked: one suffixed file per sheet");
+        assert!(combined_len > 0);
+        for f in [&path].into_iter().chain(&suffixed) {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
 
