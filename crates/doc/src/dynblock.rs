@@ -29,8 +29,8 @@ pub use apply::{drag_grip, set_property};
 pub use author::{
     AlignmentParam, ArrayAction, BasePointParam, FlipAction, FlipParam, LinearParam, LookupAction, LookupParam, MAX_LOOKUP_ROWS, MoveAction,
     PointParam, PolarParam, RotateAction, RotationParam, ScaleAction, StretchAction, VisibilityParam, VisibilityStateDef, XyParam, author_alignment,
-    author_base_point, author_flip_flip, author_linear_scale, author_linear_stretch, author_lookup, author_point_move, author_polar_move,
-    author_rotation_rotate, author_visibility, author_xy_array, author_xy_move,
+    author_base_point, author_flip_flip, author_linear_scale, author_linear_stretch, author_lookup, author_point_array, author_point_move,
+    author_polar_move, author_rotation_rotate, author_visibility, author_xy_array, author_xy_move,
 };
 pub use grips::{DynGrip, GripPart, GripShape, authoring_action_grips, authoring_grips, grips};
 pub use reference::{CustomProperty, Reference, Value, custom_properties, reference};

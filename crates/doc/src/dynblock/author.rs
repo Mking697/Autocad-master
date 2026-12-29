@@ -139,12 +139,13 @@ pub struct PolarParam {
     pub description: String,
 }
 
-/// An Array action paired with the XY parameter: moving its position grip repeats
-/// `selection`'s objects in a real 2D grid — `column_spacing` apart along the block's own X
-/// axis (driven by the parameter's `DisplacementX` connection) and `row_spacing` apart along
-/// its Y axis (`DisplacementY`), independently. `row_spacing == 0.0` means no row axis at all
-/// (a pure 1D column repeat, this build's original shape before `row_spacing` was authorable).
-/// See [`super::ActionKind::Array`]'s own doc comment for the disclosed best-effort connection
+/// An Array action paired with the Point or XY parameter (see [`author_point_array`]/
+/// [`author_xy_array`]): moving its position grip repeats `selection`'s objects in a real 2D
+/// grid — `column_spacing` apart along the block's own X axis (driven by the parameter's
+/// `DisplacementX` connection) and `row_spacing` apart along its Y axis (`DisplacementY`),
+/// independently. `row_spacing == 0.0` means no row axis at all (a pure 1D column repeat, this
+/// build's original shape before `row_spacing` was authorable). See
+/// [`super::ActionKind::Array`]'s own doc comment for the disclosed best-effort connection
 /// shape — no real `BLOCKARRAYACTION` object authored by AutoCAD was available on this machine
 /// to check byte-for-byte, clean-room.
 #[derive(Clone, Debug, PartialEq)]
@@ -1051,6 +1052,53 @@ pub fn author_point_move(d: &mut Drawing, name: &str, param: &PointParam, action
     if let Some(a) = action {
         let action_h = d.new_handle();
         objects.push(move_object(action_h, graph, node + 1, node, param.at, a));
+        members.push(action_h);
+    }
+    match target {
+        Target::Fresh => {
+            let (record_handle, key) = record_and_key(d, name);
+            finish(d, key, record_handle, graph, objects, members);
+        }
+        Target::Append { .. } => finish_append(d, graph, objects, members),
+    }
+    Ok(())
+}
+
+/// Author `param` and, when given, `action` into block `name`'s dynamic-block data, pairing a
+/// Point parameter with an Array action the same way [`author_xy_array`] pairs an XY parameter
+/// with one (same fresh-vs-append rule, same real 2D grid — see [`super::ActionKind::Array`]'s
+/// own doc comment, which explicitly documents "the connected Point or XY parameter"). Unlike
+/// XY, a Point parameter has only the one point (no separate base), so both of the Array
+/// action's connections (`DisplacementX`/`DisplacementY`) name the SAME parameter node — the
+/// identical shape [`author_point_move`] already uses for its own `PosXDelta`/`PosYDelta` pair,
+/// which `apply.rs`'s generic `delta()` already reads correctly for a single-point `Val::Point`
+/// value (no XY-specific code path was needed on the reading side; this closes a write-side gap
+/// only). An error, changing nothing, when the block's own xdict holds dynamic-block-shaped data
+/// this build cannot safely read, `action` has an empty selection, its `column_spacing` is not a
+/// positive, finite number, or its `row_spacing` is not a finite, non-negative number.
+pub fn author_point_array(d: &mut Drawing, name: &str, param: &PointParam, action: Option<&ArrayAction>) -> Result<(), String> {
+    if let Some(a) = action {
+        if a.selection.is_empty() {
+            return Err("The Array action needs at least one selected object.".into());
+        }
+        if !(a.column_spacing.is_finite() && a.column_spacing > 0.0) {
+            return Err("The Array action's column spacing must be a positive, finite number.".into());
+        }
+        if !(a.row_spacing.is_finite() && a.row_spacing >= 0.0) {
+            return Err("The Array action's row spacing must be a finite, non-negative number.".into());
+        }
+    }
+    let (target, node) = author_target(d, name)?;
+    let graph = match &target {
+        Target::Fresh => d.new_handle(),
+        Target::Append { graph } => *graph,
+    };
+    let param_h = d.new_handle();
+    let mut members = vec![param_h];
+    let mut objects = vec![point_object(param_h, graph, node, param)];
+    if let Some(a) = action {
+        let action_h = d.new_handle();
+        objects.push(array_object(action_h, graph, node + 1, node, param.at, a));
         members.push(action_h);
     }
     match target {

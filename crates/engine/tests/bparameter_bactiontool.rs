@@ -1289,6 +1289,117 @@ fn array_action_survives_two_separate_set_property_calls_on_both_axes() {
     }
 }
 
+/// BPARAMETER + BACTIONTOOL type:"array" paired with a POINT parameter (not XY) + BSAVE +
+/// BCLOSE: `ActionKind::Array`'s own doc comment in `crates/doc/src/dynblock.rs` explicitly
+/// documents "the connected Point or XY parameter", but `author.rs` only ever had
+/// `author_xy_array` -- a Point parameter paired with "array" reached BSAVE successfully (the
+/// combination wasn't rejected earlier) and then failed with "That action type doesn't pair
+/// with the authored parameter type." (`blockedit.rs`'s own catch-all), silently discarding the
+/// whole pending pair. This is the real, bounded F3 gap this slice closes: `author_point_array`
+/// mirrors `author_xy_array` but for a Point parameter's single `at` point, whose own X/Y
+/// changes independently drive the same `DisplacementX`/`DisplacementY` connections (both
+/// naming the SAME parameter node, unlike XY's base/end pair) -- `apply.rs`'s generic `delta()`
+/// already reads a single-point `Val::Point` correctly, so only the write side needed this fix.
+/// A real DXF byte round trip, then a real 2D grid tiled via two separate `set_property` calls
+/// (the Properties-panel path), proving both axes independently, same as the XY tests above.
+#[test]
+fn bparameter_point_bactiontool_array_bsave_round_trips_and_tiles_a_real_2d_grid() {
+    let (mut s, reference, _swing_in_block) = door_block();
+
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let swing_in_editor = {
+        let b = s.doc().unwrap();
+        let l = b.model.iter().find(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.x == 2.0 && l.b.y == 1.0)).unwrap();
+        l.handle
+    };
+    let r = s.execute("bparameter", &json!({ "type": "point", "at": [2.0, 0.0], "label": "Position3" })).unwrap();
+    assert_eq!(r["node"], 1);
+    let r = s
+        .execute(
+            "bactiontool",
+            &json!({ "type": "array", "handles": [swing_in_editor.hex()], "columnSpacing": 2.0, "rowSpacing": 3.0, "name": "Array3" }),
+        )
+        .unwrap();
+    assert_eq!(r["node"], 2);
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({})).unwrap();
+
+    // In the same session, it already reads as a dynamic block with an Array action paired
+    // with a Point parameter -- not refused, not silently dropped.
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "DOOR2").expect("DOOR2 is now a dynamic block");
+    assert_eq!(m.parameters.len(), 1);
+    assert_eq!(m.actions.len(), 1, "the Array action actually got authored, not silently discarded");
+    assert!(matches!(m.parameters[0].kind, dynblock::ParameterKind::Point { .. }));
+    let a = &m.actions[0];
+    assert_eq!(a.connections, [(m.parameters[0].node, "DisplacementX".to_string()), (m.parameters[0].node, "DisplacementY".to_string())]);
+    let dynblock::ActionKind::Array { column_spacing, row_offset } = &a.kind else { panic!("{a:?}") };
+    assert_eq!((*column_spacing, *row_offset), (2.0, 3.0));
+
+    // The real proof: write it to DXF bytes and reparse them, exactly as a saved file reopens.
+    let dxf = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut reopened = cadcraft_io::read_dxf(dxf.as_bytes()).unwrap();
+    let m2 = dynblock::dynamic_block(&reopened, "DOOR2").expect("the dynamic block survives the DXF round trip");
+    assert_eq!(m2.parameters.len(), 1);
+    assert_eq!(m2.actions.len(), 1);
+    let p = &m2.parameters[0];
+    let dynblock::ParameterKind::Point { at, label, .. } = &p.kind else { panic!("{p:?}") };
+    assert_eq!((at.x, at.y), (2.0, 0.0));
+    assert_eq!(label, "Position3");
+    let a2 = &m2.actions[0];
+    let dynblock::ActionKind::Array { column_spacing, row_offset } = &a2.kind else { panic!("{a2:?}") };
+    assert_eq!((*column_spacing, *row_offset), (2.0, 3.0));
+
+    let count_of = |d: &cadcraft_doc::Drawing| -> usize {
+        let EntityKind::Insert(ins) = &d.entity(reference).unwrap().kind else { panic!("not a reference") };
+        d.block(&ins.block).unwrap().entities.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y != l.b.y)).count()
+    };
+    assert_eq!(count_of(&reopened), 1, "no displacement yet: the action makes no extra copies");
+
+    // Two separate set_property calls (X then Y -- the real Properties-panel path a single
+    // combined grip drag can't exercise): from (2,0) to (6,6) is 4 units of X at 2 apart (3
+    // columns) and 6 units of Y at 3 apart (3 rows) -- a real 3x3 = 9-copy grid.
+    dynblock::set_property(&mut reopened, reference, "Position3 X", "6").unwrap();
+    dynblock::set_property(&mut reopened, reference, "Position3 Y", "6").unwrap();
+    assert_eq!(count_of(&reopened), 9, "a genuine 3x3 grid driven by a single-point Point parameter");
+
+    let EntityKind::Insert(ins) = &reopened.entity(reference).unwrap().kind else { panic!("not a reference") };
+    let b = reopened.block(&ins.block).unwrap();
+    let mut xy: Vec<(f64, f64)> =
+        b.entities.iter().filter_map(|e| if let EntityKind::Line(l) = &e.kind { (l.a.y != l.b.y).then_some((l.a.x, l.a.y)) } else { None }).collect();
+    xy.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut want: Vec<(f64, f64)> = Vec::new();
+    for row in 0..3 {
+        for col in 0..3 {
+            want.push((2.0 + 2.0 * col as f64, 3.0 * row as f64));
+        }
+    }
+    want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(xy, want, "every (column, row) combination present exactly once");
+    // The leaf's own width line (not selected) never multiplies and stays exactly where it was.
+    let width_copies = b.entities.iter().filter(|e| matches!(&e.kind, EntityKind::Line(l) if l.a.y == 0.0 && l.b.y == 0.0)).count();
+    assert_eq!(width_copies, 1, "the un-selected width line is never repeated");
+}
+
+/// Before this slice, `(PendingParam::Point(_), Some(PendingAction::Array(_)))` fell into
+/// `blockedit.rs`'s catch-all "doesn't pair" error -- BACTIONTOOL happily accepted `type:
+/// "array"` for a pending Point parameter (nothing validated the pairing that early), so the
+/// failure only surfaced at BSAVE, discarding both the parameter and the action. Proves BSAVE
+/// itself no longer errors for this exact pairing (the regression this slice fixes), with a
+/// hostile zero/negative spacing still cleanly refused same as every other action type.
+#[test]
+fn point_array_bsave_no_longer_hits_the_doesnt_pair_catch_all() {
+    let (mut s, _reference, _) = door_block();
+    s.execute("bedit", &json!({ "name": "DOOR2" })).unwrap();
+    let selected = s.doc().unwrap().model.iter().next().unwrap().handle;
+    s.execute("bparameter", &json!({ "type": "point", "at": [1.0, 1.0] })).unwrap();
+    let err = s.execute("bactiontool", &json!({ "type": "array", "handles": [selected.hex()], "columnSpacing": -1.0 })).expect_err("hostile spacing");
+    assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)), "{err}");
+    s.execute("bactiontool", &json!({ "type": "array", "handles": [selected.hex()], "columnSpacing": 2.0 })).unwrap();
+    s.execute("bsave", &json!({})).unwrap();
+    let m = dynblock::dynamic_block(s.doc().unwrap(), "*Model_Space").or_else(|| dynblock::dynamic_block(s.doc().unwrap(), "DOOR2"));
+    assert!(m.is_some(), "BSAVE succeeded instead of silently dropping the pending pair");
+}
+
 /// BPARAMETER's Rotation type also now authors real value-set limits (the same follow-up as
 /// Linear's own, `docs/gaps.md`'s F3 entry), given in degrees like every other angle this
 /// command line takes, converted to radians before storage since `allowed()`'s own clamping

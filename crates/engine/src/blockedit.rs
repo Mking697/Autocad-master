@@ -226,6 +226,7 @@ impl BlockEdit {
                 (PendingParam::Linear(p), Some(PendingAction::Scale(a))) => cadcraft_doc::dynblock::author_linear_scale(&mut d, &record, p, Some(a)),
                 (PendingParam::Point(p), None) => cadcraft_doc::dynblock::author_point_move(&mut d, &record, p, None),
                 (PendingParam::Point(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_point_move(&mut d, &record, p, Some(a)),
+                (PendingParam::Point(p), Some(PendingAction::Array(a))) => cadcraft_doc::dynblock::author_point_array(&mut d, &record, p, Some(a)),
                 (PendingParam::Visibility(p), None) => cadcraft_doc::dynblock::author_visibility(&mut d, &record, p),
                 (PendingParam::Rotation(p), None) => cadcraft_doc::dynblock::author_rotation_rotate(&mut d, &record, p, None),
                 (PendingParam::Rotation(p), Some(PendingAction::Rotate(a))) => {
@@ -252,7 +253,6 @@ impl BlockEdit {
                 | (PendingParam::Point(_), Some(PendingAction::Rotate(_)))
                 | (PendingParam::Point(_), Some(PendingAction::Flip(_)))
                 | (PendingParam::Point(_), Some(PendingAction::Scale(_)))
-                | (PendingParam::Point(_), Some(PendingAction::Array(_)))
                 | (PendingParam::Visibility(_), Some(_))
                 | (PendingParam::Rotation(_), Some(PendingAction::Stretch(_)))
                 | (PendingParam::Rotation(_), Some(PendingAction::Move(_)))

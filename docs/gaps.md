@@ -429,6 +429,49 @@ ARRAYRECT/ARRAYPOLAR have) is a materially different, larger problem left for it
 attempted here; TRIM/EXTEND standard-mode's "remains open" note above is unchanged (still not
 independently re-verified).
 
+## F3 active update — 2026-12-29d (Point parameter paired with the Array action)
+
+After 2 rounds of F3 sprints (saved-graph canvas-click proof for all 10 parameter types,
+Lookup/Visibility inline editors, Array's bounded cap, Rotate/Scale base-point "connection"
+combo box + canvas grip), a fresh re-read of `crates/doc/src/dynblock/author.rs` against
+`ActionKind::Array`'s own doc comment in `crates/doc/src/dynblock.rs` found one real, narrow,
+still-open gap: that doc comment explicitly says the Array action follows "the connected Point
+or XY parameter's own X/Y displacement independently", but `author.rs` only ever had
+`author_xy_array` — pairing a **Point** parameter with an Array action (`BACTIONTOOL
+{type:"array"}` while a Point parameter is pending) reached BSAVE successfully (nothing earlier
+rejected the combination) and then hit `blockedit.rs`'s own catch-all "That action type doesn't
+pair with the authored parameter type." error, silently discarding the whole pending
+parameter+action pair. Not a hypothetical: AutoCAD's own Point parameter supports pairing with
+an Array action for a real single-grip 2D-tiling dynamic block (e.g. a repeating fixture at one
+draggable point), same as XY.
+
+Closed with `author_point_array` (`crates/doc/src/dynblock/author.rs`), re-exported from
+`dynblock.rs`, wired into `blockedit.rs`'s BSAVE match and removed from its "doesn't pair"
+catch-all: mirrors `author_xy_array` exactly (same validation, same `array_object` writer, same
+fresh-vs-append rule), except both of the Array action's `DisplacementX`/`DisplacementY`
+connections now name the SAME parameter node (a Point parameter has only the one point, unlike
+XY's separate base/end) — the identical shape `author_point_move` already uses for its own
+`PosXDelta`/`PosYDelta` pair. `apply.rs`'s generic `delta()` already reads a single-point
+`Val::Point` correctly for either axis; this was purely a write-side gap, no reader change
+needed. 2 new engine-level tests in `crates/engine/tests/bparameter_bactiontool.rs`: a real DXF
+byte round trip then a genuine 3×3 grid tiled via two separate `set_property` calls (the
+Properties-panel path, not a single combined grip drag) on a Point-paired Array action; and a
+regression proving BSAVE no longer hits the "doesn't pair" catch-all for this exact combination
+(with a hostile negative `columnSpacing` still cleanly refused, same as every other action
+type). `cargo fmt --check` clean, `cargo clippy -p cadcraft-doc -p cadcraft-engine -p
+cadcraft-ui-egui --all-targets -- -D warnings` clean, `cargo test -p cadcraft-doc -p
+cadcraft-engine` — every suite "0 failed", including both new tests confirmed passing by name.
+
+Still genuinely open in F3: Array action pairings beyond Point/XY are not real AutoCAD behaviour
+(Linear/Rotation/Flip/Polar/Lookup correctly stay refused — Array only ever follows Point or XY,
+confirmed from the same doc comment, not guessed); Lookup/Visibility editor depth beyond what
+prior rounds landed (multi-column Lookup tables, cell/row reordering) was checked this round and
+found to need a materially larger `BlockEdit` data-model change (see `LookupParam`'s own doc
+comment) — not attempted here, correctly left open rather than faked; base-point "connection"
+(dependent/moving-pivot) is Rotate/Scale-only in real AutoCAD, confirmed no other action kind
+carries `AcDbBlockActionWithBasePt` in the public DXF Reference, so no further action kind needs
+it.
+
 ## F3/F14 continuation — 2026-12-18 (saved Lookup editing and Plot Preview navigation)
 
 - F3: after BSAVE/BCLOSE and BEDIT reopen, the Actions tab edits an existing canonical Lookup
