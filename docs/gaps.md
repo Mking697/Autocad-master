@@ -1,6 +1,29 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-28 · **Change:** moderate (Sprint34:
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** moderate (4 parallel
+> alpha-gate sprints, each closing one of the remaining Phase 1 rows for real: **F3** — a saved
+> Rotate/Scale action's base-point "connection" (dependent/moving-pivot pairing with another
+> parameter, engine-complete but JSON-only since an earlier session) now has a real Actions-tab
+> combo box in the Block Authoring Palette. **U1/U3/U4/F1** — ARRAYRECT/ARRAYPOLAR's "Key point"
+> base-point option was a declared-but-stubbed keyword ("Key points are not available yet"); now a
+> real point-identity-restricted key-point search (Endpoint/Midpoint/Center/Geometric
+> Center/Node/Quadrant/Insertion of the array's own source objects only) backs it, rejecting an
+> off-object pick instead of silently accepting it. **FF1** — `CSACDOCUMENTOPTIONS`
+> (`ClassObjectData::CsacDocumentOptions`) was a still-unmodeled native-content case in the same
+> family as the already-fixed `LayoutPrintConfig`/`Format`; now captured/reattached/version-locked
+> the same way. **F14** — a layout's SVG plot (`plot`/`exportpdf{output:"svg"}`) silently used
+> screen-export semantics (no plot-style table, no lineweights, kept "do not plot" layers) while
+> the identical layout plotted to PDF/PNG already applied them correctly; SVG now matches. All 4
+> landed in disjoint files, zero merge conflicts, independently diff-reviewed and re-verified on
+> the merged tree (`cargo fmt --check`/`clippy -D warnings` clean across `cadcraft-doc`/`-engine`/
+> `-ui-egui`/`-dwg`/`-io`; full `cargo test` across all 5 crates, 0 failures). See
+> `plan/STATUS.md`'s 2026-12-29 entry for full detail. None of the 4 alpha-gate workflows are
+> fully closed yet — each still has real remaining scope disclosed by its own subagent (F3: no
+> draggable canvas grip for the pivot, Scale's variant untested by name; precision input:
+> ARRAYEDIT's own Key-point option for an *existing* array remains stubbed; FF1: re-encoding a
+> payload across DWG versions remains out of scope, no licensed real-file corpus proof yet; F14:
+> shaded-viewport plotting stays blocked on the still-absent Phase 3 3D renderer); previous change:
+> moderate (Sprint34:
 > Phase 3 grew its 5th solid primitive — CONE/frustum, real AutoCAD geometry, same clean-room DXF
 > convention as the other 4 — and UCS-aware placement (axis-aligned current UCS honoured, a
 > tilted one cleanly refused) now covers all of box/cylinder/sphere/wedge uniformly. See
