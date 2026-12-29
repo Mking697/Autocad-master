@@ -2860,11 +2860,16 @@ fn tags_for(d: &Drawing, version: Version, target: Version) -> Vec<Tag> {
             w.s(1002, "}");
         }
     };
-    // Model space has no page setup of its own: write what PLOT does for it, the drawing extents
-    // fitted to the paper (plot type 1, scaled to fit). The default page's "layout" area is
-    // plot type 5, "Layout information" (DXF Reference, PLOTSETTINGS group 74), which means
-    // nothing for model space: another program's Plot dialog then shows no plot area or scale.
-    let model_page = PageSetup { plot_area: "extents".into(), scale_to_fit: true, ..PageSetup::default() };
+    // Model space has no page setup of its own until PAGESETUP sets one (`d.model_page`): write
+    // what PLOT has always done by default for it, the drawing extents fitted to the paper (plot
+    // type 1, scaled to fit). The default page's "layout" area is plot type 5, "Layout
+    // information" (DXF Reference, PLOTSETTINGS group 74), which means nothing for model space:
+    // another program's Plot dialog then shows no plot area or scale.
+    let mut model_page = d.model_page.clone();
+    if model_page == PageSetup::default() {
+        model_page.plot_area = "extents".into();
+        model_page.scale_to_fit = true;
+    }
     layout_obj(&mut w, &model_layout, ("Model", 0), &ms_br, 1, &model_page, None);
     for (i, (_, brh, l)) in ps_brs.iter().enumerate() {
         let h = layout_handles.get(i).cloned().unwrap_or_default();

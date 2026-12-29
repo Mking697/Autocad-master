@@ -153,6 +153,67 @@ fn layout_svg_plot_applies_lineweights_from_the_page_setup() {
     assert!(thin.contains("<polyline") && !thin.contains("<path"), "{thin}");
 }
 
+/// Model space has its own page setup now (`Drawing::model_page`, PAGESETUP `layout: "Model"`):
+/// a plot style table assigned there must reach a real plot of model space, not just a layout's
+/// — the same gap class as the layout-SVG fix above, but for model space's own page setup
+/// instead of an output format. Before this fix `Drawing` had no `model_page` field at all: the
+/// DXF reader actively discarded the `Model` LAYOUT object's `AcDbPlotSettings` (a real plot
+/// style table assigned on that tab by any writer, including a round trip through CADCraft's own
+/// PAGESETUP once it existed, would silently vanish), and `pdf::page_for` built model space's
+/// page from a bare `PageSetup::default()` that could never carry one.
+#[test]
+fn model_space_plot_applies_its_own_page_setup_table() {
+    let mut d = Drawing::new_metric();
+    let line = EntityKind::Line(Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(100.0, 0.0, 0.0) });
+    d.add(&Space::Model, Common { color: Color::Index(1), ..Default::default() }, line).unwrap();
+    let space = Space::Model;
+    let pdf_red = pdf_text_of(&d, &space, json!({}));
+    assert!(pdf_red.contains("1 0 0 RG"), "no model page setup table yet: red");
+
+    d.model_page.plot_style_table = "monochrome.ctb".into();
+    let pdf_mono = pdf_text_of(&d, &space, json!({}));
+    assert!(pdf_mono.contains("0 0 0 RG") && !pdf_mono.contains("1 0 0 RG"), "{pdf_mono}");
+
+    // PNG and SVG must agree with PDF (the same `Styler` resolution, three writers).
+    let png = plotter::plot(&d, &space, &json!({"output": "png", "resolution": 150})).unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert!(img.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]), "monochrome PNG must have no red pixels");
+    let svg_bytes = plotter::plot(&d, &space, &json!({"output": "svg"})).unwrap();
+    let s = String::from_utf8(svg_bytes).unwrap();
+    assert!(!s.contains("#ff0000") && s.contains("#000000"), "{s}");
+
+    // An explicit `plotStyleTable` option still overrides the page setup's, same as a layout.
+    assert!(pdf_text_of(&d, &space, json!({"plotStyleTable": "None"})).contains("1 0 0 RG"));
+}
+
+/// The content stream helper above is layout-specific; this is the same idea for any space.
+fn pdf_text_of(d: &Drawing, space: &Space, extra: serde_json::Value) -> String {
+    let mut opts = json!({"compress": false});
+    if let (Some(o), Some(e)) = (opts.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    let bytes = cadcraft_io::plot(d, space, &opts).unwrap();
+    crate::pdf_read::read(&bytes).content().to_string()
+}
+
+/// `Drawing::model_page` round-trips through DXF as the `Model` LAYOUT object's own
+/// `AcDbPlotSettings` fields, the way a paper layout's page setup always has — it must not be
+/// discarded on read the way it used to be.
+#[test]
+fn model_page_setup_round_trips_through_dxf() {
+    let mut d = Drawing::new_metric();
+    d.model_page.plot_style_table = "grayscale.ctb".into();
+    d.model_page.device = "CADCraft PDF".into();
+    let back = read_dxf(write_dxf(&d).as_bytes()).unwrap();
+    assert_eq!(back.model_page.plot_style_table, "grayscale.ctb");
+    assert_eq!(back.model_page.device, "CADCraft PDF");
+    // A drawing that never touched its model page setup still round-trips to the same
+    // plot-style-table-less, device-less default (no spurious value appears from nowhere).
+    let plain = read_dxf(write_dxf(&Drawing::new_metric()).as_bytes()).unwrap();
+    assert_eq!(plain.model_page.plot_style_table, "");
+    assert_eq!(plain.model_page.device, "None");
+}
+
 /// "Do not plot" layers (DXF's layer flag) are left out of a real plot, same as PDF/PNG.
 #[test]
 fn layout_svg_plot_skips_do_not_plot_layers() {

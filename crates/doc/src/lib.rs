@@ -102,6 +102,12 @@ pub struct Drawing {
     pub mline_styles: Vec<MLineStyle>,
     pub blocks: BTreeMap<String, std::sync::Arc<Block>>,
     pub model: EntityStore,
+    /// Model space's own page setup (PAGESETUP `layout: "Model"`; PLOT/PUBLISH read it when no
+    /// override is given). Unlike a layout's, nothing requires it to exist: a fresh drawing's
+    /// default is the same "no device, extents fit to the sheet" PLOT has always used for model
+    /// space, so this is purely additive. Round-trips through DXF as the `Model` LAYOUT object's
+    /// own `AcDbPlotSettings` fields (not discarded as a real AutoCAD file writer needs them too).
+    pub model_page: PageSetup,
     pub layouts: Vec<Layout>,
     /// The layout a file marks active (its block is `*Paper_Space`, the others `*Paper_SpaceN`),
     /// written active again. `None`, or a layout that no longer exists: the first by tab order.
@@ -165,6 +171,7 @@ impl PartialEq for Drawing {
             && self.mline_styles == other.mline_styles
             && self.blocks == other.blocks
             && self.model == other.model
+            && self.model_page == other.model_page
             && self.layouts == other.layouts
             && self.active_layout == other.active_layout
             && self.views == other.views
@@ -228,6 +235,7 @@ impl Drawing {
             mline_styles: vec![MLineStyle::default()],
             blocks: BTreeMap::new(),
             model: EntityStore::new(),
+            model_page: PageSetup::default(),
             layouts: vec![Layout::new("Layout1", 1), Layout::new("Layout2", 2)],
             active_layout: None,
             views: Vec::new(),

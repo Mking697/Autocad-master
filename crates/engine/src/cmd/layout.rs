@@ -708,24 +708,38 @@ fn run_pagesetup(s: &mut Session, p: &Value) -> Result<Value> {
         "plotTransparency",
     ];
     let changes = keys.iter().any(|k| p.get(k).is_some());
-    let name = match str_param(p, "layout") {
-        Some(n) => Some(layout_name(cmd, s.doc()?, n)?),
-        None => s.space().layout().map(str::to_string),
+    let explicit_layout = str_param(p, "layout");
+    let in_model_tab = s.space().layout().is_none();
+    // `layout: "Model"` (any case), or no `layout` while the current tab is Model, edits model
+    // space's own page setup (`d.model_page`) instead of a paper layout's.
+    let is_model = match explicit_layout {
+        Some(n) => n.eq_ignore_ascii_case("model"),
+        None => in_model_tab,
     };
-    let Some(name) = name else {
-        if changes {
-            return Err(bad(cmd, "pass `layout` (model-space page setups are not stored yet)"));
-        }
-        // Report every layout's page setup.
+    if explicit_layout.is_none() && in_model_tab && !changes {
+        // No `layout` given, nothing to change, currently on the Model tab: report every
+        // layout's page setup plus model space's own (unchanged shape from before model-space
+        // page setups were stored, plus the new `model` key).
         let d = s.doc()?;
         return Ok(json!({
             "layouts": d.layouts.iter().map(|l| json!({"name": l.name, "page": serde_json::to_value(&l.page).unwrap_or(Value::Null)})).collect::<Vec<_>>(),
+            "model": serde_json::to_value(&d.model_page).unwrap_or(Value::Null),
             "papers": cadcraft_render::PAPER_SIZES.iter().map(|p| p.name).collect::<Vec<_>>(),
             "plotStyleTables": cadcraft_doc::BUILTIN_PLOT_STYLE_TABLES,
             "devices": super::plotters::device_names(),
         }));
+    }
+    let name = if is_model {
+        "Model".to_string()
+    } else {
+        match explicit_layout {
+            Some(n) => layout_name(cmd, s.doc()?, n)?,
+            // Reached only when `changes` is true (the report-all branch above otherwise takes
+            // this case): the current tab is a paper layout.
+            None => s.space().layout().map(str::to_string).unwrap_or_else(|| "Model".to_string()),
+        }
     };
-    let mut page = s.doc()?.layout(&name).map(|l| l.page.clone()).unwrap_or_default();
+    let mut page = if is_model { s.doc()?.model_page.clone() } else { s.doc()?.layout(&name).map(|l| l.page.clone()).unwrap_or_default() };
     // A plotter's own papers (with their printable areas) come first.
     let device_paper = super::plotters::page_device(cmd, p, &mut page)?;
     if let Some(paper) = p.get("paper").filter(|_| !device_paper) {
@@ -772,11 +786,15 @@ fn run_pagesetup(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(v) = str_param(p, "plotArea") {
         let v = v.to_ascii_lowercase();
-        if !["layout", "extents", "display", "window", "limits"].contains(&v.as_str()) {
-            return Err(bad(cmd, "`plotArea` must be layout, extents, display, window or limits"));
+        let allowed: &[&str] =
+            if is_model { &["extents", "display", "window", "limits", "view"] } else { &["layout", "extents", "display", "window", "limits"] };
+        if !allowed.contains(&v.as_str()) {
+            return Err(bad(cmd, format!("`plotArea` must be one of {}", allowed.join(", "))));
         }
-        // Layout plotting always prints the whole sheet; the other areas are only stored for DXF round trips.
-        if v != "layout" && v != page.plot_area {
+        // A paper layout always plots the whole sheet; the other areas are only stored for DXF
+        // round trips. Model space genuinely plots whichever area PLOT's own dialog offers it
+        // (`run_plot`'s `plot_window`), so every area above applies for real.
+        if !is_model && v != "layout" && v != page.plot_area {
             return Err(bad(cmd, format!("plot area `{v}` is not available yet; layouts plot the whole sheet (`layout`)")));
         }
         page.plot_area = v;
@@ -791,7 +809,9 @@ fn run_pagesetup(s: &mut Session, p: &Value) -> Result<Value> {
         page.plot_transparency = v;
     }
     if changes {
-        if let Some(l) = s.doc_mut()?.layouts.iter_mut().find(|l| l.name == name) {
+        if is_model {
+            s.doc_mut()?.model_page = page.clone();
+        } else if let Some(l) = s.doc_mut()?.layouts.iter_mut().find(|l| l.name == name) {
             l.page = page.clone();
         }
         s.touch();
@@ -1185,7 +1205,15 @@ mod tests {
         assert!(s.execute("pagesetup", &json!({"layout": "Layout1", "paper": "Z12"})).is_err());
         assert!(s.execute("pagesetup", &json!({"layout": "Layout1", "margins": [1, 2]})).is_err());
         assert!(s.execute("pagesetup", &json!({"layout": "Layout1", "width": 1e308, "height": 5})).is_err());
-        assert!(s.execute("pagesetup", &json!({"paper": "A4"})).is_err(), "model tab needs a layout");
+        // Model space has its own page setup too: no `layout` while on the Model tab edits it
+        // (`d.model_page`), not a paper layout's.
+        let r = s.execute("pagesetup", &json!({"paper": "A4"})).unwrap();
+        assert_eq!(r["layout"], "Model");
+        assert_eq!(r["page"]["paper"], "ISO A4 (210.00 x 297.00 MM)");
+        assert_eq!(s.doc().unwrap().model_page.paper, "ISO A4 (210.00 x 297.00 MM)");
+        // Explicit `layout: "Model"` (any case) reaches the same page setup.
+        s.execute("pagesetup", &json!({"layout": "MODEL", "plotStyleTable": "monochrome.ctb"})).unwrap();
+        assert_eq!(s.doc().unwrap().model_page.plot_style_table, "monochrome.ctb");
         for area in ["extents", "display", "window", "limits"] {
             let e = s.execute("pagesetup", &json!({"layout": "Layout1", "plotArea": area})).unwrap_err();
             assert!(e.to_string().contains("not available yet"), "{area}: {e}");
