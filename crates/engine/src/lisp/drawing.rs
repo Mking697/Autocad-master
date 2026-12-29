@@ -450,6 +450,7 @@ fn end_block(ctx: &mut Ctx<'_>) -> Value {
     for mut e in ents {
         d.ensure_layer(&e.common.layer);
         e.handle = d.new_handle();
+        e.detach_duplicated_native_dwg();
         b.entities.push(e);
     }
     let name = b.name.clone();

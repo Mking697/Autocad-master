@@ -341,6 +341,7 @@ fn block_names(d: &Drawing, defs: &Drawing) -> BTreeMap<String, String> {
 fn adopt(d: &mut Drawing, e: &Entity, renames: &BTreeMap<String, String>) -> Entity {
     let mut e = e.clone();
     e.handle = d.new_handle();
+    e.detach_duplicated_native_dwg();
     match &mut e.kind {
         EntityKind::Insert(i) => {
             if let Some(n) = renames.get(&i.block) {

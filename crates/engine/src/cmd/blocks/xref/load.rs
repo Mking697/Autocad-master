@@ -421,6 +421,7 @@ fn import(d: &mut Drawing, key: &str, x: &Drawing, cx: &mut Ctx) -> Result<(), S
     let adopt = |d: &mut Drawing, e: &Entity| {
         let mut e = e.clone();
         e.handle = d.new_handle();
+        e.detach_duplicated_native_dwg();
         rename_refs(&mut e, &dep);
         if let EntityKind::Dimension(dm) = &mut e.kind {
             dm.assoc.clear();

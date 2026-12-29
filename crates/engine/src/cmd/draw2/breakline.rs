@@ -194,6 +194,7 @@ fn import_block_file(s: &mut Session, path: &str) -> Result<String> {
     for e in src.model.iter() {
         let mut e = (**e).clone();
         e.handle = d.new_handle();
+        e.detach_duplicated_native_dwg();
         d.ensure_layer(&e.common.layer);
         b.entities.push(e);
     }
