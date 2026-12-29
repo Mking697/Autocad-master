@@ -182,6 +182,27 @@ fn visibility_states_editor(app: &mut CadApp, ui: &mut egui::Ui, controlled: &[H
         ui.label(crate::tl!("No controlled objects; place Visibility with a selection first."));
         return;
     }
+    let current_preview = app.session.state().ok().and_then(|st| st.block_edit.as_ref()).and_then(|be| be.visibility_preview.clone());
+    ui.horizontal(|ui| {
+        ui.label(crate::tl!("Preview state:"));
+        let label = current_preview.clone().unwrap_or_else(|| crate::i18n::t("Show all").to_string());
+        egui::ComboBox::from_id_salt("bedit-visibility-preview").selected_text(label).show_ui(ui, |ui| {
+            if ui.selectable_label(current_preview.is_none(), crate::tl!("Show all")).clicked()
+                && current_preview.is_some()
+                && let Err(e) = app.run("bparameter.visibility.preview", json!({"state": Value::Null}))
+            {
+                app.session.echo(e);
+            }
+            for (name, _) in states {
+                if ui.selectable_label(current_preview.as_deref() == Some(name.as_str()), name).clicked()
+                    && current_preview.as_deref() != Some(name.as_str())
+                    && let Err(e) = app.run("bparameter.visibility.preview", json!({"state": name}))
+                {
+                    app.session.echo(e);
+                }
+            }
+        });
+    });
     let mut edited: Option<Vec<(String, Vec<Handle>)>> = None;
     for (i, (name, visible)) in states.iter().enumerate() {
         ui.push_id(i, |ui| {

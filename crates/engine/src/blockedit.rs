@@ -106,6 +106,13 @@ pub struct BlockEdit {
     pub current: bool,
     pub pending_param: Option<PendingParam>,
     pub pending_action: Option<PendingAction>,
+    /// While a Visibility parameter is pending with at least one state: the state name the
+    /// canvas currently previews (AutoCAD's own Visibility States ribbon dropdown). `None`
+    /// shows every controlled object, same as before this preview existed. Never persisted —
+    /// it only ever drives [`Drawing::hidden_objects`] on the editor's own live document, which
+    /// [`BlockEdit::compose_objects`] always takes from `host` instead, and BCLOSE/a fresh
+    /// BEDIT always starts it back at `None`.
+    pub visibility_preview: Option<String>,
     /// Authoring at the last successful BSAVE; pending options survive graph regeneration.
     saved_param: Option<PendingParam>,
     saved_action: Option<PendingAction>,
@@ -390,6 +397,7 @@ impl DocState {
                 current: true,
                 pending_param: None,
                 pending_action: None,
+                visibility_preview: None,
                 saved_param: None,
                 saved_action: None,
                 pending_committed: None,
@@ -424,6 +432,7 @@ impl DocState {
             current: false,
             pending_param: None,
             pending_action: None,
+            visibility_preview: None,
             saved_param: None,
             saved_action: None,
             pending_committed: None,

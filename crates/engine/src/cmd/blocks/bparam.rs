@@ -128,6 +128,11 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                 "{states: [{name, visible: [handle,…]}, …]} (2–64 states) — replaces the current pending Visibility parameter's states within the open BEDIT session; after BSAVE, another edit followed by BSAVE updates the same pair. Each state's visible handles must already be in `controlled`. An older saved graph with no pending Visibility parameter cannot be edited here; this command does not add controlled objects.",
             )
             .enabled(has_pending_visibility),
+        CommandSpec::new("bparameter.visibility.preview", "Visibility State Preview", run_bparameter_visibility_preview)
+            .params(
+                "{state: string | null} — AutoCAD's own Visibility States ribbon control: while a Visibility parameter is pending in this BEDIT session, hides every one of its controlled objects that isn't in the named state (any object NOT under visibility control always stays visible); `null` (or omitting `state`) clears the preview back to showing every controlled object. Scope matches `bparameter.visibility.states`: only the still-pending parameter, not an older saved graph. Implemented through `Drawing::hidden_objects` (the same mechanism as ISOLATEOBJECTS/HIDEOBJECTS), on the editor's own live document only — BSAVE/BCLOSE never carry it into the block or the host drawing.",
+            )
+            .enabled(has_pending_visibility),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -920,13 +925,73 @@ fn run_bparameter_visibility_states(s: &mut Session, p: &Value) -> Result<Value>
         _ => return Err(bad(cmd, "Place a Visibility parameter first (BPARAMETER type \"visibility\").")),
     };
     let states = parse_visibility_states(cmd, states_val, Some(&controlled))?;
+    let still_valid = {
+        let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+        be.visibility_preview.as_ref().is_none_or(|name| states.iter().any(|def| &def.name == name))
+    };
     let st = s.state_mut()?;
     let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
     match &mut be.pending_param {
         Some(PendingParam::Visibility(v)) => v.states = states,
         _ => return Err(bad(cmd, "Place a Visibility parameter first (BPARAMETER type \"visibility\").")),
     }
+    // A rename/removal of the previewed state (rather than a plain re-check of its content)
+    // would otherwise leave `visibility_preview` pointing at a name that no longer exists, and
+    // `hidden_objects` stuck showing whatever that state's old membership was — clear both back
+    // to "show all" instead of silently keeping a stale preview.
+    if !still_valid {
+        be.visibility_preview = None;
+        let controlled_set: std::collections::HashSet<Handle> = controlled.iter().copied().collect();
+        s.doc_mut()?.hidden_objects.retain(|h| !controlled_set.contains(h));
+    }
     s.echo("Visibility states updated; BSAVE keeps them.");
+    Ok(json!({}))
+}
+
+/// `bparameter.visibility.preview`'s own run: see its `CommandSpec::params` doc comment.
+/// `state: null`/omitted clears the preview; a name that doesn't match any current state (exact,
+/// case-sensitive, matching how `visibility_states_editor` names them) is rejected rather than
+/// silently previewing nothing or falling back to another state.
+fn run_bparameter_visibility_preview(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "bparameter.visibility.preview";
+    let object = p.as_object().ok_or_else(|| bad(cmd, "Requires an object."))?;
+    if object.keys().any(|key| key != "state") {
+        return Err(bad(cmd, "Only `state` can be given here."));
+    }
+    let requested = match p.get("state") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(_) => return Err(bad(cmd, "`state` must be a string or null")),
+    };
+    let st = s.state()?;
+    let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    let (controlled, states) = match &be.pending_param {
+        Some(PendingParam::Visibility(v)) => (v.controlled.clone(), v.states.clone()),
+        _ => return Err(bad(cmd, "Place a Visibility parameter first (BPARAMETER type \"visibility\").")),
+    };
+    // Resolve which handles stay hidden before touching anything, so a rejected name leaves the
+    // previous preview (and `hidden_objects`) untouched.
+    let hidden: Vec<Handle> = match &requested {
+        None => Vec::new(),
+        Some(name) => {
+            let def = states.iter().find(|s| &s.name == name).ok_or_else(|| bad(cmd, format!("No visibility state named \"{name}\".")))?;
+            controlled.iter().filter(|h| !def.visible.contains(h)).copied().collect()
+        }
+    };
+    let st = s.state_mut()?;
+    let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    be.visibility_preview = requested.clone();
+    // Only this parameter's own controlled objects are ever added or removed here: anything
+    // else a prior HIDEOBJECTS/ISOLATEOBJECTS already hid inside this same BEDIT session (rare,
+    // but not impossible) is left alone instead of silently un-hidden.
+    let controlled_set: std::collections::HashSet<Handle> = controlled.iter().copied().collect();
+    let d = s.doc_mut()?;
+    d.hidden_objects.retain(|h| !controlled_set.contains(h));
+    d.hidden_objects.extend(hidden);
+    s.echo(match &requested {
+        Some(name) => format!("Previewing visibility state \"{name}\"."),
+        None => "Visibility state preview cleared.".to_string(),
+    });
     Ok(json!({}))
 }
 

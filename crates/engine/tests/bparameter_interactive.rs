@@ -2096,3 +2096,90 @@ fn visibility_states_edit_refuses_without_a_pending_visibility_parameter() {
         .unwrap_err();
     assert!(!matches!(error, EngineError::Internal(..)));
 }
+
+// ---------------------------------------------------------------------------------------------
+// `bparameter.visibility.preview`: AutoCAD's own Visibility States ribbon control, letting the
+// author see the canvas as each state would actually look while still authoring — distinct from
+// `bparameter.visibility.states`, which only edits the states' data with no canvas feedback.
+// Implemented through `Drawing::hidden_objects`, the same mechanism ISOLATEOBJECTS/HIDEOBJECTS
+// already use; scoped to this still-pending parameter only, never persisted into the block.
+// ---------------------------------------------------------------------------------------------
+
+/// Selecting a state hides every controlled object NOT in that state's own `visible` list, and
+/// leaves every other object (outside the parameter's control) alone; switching to `null` shows
+/// everything again.
+#[test]
+fn visibility_preview_hides_exactly_the_controlled_objects_outside_the_chosen_state() {
+    let (mut s, ea, eb) = visibility_states_editor();
+    // An uncontrolled third line must never be touched by the preview.
+    let outside = s.execute("line", &json!({"points": [[5, 5], [6, 6]]})).unwrap();
+    let outside = Handle::parse_hex(outside["handles"][0].as_str().unwrap()).unwrap();
+
+    s.execute("bparameter.visibility.preview", &json!({"state": "Visible2"})).unwrap();
+    let hidden = s.doc().unwrap().hidden_objects.clone();
+    assert!(hidden.contains(&ea) && hidden.contains(&eb), "Visible2 shows neither controlled line");
+    assert!(!hidden.contains(&outside), "an uncontrolled object is never hidden by the preview");
+    let be = s.state().unwrap().block_edit.as_ref().unwrap();
+    assert_eq!(be.visibility_preview.as_deref(), Some("Visible2"));
+
+    s.execute("bparameter.visibility.preview", &json!({"state": "Visible1"})).unwrap();
+    let hidden = s.doc().unwrap().hidden_objects.clone();
+    assert!(!hidden.contains(&ea) && !hidden.contains(&eb), "Visible1 shows both controlled lines");
+
+    s.execute("bparameter.visibility.preview", &json!({"state": null})).unwrap();
+    assert!(s.doc().unwrap().hidden_objects.is_empty(), "clearing the preview shows everything again");
+    assert_eq!(s.state().unwrap().block_edit.as_ref().unwrap().visibility_preview, None);
+}
+
+/// A hostile/unknown state name is rejected (never panics, never silently falls back) and
+/// leaves the previous preview exactly as it was.
+#[test]
+fn visibility_preview_rejects_an_unknown_state_without_mutation() {
+    let (mut s, ea, eb) = visibility_states_editor();
+    s.execute("bparameter.visibility.preview", &json!({"state": "Visible1"})).unwrap();
+    let before_hidden = s.doc().unwrap().hidden_objects.clone();
+
+    let error = s.execute("bparameter.visibility.preview", &json!({"state": "NoSuchState"})).unwrap_err();
+    assert!(!matches!(error, EngineError::Internal(..)));
+    assert_eq!(s.doc().unwrap().hidden_objects, before_hidden, "a rejected name must not change the preview");
+    assert_eq!(s.state().unwrap().block_edit.as_ref().unwrap().visibility_preview.as_deref(), Some("Visible1"));
+
+    let error = s.execute("bparameter.visibility.preview", &json!("not an object")).unwrap_err();
+    assert!(!matches!(error, EngineError::Internal(..)));
+    let error = s.execute("bparameter.visibility.preview", &json!({"state": 5})).unwrap_err();
+    assert!(!matches!(error, EngineError::Internal(..)));
+    let _ = ea;
+    let _ = eb;
+}
+
+/// Refuses outside the Block Editor and with no pending Visibility parameter — same scope as
+/// `bparameter.visibility.states`.
+#[test]
+fn visibility_preview_refuses_without_a_pending_visibility_parameter() {
+    let mut s = Session::new();
+    assert!(matches!(s.execute("bparameter.visibility.preview", &json!({"state": "X"})), Err(EngineError::Disabled(..))));
+
+    let line = s.execute("line", &json!({"points": [[0, 0], [2, 0]]})).unwrap();
+    s.execute("block", &json!({"name": "NOPARAM2", "base": [0, 0], "handles": line["handles"], "keep": "retain"})).unwrap();
+    s.execute("bedit", &json!({"name": "NOPARAM2"})).unwrap();
+    assert!(matches!(s.execute("bparameter.visibility.preview", &json!({"state": "X"})), Err(EngineError::Disabled(..))));
+}
+
+/// Renaming the currently-previewed state away (through `bparameter.visibility.states`) clears
+/// the now-stale preview back to "show all" instead of leaving `hidden_objects` stuck on the
+/// old membership under a name that no longer exists.
+#[test]
+fn renaming_the_previewed_state_clears_the_stale_preview() {
+    let (mut s, ea, eb) = visibility_states_editor();
+    s.execute("bparameter.visibility.preview", &json!({"state": "Visible2"})).unwrap();
+    assert!(!s.doc().unwrap().hidden_objects.is_empty());
+
+    s.execute(
+        "bparameter.visibility.states",
+        &json!({"states": [{"name": "Renamed1", "visible": [ea.hex(), eb.hex()]}, {"name": "Renamed2", "visible": []}]}),
+    )
+    .unwrap();
+
+    assert_eq!(s.state().unwrap().block_edit.as_ref().unwrap().visibility_preview, None);
+    assert!(s.doc().unwrap().hidden_objects.is_empty(), "the stale preview's hidden objects must be cleared too");
+}

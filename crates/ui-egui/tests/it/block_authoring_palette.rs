@@ -299,6 +299,42 @@ fn visibility_states_editor_rejects_an_empty_rename_without_changing_the_saved_s
     assert_eq!(visibility_states(&h), vec![("Visible1".to_string(), vec![handle.clone()]), ("Visible2".to_string(), vec![])]);
 }
 
+/// The "Preview state" combo box (Parameters tab, next to the states-list editor) actually
+/// toggles the canvas's own `hidden_objects`, AutoCAD's Block Editor Visibility States ribbon
+/// control: picking "Visible2" (which shows nothing) hides the controlled line, picking
+/// "Visible1" (which shows it) shows it again, and "Show all" clears the preview — all through
+/// the real combo box and selectable items, not the bare engine command.
+#[test]
+fn visibility_preview_combo_box_toggles_hidden_objects_through_real_clicks() {
+    use cadcraft_doc::Handle;
+    let mut h = harness();
+    let handle = pending_visibility(&mut h);
+    let handle_h = Handle::parse_hex(&handle).unwrap();
+
+    let combo = h.get_by_role(Role::ComboBox);
+    assert_eq!(combo.accesskit_node().value().as_deref(), Some("Show all"), "no preview chosen yet");
+    combo.click();
+    h.run_steps(2);
+    h.get_by_label("Visible2").click();
+    h.run_steps(3);
+
+    assert!(h.state().session.doc().unwrap().hidden_objects.contains(&handle_h), "Visible2 shows nothing, so the controlled line is hidden");
+    assert_eq!(h.get_by_role(Role::ComboBox).accesskit_node().value().as_deref(), Some("Visible2"));
+
+    h.get_by_role(Role::ComboBox).click();
+    h.run_steps(2);
+    h.get_by_label("Visible1").click();
+    h.run_steps(3);
+    assert!(!h.state().session.doc().unwrap().hidden_objects.contains(&handle_h), "Visible1 shows the controlled line again");
+
+    h.get_by_role(Role::ComboBox).click();
+    h.run_steps(2);
+    h.get_by_label("Show all").click();
+    h.run_steps(3);
+    assert!(h.state().session.doc().unwrap().hidden_objects.is_empty(), "clearing the preview shows everything");
+    assert_eq!(h.get_by_role(Role::ComboBox).accesskit_node().value().as_deref(), Some("Show all"));
+}
+
 /// A saved block's Rotate action base-point connection (`bactiontool {node, baseConnection}`,
 /// engine-only until now — see `cadcraft_doc::dynblock::ActionKind::Rotate`'s own doc comment)
 /// gets a real Actions-tab combo box once the block is reopened: default "Fixed", pick a
