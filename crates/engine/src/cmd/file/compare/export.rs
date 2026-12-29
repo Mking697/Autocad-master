@@ -287,7 +287,11 @@ fn add_block(d: &mut Drawing, name: &str, objs: &[(&Entity, Color)], renames: &R
 }
 
 /// Drop the links of an associative dimension or hatch to the objects it follows: the copies
-/// have new handles, so the links would name objects the snapshot does not have.
+/// have new handles, so the links would name objects the snapshot does not have. Also drops any
+/// `Unknown` entity's native DWG payload, captured for the SOURCE object's old handle: every
+/// caller of this helper gives the copy a brand-new handle, so carrying the payload forward
+/// unchanged would be the same "same bytes, different identity" silent-corruption shape
+/// `Entity::detach_duplicated_native_dwg` exists to close everywhere else (#528/FF1).
 fn detach(k: &mut EntityKind) {
     match k {
         EntityKind::Dimension(dm) => dm.assoc.clear(),
@@ -295,6 +299,7 @@ fn detach(k: &mut EntityKind) {
             h.associative = false;
             h.loops.iter_mut().for_each(|l| l.sources.clear());
         }
+        EntityKind::Unknown(u) => u.native_dwg = None,
         _ => {}
     }
 }

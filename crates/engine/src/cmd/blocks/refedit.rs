@@ -79,10 +79,26 @@ fn active(s: &Session, cmd: &str) -> Result<RefEdit> {
 fn to_host(to_world: &Mat3, e: &Entity, h: Handle, ghost: bool, fade: u8) -> Entity {
     let mut c = e.clone();
     c.handle = h;
-    c.kind.transform(to_world);
     if ghost {
+        // A faded background stand-in only: never promoted back into the working set (or into
+        // the block at REFCLOSE) using ITS OWN stored data -- promotion always re-derives the
+        // object fresh from `r.released`/the block's own entities (see REFSET `add`/`remove`
+        // above). So there is no legitimate restore path that needs this copy's native DWG
+        // payload, and carrying it forward onto `h` (a brand-new handle, while the untouched
+        // original -- still naming the SAME handle-coded back references in its own copy of the
+        // very same bytes -- keeps living in the block definition for the whole REFEDIT session)
+        // is exactly the "same bytes, different identity" silent-corruption shape
+        // `detach_duplicated_native_dwg` closes elsewhere (#528/FF1): if the host drawing is
+        // saved while REFEDIT is active, both copies would reattach the identical embedded
+        // extension-dictionary/reactor handle to two different DWG records. A non-ghost working
+        // copy is NOT stripped here: it is always eventually restored verbatim (same kind,
+        // including any native payload) to either its tracked original handle or a correctly
+        // re-handled new one (REFCLOSE's own `to_block` call sites already handle that re-
+        // handling case explicitly).
+        c.detach_duplicated_native_dwg();
         c.common.transparency = Transparency::Percent(fade);
     }
+    c.kind.transform(to_world);
     c
 }
 

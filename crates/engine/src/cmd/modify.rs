@@ -1694,6 +1694,11 @@ pub(crate) fn explode_with(
                 p.common.xdata.clear();
             }
             p.handle = d.new_handle();
+            // A block reference's pieces are clones of the block's own entities (verbatim kind,
+            // including a possible `Unknown` with a native DWG payload) joining the host space
+            // under a brand-new handle here; the old-handle-coded payload must not ride along
+            // (#528/FF1 -- same shape COPY/ARRAY/etc. already guard against).
+            p.detach_duplicated_native_dwg();
             out.push(p.handle);
             if let Some(st) = d.space_mut(&space) {
                 st.push(p);
