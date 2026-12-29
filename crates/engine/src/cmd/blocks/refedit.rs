@@ -568,7 +568,18 @@ fn commit_block(nd: &mut Drawing, r: &RefEdit) -> Result<(usize, bool)> {
     for i in r.items.iter().filter(|i| i.source.is_none()) {
         if let Some(c) = nd.entity(i.copy).map(|c| (**c).clone()) {
             let h = nd.new_handle();
-            ents.push(to_block(&inv, &c, h));
+            let mut e = to_block(&inv, &c, h);
+            // `c` is an ordinary drawing object REFSET swept into the working set (never one of
+            // the block's own objects: those keep their original handle via the `source: Some`
+            // branch above). It is about to join the block under a brand-new handle, exactly the
+            // re-handling `Entity::detach_duplicated_native_dwg` exists for (#528/FF1 round 4):
+            // without this, an `Unknown` entity's raw merged DWG bitstream -- still naming `c`'s
+            // OLD handle in its own embedded back references -- would ride along onto the new
+            // block object's DIFFERENT handle, so the next DWG save would silently reattach that
+            // payload to the wrong identity instead of either carrying it correctly or being
+            // rejected loudly.
+            e.detach_duplicated_native_dwg();
+            ents.push(e);
             moved.push(i.copy);
         }
     }
