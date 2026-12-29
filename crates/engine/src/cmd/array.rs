@@ -284,7 +284,7 @@ fn first_center(d: &Drawing, hs: &[Handle]) -> Option<Vec2> {
 /// The nearest key point (Endpoint, Midpoint, Center, Geometric Center, Node, Quadrant,
 /// Insertion) of `objs` to `p`, within the usual pick aperture — `None` when `p` does not land
 /// on any feature of the array's own source objects (a plain nearby point is not a key point).
-fn nearest_key_point(s: &Session, objs: &[Handle], p: Vec2) -> Option<Vec2> {
+pub(super) fn nearest_key_point(s: &Session, objs: &[Handle], p: Vec2) -> Option<Vec2> {
     if !p.is_finite() {
         return None;
     }

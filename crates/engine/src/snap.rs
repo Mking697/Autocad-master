@@ -7,7 +7,7 @@ mod viewport;
 
 pub use viewport::ViewportPoint;
 
-use cadcraft_doc::{Drawing, EntityKind, Handle, Insert, MAX_BLOCK_DEPTH, Prim, Space};
+use cadcraft_doc::{Drawing, EntityKind, EntityStore, Handle, Insert, MAX_BLOCK_DEPTH, Prim, Space};
 use cadcraft_geom::{Bounds2, Circle, EPS, Ellipse, Mat3, PI, Segment, Vec2, intersect_ext};
 use serde::Serialize;
 
@@ -217,13 +217,22 @@ pub fn osnap(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmode: u3
 /// the given objects — used by ARRAYRECT/ARRAYPOLAR's "Key point" base-point option, which must
 /// land on a feature of the array's own source objects, not merely something nearby them.
 pub(crate) fn key_points_of(d: &Drawing, space: &Space, handles: &[Handle]) -> Vec<Vec2> {
-    const KP: u32 = mode::END | mode::MID | mode::CEN | mode::GCEN | mode::NOD | mode::QUA | mode::INS;
     let Some(store) = d.space(space) else { return Vec::new() };
+    key_points_in(store, handles, Some(d))
+}
+
+/// The point-like key points of exactly `handles` found in `store` (a drawing space's own
+/// entities, or a block definition's own contained entities), ignoring everything else. Visible
+/// entities are required when `d` is given (drawing-level lookups, where frozen layers etc.
+/// apply); block-local contents have no such per-reference visibility and are always considered,
+/// since a block definition's entities don't carry a layer-freeze state of their own insert.
+pub(crate) fn key_points_in(store: &EntityStore, handles: &[Handle], d: Option<&Drawing>) -> Vec<Vec2> {
+    const KP: u32 = mode::END | mode::MID | mode::CEN | mode::GCEN | mode::NOD | mode::QUA | mode::INS;
     let mut cands: Vec<(u32, Vec2)> = Vec::new();
     let mut near: Vec<Prim> = Vec::new();
     for h in handles {
         let Some(e) = store.get(*h) else { continue };
-        if !d.is_visible(e) {
+        if d.is_some_and(|d| !d.is_visible(e)) {
             continue;
         }
         let mut sink = Sink { osmode: KP, aperture: 1.0, probe: Bounds2::EMPTY, cands: &mut cands, near: &mut near };

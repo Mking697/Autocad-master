@@ -2,15 +2,24 @@
 //! array parameters (ASsociative, Levels, polar ROWs); EXPLODE gives plain objects; MOVE and COPY
 //! keep the array.
 
-use cadcraft_engine::Session;
 use cadcraft_engine::doc::{ArrayKind, ArrayParams, Drawing, Entity, EntityKind, Handle};
 use cadcraft_engine::geom::{Mat3, Vec2};
+use cadcraft_engine::{Input, Session};
 use serde_json::{Value, json};
 
 fn typed(s: &mut Session, inputs: &[&str]) {
     for t in inputs {
         s.cmdline(t).unwrap();
     }
+}
+
+fn start_with(s: &mut Session, cmd: &str, h: Handle) {
+    s.set_selection(vec![h]);
+    s.start(cmd).unwrap();
+}
+
+fn typed_input(s: &mut Session, i: Input) {
+    s.input(i).unwrap();
 }
 
 fn circle(s: &mut Session, x: f64, y: f64) -> Value {
@@ -506,4 +515,87 @@ fn json_arrays_follow_arrayassociativity() {
     assert_eq!(model(&s).iter().filter(|e| matches!(e.kind, EntityKind::Circle(_))).count(), 3);
     let r = s.execute("arraypolar", &json!({"handles": [h], "center": [10, 0], "count": 4, "associative": true})).unwrap();
     assert_eq!(r["associative"], true);
+}
+
+/// ARRAYEDIT's own Base point "Key point" option (distinct from ARRAYRECT/ARRAYPOLAR's
+/// creation-time one): a point near, not on, a feature of the already-built array's own source
+/// objects (the first circle's quadrant at (1, 0)) snaps exactly onto it and moves the array's
+/// base there — closing the "Key points are not available yet" stub.
+#[test]
+fn arrayedit_key_point_snaps_to_a_quadrant_of_the_array_source_objects() {
+    let mut s = Session::new();
+    let a = rect_array(&mut s);
+    let h = Handle::parse_hex(a.as_str().unwrap()).unwrap();
+    start_with(&mut s, "arrayedit", h);
+    typed_input(&mut s, Input::Keyword("Base point".into()));
+    assert!(s.prompt_text().to_lowercase().contains("base point"), "{}", s.prompt_text());
+    typed_input(&mut s, Input::Keyword("Key point".into()));
+    assert!(s.prompt_text().to_lowercase().contains("key point"), "{}", s.prompt_text());
+    // Typed near the first circle's right quadrant (1, 0), not exactly on it.
+    typed_input(&mut s, Input::Point(Vec2::new(1.02, -0.01)));
+    assert!(s.running.is_some(), "a valid key point keeps editing the array, not an error");
+    assert!(s.prompt_text().contains("Enter an option"), "returned to Main: {}", s.prompt_text());
+    typed_input(&mut s, Input::Keyword("eXit".into()));
+    assert!(s.running.is_none());
+    let d = s.doc().unwrap();
+    let e = d.entity(h).unwrap();
+    let EntityKind::Insert(ins) = &e.kind else { panic!("not an array reference") };
+    assert!(ins.insert.xy().near(Vec2::new(1.0, 0.0), 1e-9), "base did not snap to the quadrant: {:?}", ins.insert.xy());
+    // Item positions are unaffected by a base-point move.
+    assert_eq!(centres(&s, &a), vec![(0, 0), (2000, 0), (4000, 0)]);
+}
+
+/// ARRAYEDIT's Base point Key point option rejects a point that lands on no key point of the
+/// array's own source objects, keeping the command at the key-point prompt instead of silently
+/// using the typed point, then accepts a real key point normally.
+#[test]
+fn arrayedit_key_point_rejects_a_point_off_the_source_objects() {
+    let mut s = Session::new();
+    let a = rect_array(&mut s);
+    let h = Handle::parse_hex(a.as_str().unwrap()).unwrap();
+    start_with(&mut s, "arrayedit", h);
+    typed_input(&mut s, Input::Keyword("Base point".into()));
+    typed_input(&mut s, Input::Keyword("Key point".into()));
+    typed_input(&mut s, Input::Point(Vec2::new(100.0, 100.0)));
+    assert!(s.running.is_some(), "a rejected key point keeps the command running");
+    assert!(s.prompt_text().to_lowercase().contains("key point"), "still at the key-point prompt: {}", s.prompt_text());
+    // A real key point (the first circle's center) is then accepted normally.
+    typed_input(&mut s, Input::Point(Vec2::new(0.01, 0.01)));
+    typed_input(&mut s, Input::Keyword("eXit".into()));
+    assert!(s.running.is_none());
+    let d = s.doc().unwrap();
+    let e = d.entity(h).unwrap();
+    let EntityKind::Insert(ins) = &e.kind else { panic!("not an array reference") };
+    assert!(ins.insert.xy().near(Vec2::ZERO, 1e-9), "the accepted center key point: {:?}", ins.insert.xy());
+}
+
+/// REPlace's own base-point prompt also offers Key point, restricted to the just-selected
+/// replacement objects (not the array's source objects): a point near one of a replacement
+/// line's endpoints snaps onto it and becomes the base the replacement block is built around.
+#[test]
+fn arrayedit_replace_key_point_snaps_to_an_endpoint_of_the_replacement_objects() {
+    let mut s = Session::new();
+    let a = rect_array(&mut s);
+    let h = Handle::parse_hex(a.as_str().unwrap()).unwrap();
+    let l = s.execute("line", &json!({"points": [[0, 20], [6, 20]]})).unwrap()["handles"][0].clone();
+    let lh = Handle::parse_hex(l.as_str().unwrap()).unwrap();
+    s.set_selection(Vec::new());
+    start_with(&mut s, "arrayedit", h);
+    typed_input(&mut s, Input::Keyword("REPlace".into()));
+    typed_input(&mut s, Input::Pick(vec![lh]));
+    typed_input(&mut s, Input::Enter);
+    assert!(s.prompt_text().to_lowercase().contains("base point of replacement"), "{}", s.prompt_text());
+    typed_input(&mut s, Input::Keyword("Key point".into()));
+    // Typed near the line's far endpoint (6, 20), not exactly on it.
+    typed_input(&mut s, Input::Point(Vec2::new(5.98, 20.01)));
+    assert!(s.running.is_some(), "a valid key point keeps editing the array, not an error");
+    assert!(s.prompt_text().to_lowercase().contains("select an item"), "moved on to picking the item: {}", s.prompt_text());
+    // Replace item 0 (x = 0): the line's endpoint (6, 20) ends up offset by -6 from the base,
+    // landing the line's near end exactly at the array item's own position.
+    typed_input(&mut s, Input::Point(Vec2::new(0.0, 0.0)));
+    typed_input(&mut s, Input::Enter);
+    typed_input(&mut s, Input::Keyword("eXit".into()));
+    assert!(s.running.is_none());
+    assert_eq!(lines_in(&s, &a), 1);
+    assert_eq!(centres(&s, &a), vec![(2000, 0), (4000, 0)], "item 0 was replaced, not kept as a circle");
 }
