@@ -4,6 +4,7 @@ mod bedit_canvas_place_more_parameters;
 mod bedit_canvas_place_parameter;
 mod bedit_canvas_place_xy_parameter;
 mod bedit_grip_drag;
+mod bedit_pivot_connection_grip;
 mod block_authoring_palette;
 mod chrome_geometry;
 mod context_menu;

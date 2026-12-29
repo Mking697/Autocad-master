@@ -1923,6 +1923,11 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
             crate::dyngrips::click(app, g);
         } else if let Some(g) = crate::arraygrips::at(app, &xf, hover_pos) {
             crate::arraygrips::click(app, g);
+        } else if let Some(g) = crate::bedit_grips::connection_at(app, &xf, hover_pos) {
+            // A Rotate/Scale action's own moving-pivot marker: a click (not a drag — see
+            // `crate::bedit_grips::click`'s own doc comment) cycles its base-point connection.
+            // Checked ahead of its own parameter's plain grip, which it deliberately overlaps.
+            crate::bedit_grips::click(app, g);
         } else if let Some(g) = grip_at(app, &xf, hover_pos) {
             click_grip(app, g, mods.shift);
         } else if let Err(e) = app.session.idle_click(raw_world.unwrap_or(p), mods.shift) {

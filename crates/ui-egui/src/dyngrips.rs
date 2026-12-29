@@ -88,6 +88,19 @@ pub(crate) fn outline(xf: &Xf, g: &DynGrip, gs: f32) -> Vec<Pos2> {
             let w = gs * 1.3;
             vec![c + vec2(0.0, -w), c + vec2(w, 0.0), c + vec2(0.0, w), c + vec2(-w, 0.0)]
         }
+        GripShape::Connection => {
+            // A hexagon: distinct from every other shape above, signalling "not a free move" —
+            // see `GripShape::Connection`'s own doc comment for the behaviour (click cycles the
+            // pivot's connection; it is never dragged).
+            let r = gs * 1.3;
+            const SIDES: usize = 6;
+            (0..SIDES)
+                .map(|i| {
+                    let a = (i as f32) * std::f32::consts::TAU / (SIDES as f32);
+                    c + vec2(a.cos(), a.sin()) * r
+                })
+                .collect()
+        }
     }
 }
 

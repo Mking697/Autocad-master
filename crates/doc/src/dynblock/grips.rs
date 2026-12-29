@@ -65,6 +65,15 @@ pub enum GripShape {
     Rotation,
     /// A double-headed arrow: click (or drag, anywhere) to toggle the flip state.
     Flip,
+    /// A hexagon at a Rotate/Scale action's own moving pivot (its `base_connection` names
+    /// another parameter's point, AutoCAD's own Action Tool Properties "Base Location:
+    /// Dependent" — see [`super::ActionKind::Scale`]'s own doc comment): not a free move grip,
+    /// since the pivot's position is derived from the connected parameter, not stored
+    /// independently. Clicking it cycles the connection to the block's next parameter (then
+    /// back to Fixed/independent, then the first parameter again) — see
+    /// `crate::bedit_grips::click`'s own doc comment on the UI side for why this, rather than a
+    /// free drag, is the honest behaviour here.
+    Connection,
 }
 
 /// One grip of a dynamic block reference.
@@ -113,6 +122,30 @@ fn ends_used(m: &DynamicBlock, node: i32) -> Option<(bool, bool)> {
 
 fn point<S: serde::Serializer>(p: &Vec2, s: S) -> Result<S::Ok, S::Error> {
     [p.x, p.y].serialize(s)
+}
+
+/// Parameter `node`'s own stored default point: a one-point parameter's `at`, or a two-point
+/// parameter's `base` — the same arms [`super::apply`]'s own (private) `current` function reads
+/// for a reference with no override, just restricted to the block's own authored geometry
+/// (there is no reference, and so no override, on the Block Editor's own canvas). `None` for a
+/// missing node or a parameter kind with no point of its own (Visibility/Lookup/BasePoint all
+/// DO have one, so only `Other` and a missing node fall through) — the caller falls back to the
+/// action's own stored `base` rather than guessing.
+fn connection_point(m: &DynamicBlock, node: i32) -> Option<Vec2> {
+    let p = m.parameters.iter().find(|p| p.node == node)?;
+    match &p.kind {
+        ParameterKind::Point { at, .. }
+        | ParameterKind::Lookup { at, .. }
+        | ParameterKind::Visibility { at, .. }
+        | ParameterKind::BasePoint { at } => Some(at.xy()),
+        ParameterKind::Linear { base, .. }
+        | ParameterKind::Polar { base, .. }
+        | ParameterKind::Xy { base, .. }
+        | ParameterKind::Rotation { base, .. }
+        | ParameterKind::Alignment { base, .. }
+        | ParameterKind::Flip { base, .. } => Some(base.xy()),
+        ParameterKind::Other { .. } => None,
+    }
 }
 
 /// The grips of block `block`'s own saved parameter(s), shown directly on the Block Editor's own
@@ -288,12 +321,26 @@ pub fn authoring_action_grips(d: &Drawing, block: &str, shift: Vec2) -> Vec<DynG
     let mut out = Vec::new();
     'actions: for a in &m.actions {
         match &a.kind {
-            super::ActionKind::Rotate { base, .. } | super::ActionKind::Scale { base, .. } => {
+            super::ActionKind::Rotate { base, base_connection } | super::ActionKind::Scale { base, base_connection } => {
+                // `base_connection` is `None` (the independent/fixed case, every action
+                // authored by this build before the connection field existed) for the
+                // overwhelming majority of actions: that gets the ordinary draggable
+                // move-grip shape committed through BACTIONTOOL's `{node, base}` form, exactly
+                // as before this function knew about connections at all. `Some(node)` draws the
+                // distinct, non-draggable `Connection` marker instead, at the connected
+                // parameter's own CURRENT point (`connection_point`) rather than the action's
+                // own stored (and now stale/unused) `base` field — falling back to `base` only
+                // if the named node turns out to be missing or pointless (never a panic, never
+                // a grip drawn at a wrong, stale position).
+                let (shape, at) = match base_connection {
+                    Some(node) => (GripShape::Connection, connection_point(&m, *node).unwrap_or_else(|| base.xy())),
+                    None => (GripShape::Point, base.xy()),
+                };
                 out.push(DynGrip {
                     node: a.node,
                     part: GripPart::Base,
-                    shape: GripShape::Point,
-                    at: base.xy() - shift,
+                    shape,
+                    at: at - shift,
                     dir: Vec2::ZERO,
                     property: String::new(),
                     choices: Vec::new(),

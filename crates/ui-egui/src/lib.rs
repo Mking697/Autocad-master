@@ -441,6 +441,13 @@ impl CadApp {
         r
     }
 
+    /// The Block Editor's own authored-parameter and saved-action canvas grips (see
+    /// [`crate::bedit_grips`]), empty when the Block Editor is not open — exposed for tests
+    /// driving a real canvas click/drag end to end, same spirit as [`CadApp::run`] itself.
+    pub fn bedit_grips(&self) -> Vec<cadcraft_engine::doc::dynblock::DynGrip> {
+        crate::bedit_grips::of_editor(self)
+    }
+
     /// Start a command as if typed (interactive when it has prompts).
     pub fn start(&mut self, name: &str) {
         if menus::run_ui_command(self, name, &Value::Null).is_some() {

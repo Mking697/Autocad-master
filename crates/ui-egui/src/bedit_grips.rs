@@ -28,6 +28,20 @@
 //! replacing the whole frame array with one corner moved) — an action's own selection still has
 //! no canvas grip of its own; see `crate::bedit_selection` for its own, separate affordance
 //! (right-click one of these grips to start an add/remove-from-selection session).
+//!
+//! A saved Rotate/Scale action's own base point is "Fixed" (`base_connection: None`) or
+//! "Dependent"/moving-pivot (`Some(node)`, tied to another parameter's own point) — previously
+//! JSON- and combo-box-only (the Authoring Palette's own Actions tab, `authoring_palette.rs`).
+//! This module now draws a real canvas distinction too: Fixed still gets the ordinary draggable
+//! move-grip shape above; a moving pivot instead gets a distinct, non-draggable
+//! `GripShape::Connection` marker at the connected parameter's own CURRENT point
+//! (`cadcraft_doc::dynblock::grips::connection_point`), since a dependent pivot's position is
+//! derived, not stored — there is nothing of its own to drag it to. Clicking it (a real
+//! AutoCAD dependent base point has no on-canvas drag gesture to borrow, so this build
+//! deliberately didn't invent one that could silently reassign the connection to whatever's
+//! under the drop point) cycles `base_connection` to the block's next candidate, through
+//! BACTIONTOOL's existing-node `{node, baseConnection}` form (`click`'s own doc comment) — the
+//! same safe commit the combo box already makes, just reachable from the canvas too.
 
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
 use serde_json::json;
@@ -37,7 +51,7 @@ use crate::canvas::Xf;
 use crate::dyngrips::{hit, outline};
 use crate::theme::Tokens;
 use cadcraft_engine::blockedit::CURRENT_DRAWING;
-use cadcraft_engine::doc::dynblock::{DynGrip, GripPart, authoring_action_grips, authoring_grips, dynamic_block};
+use cadcraft_engine::doc::dynblock::{DynGrip, GripPart, GripShape, authoring_action_grips, authoring_grips, dynamic_block};
 use cadcraft_engine::geom::Vec2;
 
 /// A Block Editor grip being dragged: which parameter/action node+part, whether it's an action
@@ -117,6 +131,20 @@ pub(crate) fn at(app: &CadApp, xf: &Xf, hover: Option<Pos2>) -> Option<DynGrip> 
     of_editor(app).into_iter().find(|g| hit(xf, g, gs, p))
 }
 
+/// The Block Editor's own `GripShape::Connection` marker under `hover`, if any — checked
+/// BEFORE the generic [`at`] above, and independently of it: a connected pivot sits exactly at
+/// its connected parameter's own point by design (that IS the marker's whole meaning), so it
+/// routinely overlaps that parameter's own ordinary grip at the same screen position. Filtering
+/// to `Connection` shapes first, rather than taking whichever of the two `of_editor` happens to
+/// list first, makes a click on the overlap always reach the pivot's own cycle behaviour
+/// (`click`'s own doc comment) rather than silently landing on the parameter underneath it and
+/// doing nothing.
+pub(crate) fn connection_at(app: &CadApp, xf: &Xf, hover: Option<Pos2>) -> Option<DynGrip> {
+    let p = hover?;
+    let gs = app.session.settings.gripsize as f32;
+    of_editor(app).into_iter().filter(|g| g.shape == GripShape::Connection).find(|g| hit(xf, g, gs, p))
+}
+
 /// Whether a Block Editor grip drag is in progress.
 pub(crate) fn dragging(app: &CadApp) -> bool {
     app.canvas.bedit_grip_drag.is_some()
@@ -124,8 +152,13 @@ pub(crate) fn dragging(app: &CadApp) -> bool {
 
 /// A press on grip `g`: start tracking the drag (no engine call yet; it commits on release).
 /// Looks up whether `g.node` belongs to an action (vs. a parameter) in the current graph, so
-/// `finish` knows which command to route the commit through.
+/// `finish` knows which command to route the commit through. A `GripShape::Connection` marker
+/// (a Rotate/Scale action's own moving pivot) is never dragged — see `click`'s own doc comment
+/// for what it does instead — so a press on one is a safe no-op here, leaving no drag open.
 pub(crate) fn start(app: &mut CadApp, g: DynGrip) {
+    if g.shape == GripShape::Connection {
+        return;
+    }
     let Some((block, shift)) = block_and_shift(app) else { return };
     let is_action =
         app.session.state().ok().and_then(|st| dynamic_block(&st.doc, &block)).is_some_and(|m| m.actions.iter().any(|a| a.node == g.node));
@@ -173,6 +206,48 @@ pub(crate) fn finish(app: &mut CadApp, to: Option<Vec2>) {
 /// Cancel a drag in progress without editing anything (Escape, or the Block Editor closing).
 pub(crate) fn cancel(app: &mut CadApp) {
     app.canvas.bedit_grip_drag = None;
+}
+
+/// Click a `GripShape::Connection` marker: cycle a saved Rotate/Scale action's own base-point
+/// connection to the block's NEXT parameter node, wrapping through Fixed (independent) once
+/// every candidate has been tried — the same safe, real, non-destructive, already-shipped
+/// Actions-tab combo box commit (`authoring_palette.rs`'s own `pivot_edit`,
+/// `bactiontool {node, baseConnection}`), just reachable from the canvas grip too. This, rather
+/// than a free drag, is the deliberate choice here: a real AutoCAD dependent/moving base point
+/// has no position of its own to drag to — it is always wherever the connected parameter's own
+/// point currently is (`cadcraft_doc::dynblock::grips::connection_point`), so dragging it would
+/// either silently do nothing (honest but useless) or secretly reassign the connection to
+/// whatever's under the drop point (a guess, not a drag — this build never guesses at a
+/// structural edit the user didn't ask for by name). Cycling through the block's own named
+/// parameters, shown in the Block Editor's own canvas where the pivot already is, lets a user
+/// reassign the connection without opening the Authoring Palette at all; a no-op (one candidate
+/// or none at all) just leaves the connection exactly as it was. A no-op when `g` doesn't name a
+/// real Rotate/Scale action any more (a concurrent edit dropped it) — never a panic.
+pub(crate) fn click(app: &mut CadApp, g: DynGrip) {
+    let Some((block, _)) = block_and_shift(app) else { return };
+    let Ok(st) = app.session.state() else { return };
+    let Some(m) = dynamic_block(&st.doc, &block) else { return };
+    let Some(a) = m.actions.iter().find(|a| a.node == g.node) else { return };
+    let current = match &a.kind {
+        cadcraft_engine::doc::dynblock::ActionKind::Rotate { base_connection, .. }
+        | cadcraft_engine::doc::dynblock::ActionKind::Scale { base_connection, .. } => *base_connection,
+        _ => return,
+    };
+    // Fixed (None), then every parameter node in the graph's own order — the same candidate
+    // list the Authoring Palette's combo box offers (`graph_params` there).
+    let mut candidates: Vec<Option<i32>> = vec![None];
+    candidates.extend(m.parameters.iter().map(|p| Some(p.node)));
+    if candidates.len() < 2 {
+        return;
+    }
+    let at = candidates.iter().position(|c| *c == current).unwrap_or(0);
+    let next = candidates[(at + 1) % candidates.len()];
+    if next == current {
+        return;
+    }
+    if let Err(e) = app.run("bactiontool", json!({"node": g.node, "baseConnection": next})) {
+        app.session.echo(e);
+    }
 }
 
 #[cfg(test)]
