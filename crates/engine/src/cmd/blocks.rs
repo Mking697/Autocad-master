@@ -187,6 +187,7 @@ pub(crate) fn make_block(s: &mut Session, name: &str, base: Vec2, hs: &[Handle],
     let doc = s.doc_mut()?;
     for mut e in ents {
         e.handle = doc.new_handle();
+        e.detach_duplicated_native_dwg();
         b.entities.push(e);
     }
     doc.blocks.insert(name.to_string(), Arc::new(b));
@@ -417,6 +418,7 @@ fn run_wblock(s: &mut Session, p: &Value) -> Result<Value> {
     };
     for mut e in ents {
         e.handle = d.new_handle();
+        e.detach_duplicated_native_dwg();
         d.model.push(e);
     }
     let hooks = super::file::io().ok_or_else(|| bad("wblock", "file formats are not available in this build"))?;

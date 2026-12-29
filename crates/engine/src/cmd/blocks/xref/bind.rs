@@ -228,6 +228,7 @@ fn xbind_in(d: &mut Drawing, sym: Sym, name: &str, depth: usize) -> Result<Strin
             for e in b.entities.iter() {
                 let mut e = (**e).clone();
                 e.handle = d.new_handle();
+                e.detach_duplicated_native_dwg();
                 rename_refs(&mut e, &get);
                 nb.entities.push(e);
             }

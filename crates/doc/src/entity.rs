@@ -159,6 +159,27 @@ impl Entity {
     pub fn new(handle: Handle, kind: EntityKind) -> Self {
         Entity { handle, common: Common::default(), kind }
     }
+
+    /// Drops a raw DWG native payload bound to this entity's *previous* identity: call this on
+    /// every clone of an existing entity that is about to be given a different handle (COPY,
+    /// ROTATE/SCALE/MIRROR with `copy`, ARRAY's own item/source-block duplication, BLOCK/WBLOCK,
+    /// XREF BIND, INSERT/BREAKLINE's imported-block entities, clipboard paste, a grip-stretch
+    /// copy, …). [`crate::Unknown::native_dwg`] is the entity's entire opaque merged DWG
+    /// bitstream — type, common data and handle-coded back references (its extension
+    /// dictionary, persistent reactors, …) all in one — captured for exactly the handle it was
+    /// read under. Carrying it forward unchanged onto a duplicate under a *different* handle
+    /// would make the next DWG save reattach those same bytes (and the same embedded
+    /// back-references) to a different record's identity: not a lossy drop but active silent
+    /// corruption — e.g. two entities ending up sharing one extension dictionary the bytes still
+    /// name by its original owner's handle alone. Dropping it instead leaves the duplicate to
+    /// `acadrust`'s own already-tested, loud rejection of an `Unknown` entity with no compatible
+    /// raw data for a DWG save (or a plain proxy fallback for everything else), never a silent
+    /// wrong-handle reattachment (#528/FF1).
+    pub fn detach_duplicated_native_dwg(&mut self) {
+        if let EntityKind::Unknown(u) = &mut self.kind {
+            u.native_dwg = None;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

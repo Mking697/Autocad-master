@@ -207,6 +207,7 @@ fn block_from(s: &mut Session, h: Handle, hs: &[Handle], base: Vec2) -> Result<S
     b.base = v3(inv.apply(base));
     for mut e in ents {
         e.handle = d.new_handle();
+        e.detach_duplicated_native_dwg();
         e.kind.transform(&inv);
         b.entities.push(e);
     }
@@ -289,6 +290,7 @@ fn open_source(s: &mut Session, h: Handle, item: (u32, u32, u32)) -> Result<Vec<
     for e in src.entities.iter() {
         let mut ne = (**e).clone();
         ne.handle = d.new_handle();
+        ne.detach_duplicated_native_dwg();
         ne.kind.transform(&m);
         out.push(ne.handle);
         d.ensure_layer(&ne.common.layer);
@@ -366,6 +368,7 @@ fn close_source(s: &mut Session, save: bool) -> Result<Value> {
     let mut nb = Block::new(&name);
     for mut e in ents {
         e.handle = d.new_handle();
+        e.detach_duplicated_native_dwg();
         e.kind.transform(&inv);
         nb.entities.push(e);
     }

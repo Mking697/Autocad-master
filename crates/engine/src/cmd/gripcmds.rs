@@ -231,7 +231,9 @@ pub(super) fn stretch_grips(s: &mut Session, hot: &[(Handle, usize)], others: &[
             let (Some(sp), Some(e)) = (d.space_of(h), d.entity(h).map(|e| (**e).clone())) else { continue };
             let nh = d.new_handle();
             if let Some(st) = d.space_mut(&sp) {
-                st.push(Entity { handle: nh, kind: k, ..e });
+                let mut ne = Entity { handle: nh, kind: k, ..e };
+                ne.detach_duplicated_native_dwg();
+                st.push(ne);
                 out.push(nh);
             }
         } else {

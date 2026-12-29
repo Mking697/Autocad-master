@@ -144,6 +144,7 @@ pub(crate) fn make_assoc(s: &mut Session, objs: &[Handle], base: Vec2, mut p: Ar
     for mut e in ents {
         let old = e.handle;
         e.handle = d.new_handle();
+        e.detach_duplicated_native_dwg();
         remap.insert(old, e.handle);
         e.kind.transform(&to_local);
         cloned.push(e);

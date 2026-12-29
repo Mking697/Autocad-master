@@ -120,6 +120,7 @@ pub(crate) fn transform_entities_mapped(s: &mut Session, hs: &[Handle], m: &Mat3
             let Some(e) = d.entity(*h).map(|e| (**e).clone()) else { continue };
             let nh = d.new_handle();
             let mut ne = Entity { handle: nh, ..e };
+            ne.detach_duplicated_native_dwg();
             ne.kind.transform(m);
             if let Some(st) = d.space_mut(&sp) {
                 st.push(ne);
