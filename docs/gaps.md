@@ -232,7 +232,25 @@ Summary:
    licensed local models.
 7. **File-format and stability 100%, then owner-dependent verification**: custom-class DWG
    entities *without same-version native bytes* (readable DWG-origin unknown classes already
-   retain bytes; new DXF-origin classes and cross-version conversion still need an encoder),
+   retain bytes). New DXF-origin classes still need an encoder (unrelated to version). **Cross-
+   version re-encoding of an unknown custom class's raw bytes is not an encoder CADCraft is
+   missing — it is architecturally impossible to build safely at all, clean-room or not**
+   (2026-12-29g finding, `plan/ff1-cross-version-encoder-finding.md`): `acadrust`'s own writer
+   accepts a custom class's raw bytes only at the exact source version (`dwg_writer.rs`'s
+   `validate_unknown_records`); re-encoding them for a different version would require knowing
+   the class's actual bit layout, which is exactly the undisclosed proprietary knowledge the
+   clean-room rule forbids acquiring — this is not a gap an encoder closes, it is a permanent
+   boundary. Real AutoCAD doesn't solve this generically either: Autodesk's own ObjectARX guide
+   documents that AutoCAD dumps a proxy's raw bytes back out "as it was read in" even across a
+   version change, and names the resulting corruption risk by example (`AcDbDictionaryWithDefault`
+   losing a data member); Autodesk's own support docs confirm SaveAs-to-older-version instead
+   converts custom objects to lossy proxy objects with a warning dialog ("These objects cannot be
+   saved to a previous version"), not a real re-encode. CADCraft's current hard refuse is safer
+   than AutoCAD's own silent-after-a-dismissible-dialog degrade; the open question is a UX one for
+   the owner (add an explicit-consent "drop these N objects and continue" option mirroring
+   AutoCAD's dialog, or keep refusing permanently) — not an hours-of-engineering gap, and the
+   alpha-gate's "without loss" wording for this one case may be a stricter bar than AutoCAD itself
+   clears, worth the owner revisiting.
    R12 binary, remaining exchange formats; full stability gate; then the real licensed
    DWG/DXF corpus + AutoCAD black-box check (FF5) and real target-hardware acceptance — these two
    need the owner, not just agent hours, and can't be marked done without the owner's evidence.
