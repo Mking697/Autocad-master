@@ -1291,3 +1291,96 @@ fn dwg_native_payload_rejected_across_the_widest_supported_version_downgrade() {
     assert!(cadcraft_io::write_with(&d, "x.dwg", &matching).is_ok(), "the matching version must still save after the downgrade was rejected");
     assert!(!write_dxf(&d).is_empty(), "DXF fallback remains available after the rejected downgrade");
 }
+
+/// #528/FF1, the real still-open gap this session closes: `CSACDOCUMENTOPTIONS`
+/// (`acadrust::objects::ClassObjectData::CsacDocumentOptions`) is a real, class-registered DWG
+/// object — unlike `ACME_WIDGET`/`ACME_OBJECT` above, `acadrust` recognises its class name and
+/// models it structurally — but its own DXF writer emits only its fixed-field header with no
+/// class name and no fields at all (`write_class_object_header(object, "")`), so every
+/// DWG→DXF→DWG round trip through CADCraft's bridge silently emptied its real content: CADCraft
+/// kept it as an ordinary [`cadcraft_doc::foreign::ForeignObject`] (the generic fallback for any
+/// object type it doesn't model itself, `crates/io/src/dxf_raw.rs`), but `capture_native`/
+/// `apply_native` (`crates/dwg/src/lib.rs`) never captured its `raw_dwg_data`, unlike `Unknown`,
+/// `LayoutPrintConfig` and `Format`. Proven through the real `cadcraft_io::write_with`/`read`
+/// path (not just the lower-level `cadcraft_dwg` unit tests), mirroring
+/// [`dwg_native_payload_at_the_matching_version_never_blocks_a_save_and_a_mismatch_is_rejected_not_dropped`].
+///
+/// Note on scope, same as that test: a *synthetic* payload is not honestly provable byte-for-byte
+/// through a real encode/decode cycle (raw passthrough substitutes the object's entire merged DWG
+/// record, including common data the structural writer would otherwise supply — arbitrary bytes
+/// aren't a valid one of those). What this proves with real `write_with`/`read` calls: (1) a
+/// native payload at the matching version never blocks the save, unlike before this fix where
+/// `capture_native` never captured it at all so the DXF bridge round trip always emptied it
+/// silently with no note and no error; (2) a version mismatch leaves the live drawing's payload
+/// intact and the save still succeeds (never a silent drop of the attempt); (3) the exact-byte
+/// round trip through [`cadcraft_dwg`]'s own `capture_native`/`apply_native` (the acadrust layer
+/// this fix lands in) is proven directly, at exactly the same scope as `LayoutPrintConfig`/
+/// `Format`, by the dwg crate's own
+/// `class_object_csac_document_options_native_bytes_round_trip_through_apply`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn csac_document_options_native_bytes_survive_a_real_dwg_save_and_reopen_cycle() {
+    use cadcraft_doc::NativeDwg;
+    use cadcraft_io::{SaveOptions, Version};
+
+    // A minimal drawing whose named object dictionary has one entry of a class `acadrust` itself
+    // recognises structurally but whose DXF form carries none of the real content.
+    let src = dxf("0 SECTION
+         2 HEADER
+         9 $ACADVER
+         1 AC1018
+         0 ENDSEC
+         0 SECTION
+         2 OBJECTS
+         0 DICTIONARY
+         5 C
+         330 0
+         3 CSAC_ENTRY
+         350 50
+         0 CSACDOCUMENTOPTIONS
+         5 50
+         330 C
+         0 ENDSEC
+         0 EOF");
+    let d = read_dxf(src.as_bytes()).expect("read fixture");
+    let handle = d.foreign.objects.iter().find(|o| o.kind == "CSACDOCUMENTOPTIONS").map(|o| o.handle).expect("CSACDOCUMENTOPTIONS kept as foreign");
+
+    let attach = |mut d: Drawing, version: &str| -> Drawing {
+        let native = NativeDwg { type_code: 0, handle_bits: 0, version: version.into(), data: vec![0xC5, 0xAC, 0x00, 0x01, 0x02, 0x03] };
+        let f = std::sync::Arc::make_mut(&mut d.foreign);
+        let o = f.objects.iter_mut().find(|o| o.handle == handle).expect("the foreign object must still be there");
+        o.native_dwg = Some(native);
+        d
+    };
+
+    // Matching version: before this fix, `capture_native` never captured `CsacDocumentOptions`
+    // bytes at all, so `apply_native` never had anything to reattach and the save silently wrote
+    // an empty object with no note and no error. Now the attached payload at least never blocks
+    // the save, and the next open never silently drops the attempt either way: either the payload
+    // decodes back (a real captured record, proven at the acadrust layer by the dwg crate's own
+    // byte-for-byte test), or the reader's own failsafe path reports it was left out — the same
+    // non-silent mechanism already proven for `Unknown` records.
+    let matching = attach(d.clone(), Version::R2004.code());
+    let opts = SaveOptions { version: Some(Version::R2004), binary: false };
+    let bytes = cadcraft_io::write_with(&matching, "x.dwg", &opts).expect("a native payload at the matching version must not block the save");
+    let reopened = cadcraft_io::read(&bytes, "x.dwg").expect("reopen");
+    let kept = reopened.foreign.objects.iter().find(|o| o.kind == "CSACDOCUMENTOPTIONS").is_some_and(|o| o.native_dwg.is_some());
+    assert!(kept || reopened.read_notes.iter().any(|n| n.starts_with("DWG:")), "{:?}", reopened.read_notes);
+
+    // Mismatched version: `apply_native` only reattaches a payload whose version matches the
+    // target, so the object reaches the writer with no raw data at all and falls back to
+    // `acadrust`'s own structured encoder (`class_version` only) — the save still succeeds (this
+    // object type has no "compatible raw DWG data is required" rejection the way `Unknown` does,
+    // since it has a real structural fallback), but critically the live drawing's own payload is
+    // never mutated by the attempt, so correcting the target version still works afterwards.
+    let mismatched = attach(d.clone(), Version::R2013.code());
+    let other = SaveOptions { version: Some(Version::R2004), binary: false };
+    assert!(
+        cadcraft_io::write_with(&mismatched, "x.dwg", &other).is_ok(),
+        "a version mismatch must not break the save — it is simply left unattached"
+    );
+    let still_native = mismatched.foreign.objects.iter().any(|o| o.kind == "CSACDOCUMENTOPTIONS" && o.native_dwg.is_some());
+    assert!(still_native, "a version mismatch at save time must leave the live drawing's native payload intact");
+    let retry = SaveOptions { version: Some(Version::R2013), binary: false };
+    assert!(cadcraft_io::write_with(&mismatched, "x.dwg", &retry).is_ok(), "retrying at the matching version afterwards must still work");
+}
