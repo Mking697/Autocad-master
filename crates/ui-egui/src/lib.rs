@@ -318,6 +318,11 @@ pub struct CadApp {
     /// ([`authoring_palette::lookup_table_editor`]); `None` when no pending Lookup action's
     /// table is being edited.
     pub lookup_table: Option<authoring_palette::LookupTableForm>,
+    /// The Block Authoring Palette's Value Set editors for a reopened block's saved Linear/
+    /// Rotation parameters ([`authoring_palette::value_set_editor`]), keyed by the parameter's
+    /// own graph node id; cleared whenever the Block Editor's block changes or it closes (see
+    /// `authoring_palette::show`).
+    pub value_set_forms: std::collections::BTreeMap<i32, authoring_palette::ValueSetForm>,
     /// The Hatch and Gradient dialog while open or picking ([`hatchdlg`]).
     pub hatch_dlg: Option<hatchdlg::HatchDlgState>,
     /// The Edit Block Definition dialog ([`bedit`]).
@@ -389,6 +394,7 @@ impl CadApp {
             alias_dlg: None,
             group_dlg: None,
             lookup_table: None,
+            value_set_forms: std::collections::BTreeMap::new(),
             hatch_dlg: None,
             bedit: bedit::State::default(),
             workspaces: workspaces::Registry::default(),

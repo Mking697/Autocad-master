@@ -19,7 +19,7 @@
 //! engine itself rejects.
 
 use cadcraft_doc::Handle;
-use cadcraft_doc::dynblock::{ActionKind, LookupAction, MAX_LOOKUP_ROWS, dynamic_block};
+use cadcraft_doc::dynblock::{ActionKind, LookupAction, MAX_LOOKUP_ROWS, ParameterKind, ValueSet, dynamic_block};
 use cadcraft_engine::blockedit::{PendingAction, PendingParam};
 use egui::{RichText, vec2};
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,139 @@ fn lookup_table_editor(ui: &mut egui::Ui, t: &Tokens, form: &mut LookupTableForm
         }
     });
     save
+}
+
+/// A reopened block's saved Linear/Rotation parameter's own Value Set, staged for editing here
+/// before "Apply" calls `bparameter` with `{node, minimum?, maximum?, increment?, list?}` (the
+/// node-edit path `cmd::blocks::bparam::edit_existing_parameter` already supports — see its own
+/// doc comment). Kept in [`CadApp::value_set_forms`], one per node, for as long as that node's
+/// section stays open; resynced from the engine's own saved value whenever the editor is
+/// reopened on a different block (see `show`'s own `value_set_forms.retain`/`entry` use).
+///
+/// Scope, matching the engine command's own additive-only shape (see
+/// `cmd::blocks::bparam::value_set_param`'s doc comment): a field already set on the saved
+/// parameter can be widened or changed here, but not cleared back to "not set" — there is no
+/// engine call that un-sets a flag once written, so this editor doesn't pretend one exists. Each
+/// field's checkbox starts matching whatever the saved parameter already has; unchecking one
+/// that was already set simply leaves it alone (not sent this Apply), it does not clear it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ValueSetForm {
+    /// The block this form was staged for; a stale form from a different reopened block (same
+    /// node id, different block) is dropped rather than shown (see `show`'s own
+    /// `value_set_forms.retain`).
+    block: String,
+    pub minimum_on: bool,
+    pub minimum: String,
+    pub maximum_on: bool,
+    pub maximum: String,
+    pub increment_on: bool,
+    pub increment: String,
+    pub list_on: bool,
+    pub list: String,
+}
+
+impl ValueSetForm {
+    /// `v`'s own flags/numbers as editable text for block `block`, already in whatever unit the
+    /// caller's own `degrees` flag means (Rotation's value set is edited in degrees; Linear's
+    /// in drawing units — see [`value_set_editor`]'s own doc comment).
+    fn from_values(block: &str, v: &ValueSet) -> Self {
+        ValueSetForm {
+            block: block.to_string(),
+            minimum_on: v.has_minimum(),
+            minimum: format_number(v.minimum),
+            maximum_on: v.has_maximum(),
+            maximum: format_number(v.maximum),
+            increment_on: v.has_increment(),
+            increment: format_number(v.increment),
+            list_on: v.is_list(),
+            list: v.list.iter().map(|n| format_number(*n)).collect::<Vec<_>>().join(", "),
+        }
+    }
+}
+
+fn format_number(n: f64) -> String {
+    let mut s = format!("{n:.6}");
+    while s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    s
+}
+
+/// A Rotation parameter's stored (radians) value set, converted to the degrees its
+/// `bparameter` command edits (and this editor shows) — the inverse of the engine's own
+/// `degrees_to_radians` in `cmd::blocks::bparam`, duplicated here rather than shared across the
+/// `ui-egui`/`engine` crate boundary for so small a conversion.
+fn radians_value_set_to_degrees(v: &ValueSet) -> ValueSet {
+    ValueSet {
+        flags: v.flags,
+        minimum: v.minimum.to_degrees(),
+        maximum: v.maximum.to_degrees(),
+        increment: v.increment.to_degrees(),
+        list: v.list.iter().map(|n| n.to_degrees()).collect(),
+    }
+}
+
+/// A text field's current value, parsed to a finite `f64` when the text is valid; otherwise
+/// `serde_json::Value::String(text)`, deliberately invalid for the engine's own `as_f64()` check
+/// so `bparameter`'s existing "must be a finite number" rejection fires with the real reason
+/// instead of this palette silently dropping or guessing at a bad entry.
+fn parsed_or_raw(text: &str) -> Value {
+    text.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map_or_else(|| Value::String(text.to_string()), |n| json!(n))
+}
+
+/// The Value Set editor for one saved Linear/Rotation parameter's `form`: a checkbox + text
+/// field per Minimum/Maximum/Increment, then a comma-separated List field, then "Apply Value
+/// Set". Returns the `{minimum?, maximum?, increment?, list?}` fields object for a `bparameter`
+/// call (the caller adds `node`) once Apply is clicked — `None` otherwise. `degrees` labels the
+/// fields in degrees (Rotation) instead of drawing units (Linear); the value actually sent is
+/// always in whatever unit `cmd::blocks::bparam::edit_existing_parameter` expects for that
+/// parameter kind (degrees for Rotation, same as its own JSON form already documents).
+fn value_set_editor(ui: &mut egui::Ui, degrees: bool, form: &mut ValueSetForm) -> Option<Value> {
+    let unit = if degrees { crate::tl!("degrees") } else { crate::tl!("drawing units") };
+    // The checkbox itself carries the field's own visible+accessible name ("Minimum (…)"); the
+    // text field beside it is labelled by that same checkbox rather than a bare unlabelled
+    // control — the same accessibility rule `lookup_table_editor`'s own rows already follow
+    // (see this module's own doc comment).
+    let field = |ui: &mut egui::Ui, on: &mut bool, text: &mut String, label: String| {
+        ui.horizontal(|ui| {
+            let cb = ui.checkbox(on, label);
+            ui.add_enabled(*on, egui::TextEdit::singleline(text).desired_width(80.0)).labelled_by(cb.id);
+        });
+    };
+    field(ui, &mut form.minimum_on, &mut form.minimum, crate::tf!("Minimum ({unit})", unit = unit));
+    field(ui, &mut form.maximum_on, &mut form.maximum, crate::tf!("Maximum ({unit})", unit = unit));
+    field(ui, &mut form.increment_on, &mut form.increment, crate::tf!("Increment ({unit})", unit = unit));
+    ui.horizontal(|ui| {
+        let cb = ui.checkbox(&mut form.list_on, crate::tl!("List (comma-separated)"));
+        ui.add_enabled(form.list_on, egui::TextEdit::singleline(&mut form.list).desired_width(160.0)).labelled_by(cb.id);
+    });
+    let mut apply = false;
+    ui.horizontal(|ui| {
+        if ui.button(crate::tl!("Apply Value Set")).clicked() {
+            apply = true;
+        }
+    });
+    if !apply {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    if form.minimum_on {
+        obj.insert("minimum".into(), parsed_or_raw(&form.minimum));
+    }
+    if form.maximum_on {
+        obj.insert("maximum".into(), parsed_or_raw(&form.maximum));
+    }
+    if form.increment_on {
+        obj.insert("increment".into(), parsed_or_raw(&form.increment));
+    }
+    if form.list_on {
+        let list: Vec<Value> = form.list.split(',').map(parsed_or_raw).collect();
+        obj.insert("list".into(), Value::Array(list));
+    }
+    Some(Value::Object(obj))
 }
 
 /// Matches `bparameter.visibility.states`'s own cap (`MAX_VISIBILITY_STATES` in
@@ -319,6 +452,41 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     if pending_lookup.is_none() && saved_lookup.is_none() {
         app.lookup_table = None;
     }
+    // A reopened block's own saved Linear/Rotation parameters' Value Set (Minimum/Maximum/
+    // Increment/List): until now this was JSON-only (`bparameter {node, minimum?, maximum?,
+    // increment?, list?}`, already supported by `cmd::blocks::bparam::edit_existing_parameter`)
+    // with zero palette surface, the same "engine-complete, no UI yet" shape this palette has
+    // already closed for Visibility preview and the pivot-connection combo below. Rotation's
+    // own value set is stored (and edited) in radians internally but in DEGREES through the
+    // command's own JSON form, so it is converted here for display/edit and converted back by
+    // `edit_existing_parameter` on the far side — never sent in radians.
+    let saved_value_sets: Vec<(i32, String, bool, ValueSet)> = if !has_pending && !has_action {
+        let block = if be.current { "*Model_Space" } else { &be.name };
+        app.session
+            .state()
+            .ok()
+            .and_then(|s| dynamic_block(&s.doc, block))
+            .map(|graph| {
+                graph
+                    .parameters
+                    .iter()
+                    .filter_map(|p| match &p.kind {
+                        ParameterKind::Linear { values, label, .. } => Some((p.node, label.clone(), false, values.clone())),
+                        ParameterKind::Rotation { values, label, .. } => Some((p.node, label.clone(), true, radians_value_set_to_degrees(values))),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if has_pending || has_action {
+        app.value_set_forms.clear();
+    } else {
+        let nodes: std::collections::BTreeSet<i32> = saved_value_sets.iter().map(|(node, ..)| *node).collect();
+        app.value_set_forms.retain(|node, form| form.block == name && nodes.contains(node));
+    }
     // A reopened block's own saved Rotate/Scale actions, each with its optional base-point
     // connection (a pivot tied to another parameter's own point — `ActionKind::Scale`'s own doc
     // comment gives the evaluation-time algorithm). Until now this field was JSON-only
@@ -363,6 +531,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     let mut clicked = None;
     let mut run_table_edit: Option<serde_json::Value> = None;
     let mut pivot_edit: Option<(i32, Option<i32>)> = None;
+    let mut value_set_apply: Option<(i32, serde_json::Value)> = None;
     match app.ui.authoring_tab {
         Tab::Parameters => {
             ui.label(RichText::new(crate::tl!("Place a parameter on the drawing")).color(t.text_dim));
@@ -375,6 +544,21 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
                 let controlled: Vec<Handle> = v.controlled.clone();
                 let states: Vec<(String, Vec<Handle>)> = v.states.iter().map(|st| (st.name.clone(), st.visible.clone())).collect();
                 visibility_states_editor(app, ui, &controlled, &states);
+            }
+            if !saved_value_sets.is_empty() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new(crate::tl!("Value Set (reopened block)")).color(t.text).strong());
+                for (node, label, degrees, values) in &saved_value_sets {
+                    ui.push_id(("value-set", *node), |ui| {
+                        ui.label(label.as_str());
+                        let form = app.value_set_forms.entry(*node).or_insert_with(|| ValueSetForm::from_values(&name, values));
+                        if let Some(fields) = value_set_editor(ui, *degrees, form) {
+                            value_set_apply = Some((*node, fields));
+                        }
+                        ui.add_space(4.0);
+                    });
+                }
             }
         }
         Tab::Actions => {
@@ -469,6 +653,18 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
             } else {
                 app.lookup_table = None;
             }
+        }
+    }
+    if let Some((node, mut fields)) = value_set_apply {
+        if let Some(map) = fields.as_object_mut() {
+            map.insert("node".into(), json!(node));
+        }
+        if let Err(e) = app.run("bparameter", fields) {
+            app.set_status(e);
+        } else {
+            // Resync from the engine's own (now-updated) value on the next frame, the same
+            // "drop the staged form on a successful commit" rule the Lookup editor uses.
+            app.value_set_forms.remove(&node);
         }
     }
 }
