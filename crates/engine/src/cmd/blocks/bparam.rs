@@ -1392,7 +1392,11 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     // `BlockEdit::pending_committed`'s own doc comment).
     be.pending_committed = None;
     if is_lookup {
-        s.echo("Lookup parameter added; BACTIONTOOL (type \"lookup\") supplies its input parameter and table, BSAVE keeps all three.");
+        s.echo("Lookup parameter added; BACTIONTOOL (type \"lookup\") supplies its input parameter(s) and table, BSAVE keeps them all.");
+        // This preview node id assumes exactly one input parameter (the still-overwhelmingly
+        // common case, and the only shape the Block Authoring Palette's own row editor shows):
+        // the real id, honoring however many inputs the eventual BACTIONTOOL call actually
+        // supplies, is BACTIONTOOL's own accurate response (see its own `+ n_inputs + 1`).
         return Ok(json!({ "node": next_graph_node(s) + 1 }));
     }
     s.echo("Parameter added; BACTIONTOOL pairs an action with it, BSAVE keeps both.");
@@ -1566,41 +1570,56 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
         // An already-pending Lookup action (this same BEDIT session, not yet closed) can be
         // re-authored in place: the Block Authoring Palette's row editor (`ui-egui`'s
         // `authoring_palette`) calls this same id with only `rows`/`unmatched`/`name` — no
-        // `input` — to replace a Lookup table's contents before BSAVE, reusing the already-
-        // authored input parameter rather than asking the user to re-pick two points. `input`
-        // is still required to author a *fresh* Lookup action (no pending one yet); omitting
-        // `rows`/`unmatched`/`name` on an in-place edit keeps that field's current value instead
-        // of resetting it to the create-path defaults ("Custom"/"Lookup1").
+        // `input`/`inputs` — to replace a Lookup table's contents before BSAVE, reusing the
+        // already-authored input parameter(s) rather than asking the user to re-pick points.
+        // `input` (one input parameter) or `inputs` (any number, at most
+        // `cadcraft_doc::dynblock::MAX_LOOKUP_INPUTS`) is still required to author a *fresh*
+        // Lookup action (no pending one yet); omitting `rows`/`unmatched`/`name` on an in-place
+        // edit keeps that field's current value instead of resetting it to the create-path
+        // defaults ("Custom"/"Lookup1"). `input` (singular) stays accepted as the one-input
+        // shorthand so every pre-existing single-input call site keeps working unchanged.
         let existing = match s.state()?.block_edit.as_ref().and_then(|be| be.pending_action.as_ref()) {
             Some(PendingAction::Lookup(a)) => Some(a.clone()),
             _ => None,
         };
-        let input = match p.get("input") {
-            Some(input_val) => {
-                let base = point_req(cmd, input_val, "base")?;
-                let end = point_req(cmd, input_val, "end")?;
-                if base.near(end, 1e-9) {
-                    return Err(bad(cmd, "`input.base` and `input.end` must not be the same point"));
-                }
-                LinearParam {
-                    base: v3(base),
-                    end: v3(end),
-                    label: str_param(input_val, "label").unwrap_or("Distance1").trim().to_string(),
-                    description: str_param(input_val, "description").unwrap_or("").to_string(),
-                    from_midpoint: bool_or(input_val, "fromMidpoint", false),
-                    values: ValueSet::default(),
-                }
+        let parse_linear_input = |cmd: &str, input_val: &Value| -> Result<LinearParam> {
+            let base = point_req(cmd, input_val, "base")?;
+            let end = point_req(cmd, input_val, "end")?;
+            if base.near(end, 1e-9) {
+                return Err(bad(cmd, "`input.base` and `input.end` must not be the same point"));
             }
-            None => existing.as_ref().map(|a| a.input.clone()).ok_or_else(|| {
+            Ok(LinearParam {
+                base: v3(base),
+                end: v3(end),
+                label: str_param(input_val, "label").unwrap_or("Distance1").trim().to_string(),
+                description: str_param(input_val, "description").unwrap_or("").to_string(),
+                from_midpoint: bool_or(input_val, "fromMidpoint", false),
+                values: ValueSet::default(),
+            })
+        };
+        let inputs: Vec<LinearParam> = match (p.get("inputs"), p.get("input")) {
+            (Some(inputs_val), _) => {
+                let arr = inputs_val.as_array().ok_or_else(|| bad(cmd, "`inputs` must be an array of input parameter definitions"))?;
+                if arr.is_empty() {
+                    return Err(bad(cmd, "`inputs` needs at least one input parameter definition"));
+                }
+                if arr.len() > cadcraft_doc::dynblock::MAX_LOOKUP_INPUTS {
+                    return Err(bad(cmd, format!("`inputs` can have at most {} input parameters", cadcraft_doc::dynblock::MAX_LOOKUP_INPUTS)));
+                }
+                arr.iter().map(|v| parse_linear_input(cmd, v)).collect::<Result<Vec<_>>>()?
+            }
+            (None, Some(input_val)) => vec![parse_linear_input(cmd, input_val)?],
+            (None, None) => existing.as_ref().map(|a| a.inputs.clone()).ok_or_else(|| {
                 bad(
                     cmd,
-                    "`input` ({base: [x,y], end: [x,y], label?, description?, fromMidpoint?}) is required for a Lookup action; omit it only to edit an already-pending one's rows/unmatched/name",
+                    "`input` ({base: [x,y], end: [x,y], label?, description?, fromMidpoint?}) or `inputs` (an array of those) is required for a Lookup action; omit both only to edit an already-pending one's rows/unmatched/name",
                 )
             })?,
         };
-        let rows = match p.get("rows") {
+        let width = inputs.len() + 1;
+        let rows: Vec<Vec<String>> = match p.get("rows") {
             Some(rows_val) => {
-                let rows_val = rows_val.as_array().ok_or_else(|| bad(cmd, "`rows` must be an array of [inputValue, outputValue] pairs"))?;
+                let rows_val = rows_val.as_array().ok_or_else(|| bad(cmd, "`rows` must be an array of row arrays"))?;
                 if rows_val.len() > cadcraft_doc::dynblock::MAX_LOOKUP_ROWS {
                     return Err(bad(cmd, format!("`rows` can have at most {} rows", cadcraft_doc::dynblock::MAX_LOOKUP_ROWS)));
                 }
@@ -1613,12 +1632,17 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 let mut rows = Vec::with_capacity(rows_val.len());
                 for r in rows_val {
-                    let pair = r.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "each row must be [inputValue, outputValue]"))?;
-                    rows.push((cell(&pair[0])?, cell(&pair[1])?));
+                    let cells = r.as_array().filter(|a| a.len() == width).ok_or_else(|| {
+                        bad(
+                            cmd,
+                            format!("each row must be an array of exactly {width} values ({} input value(s) then one output value)", inputs.len()),
+                        )
+                    })?;
+                    rows.push(cells.iter().map(&cell).collect::<Result<Vec<_>>>()?);
                 }
                 rows
             }
-            None => existing.as_ref().map(|a| a.rows.clone()).ok_or_else(|| bad(cmd, "`rows` ([[inputValue, outputValue], …]) is required"))?,
+            None => existing.as_ref().map(|a| a.rows.clone()).ok_or_else(|| bad(cmd, "`rows` ([[inputValue, …, outputValue], …]) is required"))?,
         };
         if rows.is_empty() {
             return Err(bad(cmd, "`rows` needs at least one row"));
@@ -1626,8 +1650,11 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
         if rows.len() > cadcraft_doc::dynblock::MAX_LOOKUP_ROWS {
             return Err(bad(cmd, format!("`rows` can have at most {} rows", cadcraft_doc::dynblock::MAX_LOOKUP_ROWS)));
         }
-        if rows.iter().any(|(input, output)| input.trim().is_empty() || output.trim().is_empty()) {
-            return Err(bad(cmd, "every table row needs a non-empty input value and output value"));
+        if rows.iter().any(|r| r.len() != width) {
+            return Err(bad(cmd, format!("every row must have exactly {width} values ({} input value(s) then one output value)", inputs.len())));
+        }
+        if rows.iter().any(|r| r.iter().any(|v| v.trim().is_empty())) {
+            return Err(bad(cmd, "every table row needs a non-empty value in every column"));
         }
         let unmatched = match p.get("unmatched") {
             Some(_) => str_param(p, "unmatched").unwrap_or("Custom").trim().to_string(),
@@ -1639,13 +1666,15 @@ fn run_bactiontool(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let st = s.state_mut()?;
         let be = st.block_edit.as_mut().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
-        be.pending_action = Some(PendingAction::Lookup(LookupAction { input, rows, unmatched, name }));
+        let n_inputs = inputs.len();
+        be.pending_action = Some(PendingAction::Lookup(LookupAction { inputs, rows, unmatched, name }));
         s.echo(if existing.is_some() {
-            "Lookup table updated; BSAVE writes the input parameter, the Lookup parameter and the action into the block's dynamic-block data."
+            "Lookup table updated; BSAVE writes the input parameter(s), the Lookup parameter and the action into the block's dynamic-block data."
         } else {
-            "Lookup action added; BSAVE writes the input parameter, the Lookup parameter and the action into the block's dynamic-block data."
+            "Lookup action added; BSAVE writes the input parameter(s), the Lookup parameter and the action into the block's dynamic-block data."
         });
-        return Ok(json!({ "node": next_graph_node(s) + 2 }));
+        // Safe: `n_inputs` is already bounded by `MAX_LOOKUP_INPUTS` above, well within i32.
+        return Ok(json!({ "node": next_graph_node(s) + i32::try_from(n_inputs).unwrap_or(i32::MAX) + 1 }));
     }
     let selection = targets(s, p)?;
     if selection.is_empty() {

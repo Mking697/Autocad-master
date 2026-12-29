@@ -175,7 +175,7 @@ fn lookup_action_row_editor_add_remove_edit_and_save_table_update_the_pending_ac
     h.run_steps(4);
     let be = h.state().session.state().unwrap().block_edit.clone().unwrap();
     let Some(PendingAction::Lookup(action)) = &be.pending_action else { panic!("expected a pending Lookup action") };
-    assert_eq!(action.rows, vec![("0".to_string(), "State1".to_string()), ("8".to_string(), "State3".to_string())]);
+    assert_eq!(action.rows, vec![vec!["0".to_string(), "State1".to_string()], vec!["8".to_string(), "State3".to_string()]]);
     assert_eq!(action.name, "SizeLookup");
     h.state_mut().session.execute("bsave", &json!({})).unwrap();
     assert!(!h.state().session.state().unwrap().block_unsaved());

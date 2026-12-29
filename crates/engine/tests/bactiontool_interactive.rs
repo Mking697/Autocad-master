@@ -445,7 +445,7 @@ fn lookup_in_place_edit_replaces_rows_unmatched_and_name_and_round_trips_through
     )
     .unwrap();
     let before_input = match &s.state().unwrap().block_edit.as_ref().unwrap().pending_action {
-        Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.input.clone(),
+        Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.inputs.clone(),
         other => panic!("expected a pending Lookup action, got {other:?}"),
     };
     // The in-place edit omits `input` entirely: it must reuse the already-authored one rather
@@ -459,10 +459,10 @@ fn lookup_in_place_edit_replaces_rows_unmatched_and_name_and_round_trips_through
         Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.clone(),
         other => panic!("expected a pending Lookup action, got {other:?}"),
     };
-    assert_eq!(after.input, before_input, "the input parameter is reused, not re-authored");
+    assert_eq!(after.inputs, before_input, "the input parameter is reused, not re-authored");
     assert_eq!(
         after.rows,
-        vec![("0".to_string(), "Small".to_string()), ("4".to_string(), "Medium".to_string()), ("8".to_string(), "Large".to_string())]
+        vec![vec!["0".to_string(), "Small".to_string()], vec!["4".to_string(), "Medium".to_string()], vec!["8".to_string(), "Large".to_string()]]
     );
     assert_eq!(after.unmatched, "Other");
     assert_eq!(after.name, "SizeLookup");
@@ -505,7 +505,7 @@ fn lookup_in_place_edit_omitted_fields_keep_their_current_value_not_create_defau
         Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => a.clone(),
         other => panic!("expected a pending Lookup action, got {other:?}"),
     };
-    assert_eq!(after.rows, vec![("0".to_string(), "Only".to_string())]);
+    assert_eq!(after.rows, vec![vec!["0".to_string(), "Only".to_string()]]);
     assert_eq!(after.unmatched, "Already Custom");
     assert_eq!(after.name, "KeptName");
 }
@@ -555,5 +555,120 @@ fn lookup_action_without_input_and_without_an_existing_pending_action_is_refused
     let err = s.execute("bactiontool", &json!({"type": "lookup", "rows": [["0", "State1"]]})).expect_err("no input and nothing pending to reuse");
     assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
     assert!(err.to_string().contains("input"), "{err}");
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+}
+
+/// Two input Linear parameters (Width, Height), each independently driving which row of a
+/// 3-row table matches — real AutoCAD's own `BLOCKLOOKUPPARAMETER` model of any number of input
+/// columns, not just one. Authors through the JSON `inputs`/`rows` form, round-trips through a
+/// real DXF write+read, then drives EVERY input parameter's own value (one at a time and
+/// together) to prove the Lookup table really evaluates on more than one input, not just the
+/// first.
+#[test]
+fn lookup_multi_input_table_authors_round_trips_and_evaluates_every_input() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+    s.set_selection(Vec::new());
+    s.execute(
+        "bactiontool",
+        &json!({
+            "type": "lookup",
+            "inputs": [
+                {"base": [0.0, 0.0], "end": [4.0, 0.0], "label": "Width"},
+                {"base": [0.0, -1.0], "end": [0.0, 1.0], "label": "Height"},
+            ],
+            "rows": [["1", "1", "Small"], ["4", "1", "Medium"], ["4", "2", "Large"]],
+            "unmatched": "Custom",
+        }),
+    )
+    .unwrap();
+    let be = s.state().unwrap().block_edit.clone().unwrap();
+    match &be.pending_action {
+        Some(cadcraft_engine::blockedit::PendingAction::Lookup(a)) => {
+            assert_eq!(a.inputs.len(), 2);
+            assert_eq!(a.inputs[0].label, "Width");
+            assert_eq!(a.inputs[1].label, "Height");
+            assert_eq!(a.rows.len(), 3);
+            assert!(a.rows.iter().all(|r| r.len() == 3));
+        }
+        other => panic!("expected a pending multi-input Lookup action, got {other:?}"),
+    }
+    s.execute("bsave", &json!({})).unwrap();
+    s.execute("bclose", &json!({"save": true})).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let mut d = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&d, "STRETCH").unwrap();
+    assert_eq!(graph.parameters.len(), 3, "the Lookup parameter plus its two input Linear parameters");
+    assert_eq!(graph.actions.len(), 1);
+    let dynblock::ActionKind::Lookup { columns, rows } = &graph.actions[0].kind else { panic!("Lookup action") };
+    assert_eq!(columns.len(), 3, "two input columns plus one output column");
+    assert_eq!(columns.iter().filter(|c| !c.lookup).count(), 2);
+    assert_eq!(rows.len(), 3);
+
+    // The real reference INSERT this block's own `editor()` setup already placed.
+    let insert = d
+        .model
+        .iter()
+        .find(|e| matches!(&e.kind, cadcraft_doc::EntityKind::Insert(i) if i.block.eq_ignore_ascii_case("STRETCH")))
+        .expect("the editor() fixture's own reference")
+        .handle;
+
+    let size = |d: &cadcraft_doc::Drawing, insert: cadcraft_doc::Handle| -> Option<String> {
+        dynblock::custom_properties(d, insert).and_then(|(_, ps)| ps.into_iter().find(|p| p.name == "Lookup1").map(|p| p.value))
+    };
+
+    // Row 2 ("4","1" -> Medium): driving ONLY the first input (Width) to the matching value.
+    dynblock::set_property(&mut d, insert, "Width", "4").unwrap();
+    dynblock::set_property(&mut d, insert, "Height", "1").unwrap();
+    assert_eq!(size(&d, insert).as_deref(), Some("Medium"), "Width=4, Height=1 matches row 2");
+
+    // Row 3 ("4","2" -> Large): now driving ONLY the SECOND input (Height) — proving the table
+    // re-evaluates on a change to a non-first input column, not just the first one.
+    dynblock::set_property(&mut d, insert, "Height", "2").unwrap();
+    assert_eq!(size(&d, insert).as_deref(), Some("Large"), "changing Height alone re-matches row 3");
+
+    // Row 1 ("1","1" -> Small): driving BOTH inputs back down together.
+    dynblock::set_property(&mut d, insert, "Width", "1").unwrap();
+    dynblock::set_property(&mut d, insert, "Height", "1").unwrap();
+    assert_eq!(size(&d, insert).as_deref(), Some("Small"), "Width=1, Height=1 matches row 1");
+
+    // No row has ("1","2"): the mismatch is "Custom", not a stale previous match.
+    dynblock::set_property(&mut d, insert, "Width", "1").unwrap();
+    dynblock::set_property(&mut d, insert, "Height", "2").unwrap();
+    assert_eq!(size(&d, insert).as_deref(), Some("Custom"), "no row has Width=1,Height=2");
+
+    // A second real DXF round trip keeps the two-input table and its latest evaluated value.
+    let again = cadcraft_io::read_dxf(cadcraft_io::write_dxf(&d).as_bytes()).unwrap();
+    let graph = dynblock::dynamic_block(&again, "STRETCH").unwrap();
+    assert_eq!(graph.parameters.len(), 3);
+    let dynblock::ActionKind::Lookup { columns, .. } = &graph.actions[0].kind else { panic!("Lookup action") };
+    assert_eq!(columns.len(), 3);
+}
+
+/// Authoring a Lookup action whose row width doesn't match `inputs.len() + 1` — too few or too
+/// many cells per row — is refused by the engine command itself (before ever reaching
+/// `author_lookup`), leaving no pending action behind; mirrors the hostile-shape tests already
+/// proven at the `cadcraft_doc::dynblock::author_lookup` level.
+#[test]
+fn lookup_multi_input_row_width_mismatch_is_refused_without_panicking_or_authoring() {
+    let mut s = editor();
+    s.execute("bparameter", &json!({"type": "lookup", "at": [0.0, -2.0]})).unwrap();
+    s.set_selection(Vec::new());
+    let inputs = json!([
+        {"base": [0.0, 0.0], "end": [4.0, 0.0]},
+        {"base": [0.0, -1.0], "end": [0.0, 1.0]},
+    ]);
+    // Rows have only 2 cells each; two inputs need 3.
+    let err = s
+        .execute("bactiontool", &json!({"type": "lookup", "inputs": inputs, "rows": [["0", "Small"], ["4", "Large"]]}))
+        .expect_err("a 2-cell row with 2 inputs must be refused");
+    assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
+    assert!(err.to_string().contains("exactly"), "{err}");
+    assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
+
+    // An empty `inputs` array is refused the same way a missing `input`/`inputs` is.
+    let err =
+        s.execute("bactiontool", &json!({"type": "lookup", "inputs": [], "rows": [["Small"]]})).expect_err("an empty inputs array must be refused");
+    assert!(!matches!(err, cadcraft_engine::EngineError::Internal(..)));
     assert!(s.state().unwrap().block_edit.as_ref().unwrap().pending_action.is_none());
 }

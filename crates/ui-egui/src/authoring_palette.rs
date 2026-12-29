@@ -67,16 +67,28 @@ pub struct LookupTableForm {
 }
 
 impl LookupTableForm {
-    fn from_action(a: &LookupAction) -> Self {
-        LookupTableForm { rows: a.rows.clone(), unmatched: a.unmatched.clone(), name: a.name.clone(), source: None }
+    /// `a`'s own rows staged for editing, when it has exactly one input parameter (the only
+    /// shape this editor's add/remove-row UI shows a single input/output column pair for) and
+    /// every row is the expected width; `None` otherwise — a Lookup action authored with more
+    /// than one input through the JSON API (see `cadcraft_doc::dynblock::LookupAction`'s own
+    /// doc comment) reads back and evaluates correctly, it just has no row-editor UI here yet
+    /// (disclosed in this module's own doc comment).
+    fn from_action(a: &LookupAction) -> Option<Self> {
+        if a.inputs.len() != 1 {
+            return None;
+        }
+        let rows = a.rows.iter().map(|r| (r.first().cloned().unwrap_or_default(), r.get(1).cloned().unwrap_or_default())).collect();
+        Some(LookupTableForm { rows, unmatched: a.unmatched.clone(), name: a.name.clone(), source: None })
     }
 }
 
 /// Keep `form` matching `action` the first time it is seen (a fresh editor, or after "Discard
 /// Changes" / a reopened editor), without clobbering edits already staged for the same action.
+/// Leaves `form` at `None` (no row-editor UI shown) for a multi-input Lookup action — see
+/// [`LookupTableForm::from_action`]'s own doc comment.
 fn sync_lookup_form(form: &mut Option<LookupTableForm>, action: &LookupAction) {
     if form.is_none() {
-        *form = Some(LookupTableForm::from_action(action));
+        *form = LookupTableForm::from_action(action);
     }
 }
 

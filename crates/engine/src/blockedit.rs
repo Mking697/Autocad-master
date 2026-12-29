@@ -248,7 +248,7 @@ impl BlockEdit {
                 (PendingParam::Polar(p), Some(PendingAction::Move(a))) => cadcraft_doc::dynblock::author_polar_move(&mut d, &record, p, Some(a)),
                 (PendingParam::Alignment(p), None) => cadcraft_doc::dynblock::author_alignment(&mut d, &record, p),
                 (PendingParam::BasePoint(p), None) => cadcraft_doc::dynblock::author_base_point(&mut d, &record, p),
-                (PendingParam::Lookup(p), Some(PendingAction::Lookup(a))) => cadcraft_doc::dynblock::author_lookup(&mut d, &record, &a.input, p, a),
+                (PendingParam::Lookup(p), Some(PendingAction::Lookup(a))) => cadcraft_doc::dynblock::author_lookup(&mut d, &record, p, a),
                 (PendingParam::Lookup(_), None) => {
                     Err("A Lookup parameter needs its paired Lookup action (BACTIONTOOL), which also carries the input parameter.".into())
                 }

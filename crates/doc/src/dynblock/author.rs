@@ -248,29 +248,39 @@ pub struct BasePointParam {
     pub at: Vec3,
 }
 
-/// A fixed table of values, authored together with its own input parameter and Lookup action in
-/// one [`author_lookup`] call. **Model-limitation decision (see `plan/STATUS.md`'s
-/// 2026-11-27c entry for the prior attempt that hit this wall and was reverted):** a real
-/// `BLOCKLOOKUPPARAMETER` needs a *separate* input parameter whose current value selects a
-/// table row, but this build's `BlockEdit` (`crates/engine/src/blockedit.rs`) holds only one
-/// `pending_param` slot and one `pending_action` slot — turning `pending_param` into a list was
-/// judged a materially bigger, riskier change (every existing match arm across `blockedit.rs`
-/// and `bparam.rs` would need auditing) than the problem requires. Instead, the input parameter's
-/// full definition travels inside [`LookupAction`] (the paired `pending_action`, authored in the
-/// same BACTIONTOOL call as the table), so `pending_param` still holds exactly one value (the
-/// Lookup parameter itself) and `pending_action` still holds exactly one value — [`author_lookup`]
-/// writes all three graph members (input parameter, Lookup parameter, Lookup action) from that
-/// one pair in a single call. This is a smaller, equally-correct alternative to a multi-parameter
-/// `BlockEdit`, not a shortcut around the real requirement: the authored file still has two real,
+/// A fixed table of values, authored together with its own input parameter(s) and Lookup action
+/// in one [`author_lookup`] call. **Model-limitation decision (see `plan/STATUS.md`'s
+/// 2026-11-27c entry for the prior attempt that hit this wall and was reverted, and the
+/// 2026-12-29g entry for this widening):** a real `BLOCKLOOKUPPARAMETER` needs *separate* input
+/// parameters whose current values select a table row, but this build's `BlockEdit`
+/// (`crates/engine/src/blockedit.rs`) holds only one `pending_param` slot and one
+/// `pending_action` slot — turning `pending_param` into a list was judged a materially bigger,
+/// riskier change (every existing match arm across `blockedit.rs` and `bparam.rs` would need
+/// auditing) than the problem requires. Instead, every input parameter's full definition travels
+/// inside [`LookupAction`] (the paired `pending_action`, authored in the same BACTIONTOOL call as
+/// the table), so `pending_param` still holds exactly one value (the Lookup parameter itself) and
+/// `pending_action` still holds exactly one value — [`author_lookup`] writes every graph member
+/// (every input parameter, the Lookup parameter, the Lookup action) from that one pair in a
+/// single call. This is a smaller, equally-correct alternative to a multi-parameter `BlockEdit`,
+/// not a shortcut around the real requirement: the authored file still has real,
 /// independently-grip-able parameters wired together exactly as a native Lookup block would.
 ///
-/// **Scope disclosed explicitly**: only a Linear parameter is supported as the input (its
-/// "Distance" property, the simplest, most common real-world case — a visibility-style size
-/// switch keyed by a stretch distance), and the table has exactly one input column and one
-/// output (lookup) column — "a fixed list of {input value -> output value} rows", not a full
-/// multi-column/multi-input lookup table. A multi-column table or non-Linear inputs are a later
-/// increment; [`super::ActionKind::Lookup`]'s reader already supports both, so reading a richer
-/// table authored by another program continues to work.
+/// **Scope, as of the 2026-12-29g widening**: [`LookupAction::inputs`] now holds any number of
+/// Linear input parameters (at least one, at most [`MAX_LOOKUP_INPUTS`]) — matching real
+/// AutoCAD's own `BLOCKLOOKUPPARAMETER`/`BLOCKLOOKUPACTION`, which already support an arbitrary
+/// number of input columns. Each table row now has `inputs.len() + 1` cells: one value per input
+/// (in the same order as `inputs`, compared against that input's current Distance), then the one
+/// output value. **Still scoped out**: only Linear parameters are supported as inputs (the
+/// simplest, most common real-world case — a visibility-style size switch keyed by one or more
+/// stretch distances), non-Linear inputs (Rotation, Xy, …) and multiple *output* columns (which
+/// would need more than one Lookup parameter, hitting the same `pending_param` single-slot limit
+/// this module's own doc comment above explains) are a later increment;
+/// [`super::ActionKind::Lookup`]'s reader already supports both, so reading a richer table
+/// authored by another program continues to work. The Block Authoring Palette's own row editor
+/// (`cadcraft_ui_egui::authoring_palette`) still only shows/edits a single-input table; an
+/// action authored with more than one input via the JSON API is readable and evaluates
+/// correctly, but its row editor UI is not shown for it (disclosed in that module's own doc
+/// comment).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LookupParam {
     pub at: Vec3,
@@ -279,16 +289,20 @@ pub struct LookupParam {
     pub description: String,
 }
 
-/// A Lookup action paired with the Lookup parameter: `input` is authored alongside it in the
+/// A Lookup action paired with the Lookup parameter: `inputs` are authored alongside it in the
 /// same call (see [`LookupParam`]'s own doc comment for why), `rows` is the table itself — each
-/// `(input value, output value)` pair compared against the input parameter's current Distance
-/// (numeric comparison, matching [`super::reference`]'s own `same()`). `unmatched` is shown when
-/// no row's input matches (\"Custom\" in real AutoCAD).
+/// row has `inputs.len() + 1` cells, one input value per input parameter (same order as
+/// `inputs`) then one output value, each input cell compared against its own input parameter's
+/// current Distance (numeric comparison, matching [`super::reference`]'s own `same()`).
+/// `unmatched` is shown when no row's inputs all match (\"Custom\" in real AutoCAD).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LookupAction {
-    /// The input parameter, authored alongside the Lookup parameter and action.
-    pub input: LinearParam,
-    pub rows: Vec<(String, String)>,
+    /// The input parameters, authored alongside the Lookup parameter and action: at least one,
+    /// at most [`MAX_LOOKUP_INPUTS`].
+    pub inputs: Vec<LinearParam>,
+    /// Each row has exactly `inputs.len() + 1` cells (every row the same width): the input
+    /// values in `inputs`' own order, then the output value.
+    pub rows: Vec<Vec<String>>,
     pub unmatched: String,
     /// Shown in the block editor (\"Lookup1\").
     pub name: String,
@@ -298,6 +312,10 @@ pub struct LookupAction {
 /// `MAX_ARRAY_ACTION_COPIES`): a JSON `bactiontool` call's `rows` array is bounded before any
 /// allocation proportional to its length.
 pub const MAX_LOOKUP_ROWS: usize = 2000;
+
+/// Hostile-input cap on a lookup table's input-parameter count: bounds the graph-node and
+/// per-row-cell allocations an authored table's `inputs`/`rows` width drives before they happen.
+pub const MAX_LOOKUP_INPUTS: usize = 64;
 
 /// The input Linear parameter of a Lookup table, written at graph id `node` (not necessarily 1 —
 /// see [`author_lookup`], which gives the input parameter, the Lookup parameter and the Lookup
@@ -348,18 +366,20 @@ fn lookup_param_object(handle: Handle, owner: Handle, node: i32, p: &LookupParam
     ForeignObject { handle, kind: "BLOCKLOOKUPPARAMETER".into(), tags, native_dwg: None }
 }
 
-/// A Lookup action at graph id `action_node`, its table naming `input_node`'s Distance as the one
-/// input column and `lookup_node` (the Lookup parameter's own id) as the one output column — the
-/// exact group-code layout [`super::lookup`] (this module's own reader) expects: row/column
-/// counts (92/93), a header marker (301), the cells row-major (302), then each column's own
-/// header marker (303), parameter id (94), lookup flag (282), unmatched name (305) and property
-/// name (304). No selection (71/330): a Lookup action sets another parameter's value, it does
-/// not move geometry directly (see [`LookupParam`]'s own doc comment on scope).
+/// A Lookup action at graph id `action_node`, its table naming each of `input_nodes`'s own
+/// Distance as one input column (in order) and `lookup_node` (the Lookup parameter's own id) as
+/// the one output column — the exact group-code layout [`super::lookup`] (this module's own
+/// reader) expects: row/column counts (92/93), a header marker (301), the cells row-major (302),
+/// then each column's own header marker (303), parameter id (94), lookup flag (282), unmatched
+/// name (305) and property name (304). No selection (71/330): a Lookup action sets another
+/// parameter's value, it does not move geometry directly (see [`LookupParam`]'s own doc comment
+/// on scope). `a.rows`' own rows are each exactly `input_nodes.len() + 1` cells wide, which the
+/// caller ([`author_lookup`]) already validated.
 fn lookup_action_object(
     handle: Handle,
     owner: Handle,
     action_node: i32,
-    input_node: i32,
+    input_nodes: &[i32],
     lookup_node: i32,
     at: Vec3,
     a: &LookupAction,
@@ -375,21 +395,24 @@ fn lookup_action_object(
     tags.extend(point_tags(1010, at));
     tags.push(tag(100, "AcDbBlockLookupAction"));
     tags.push(tag(92, a.rows.len().to_string()));
-    tags.push(tag(93, "2"));
+    tags.push(tag(93, (input_nodes.len() + 1).to_string()));
     tags.push(tag(301, String::new()));
-    for (input_value, output_value) in &a.rows {
-        tags.push(tag(302, input_value.clone()));
-        tags.push(tag(302, output_value.clone()));
+    for row in &a.rows {
+        for cell in row {
+            tags.push(tag(302, cell.clone()));
+        }
     }
-    // Column 0: the input (its Linear parameter's own "UpdatedDistance" connection name, the
+    // One column per input (its Linear parameter's own "UpdatedDistance" connection name, the
     // same one `apply.rs::set_property`'s Linear arm calls `chain()` with after a distance
     // edit — the trigger a Lookup table must match by name, not just by comparable value).
-    tags.push(tag(303, String::new()));
-    tags.push(tag(94, input_node.to_string()));
-    tags.push(tag(282, "0"));
-    tags.push(tag(305, String::new()));
-    tags.push(tag(304, "UpdatedDistance"));
-    // Column 1: the output (the Lookup parameter's own displayed value).
+    for &input_node in input_nodes {
+        tags.push(tag(303, String::new()));
+        tags.push(tag(94, input_node.to_string()));
+        tags.push(tag(282, "0"));
+        tags.push(tag(305, String::new()));
+        tags.push(tag(304, "UpdatedDistance"));
+    }
+    // The final column: the output (the Lookup parameter's own displayed value).
     tags.push(tag(303, String::new()));
     tags.push(tag(94, lookup_node.to_string()));
     tags.push(tag(282, "1"));
@@ -398,18 +421,25 @@ fn lookup_action_object(
     ForeignObject { handle, kind: "BLOCKLOOKUPACTION".into(), tags, native_dwg: None }
 }
 
-/// Author an input Linear parameter, a Lookup parameter and a Lookup action into block `name`'s
+/// Author input Linear parameter(s), a Lookup parameter and a Lookup action into block `name`'s
 /// dynamic-block data, all in one call — see [`LookupParam`]'s own doc comment for why a single
-/// call authors what would otherwise need two separate `BPARAMETER` calls plus one
-/// `BACTIONTOOL` call, and for the single-input/single-output-column scope this build supports.
-/// A fresh graph (ids 1, 2, 3) when nothing is authored yet, or appended after whichever pairs
-/// are already there (same rule as [`author_linear_stretch`]). An error, changing nothing, when
-/// the block's own xdict holds dynamic-block-shaped data this build cannot safely read,
-/// `input`'s `base` and `end` are the same point, `action.rows` is empty, has more than
-/// [`MAX_LOOKUP_ROWS`] rows, or any row has an empty input or output value.
-pub fn author_lookup(d: &mut Drawing, name: &str, input: &LinearParam, param: &LookupParam, action: &LookupAction) -> Result<(), String> {
-    if input.base.xy().near(input.end.xy(), 1e-9) {
-        return Err("The input parameter's base and end points must not be the same point.".into());
+/// call authors what would otherwise need several separate `BPARAMETER` calls plus one
+/// `BACTIONTOOL` call, and for the Linear-inputs-only scope this build supports. A fresh graph
+/// (ids 1, 2, …) when nothing is authored yet, or appended after whichever pairs are already
+/// there (same rule as [`author_linear_stretch`]). An error, changing nothing, when the block's
+/// own xdict holds dynamic-block-shaped data this build cannot safely read, `action.inputs` is
+/// empty or has more than [`MAX_LOOKUP_INPUTS`] entries, any input's `base` and `end` are the
+/// same point, `action.rows` is empty, has more than [`MAX_LOOKUP_ROWS`] rows, any row's width
+/// isn't exactly `action.inputs.len() + 1`, or any row has an empty cell.
+pub fn author_lookup(d: &mut Drawing, name: &str, param: &LookupParam, action: &LookupAction) -> Result<(), String> {
+    if action.inputs.is_empty() {
+        return Err("A Lookup action needs at least one input parameter.".into());
+    }
+    if action.inputs.len() > MAX_LOOKUP_INPUTS {
+        return Err(format!("A Lookup table can have at most {MAX_LOOKUP_INPUTS} input parameters."));
+    }
+    if action.inputs.iter().any(|input| input.base.xy().near(input.end.xy(), 1e-9)) {
+        return Err("Each input parameter's base and end points must not be the same point.".into());
     }
     if action.rows.is_empty() {
         return Err("The Lookup action needs at least one table row.".into());
@@ -417,30 +447,42 @@ pub fn author_lookup(d: &mut Drawing, name: &str, input: &LinearParam, param: &L
     if action.rows.len() > MAX_LOOKUP_ROWS {
         return Err(format!("The Lookup table can have at most {MAX_LOOKUP_ROWS} rows."));
     }
-    if action.rows.iter().any(|(i, o)| i.trim().is_empty() || o.trim().is_empty()) {
-        return Err("Every table row needs a non-empty input value and output value.".into());
+    let width = action.inputs.len() + 1;
+    if action.rows.iter().any(|r| r.len() != width) {
+        return Err(format!("Every table row needs exactly {width} value(s): {} input value(s) then one output value.", action.inputs.len()));
+    }
+    if action.rows.iter().any(|r| r.iter().any(|v| v.trim().is_empty())) {
+        return Err("Every table row needs a non-empty value in every column.".into());
     }
     let (target, node) = author_target(d, name)?;
     let graph = match &target {
         Target::Fresh => d.new_handle(),
         Target::Append { graph } => *graph,
     };
-    let (input_node, param_node, action_node) = (node, node + 1, node + 2);
-    let input_h = d.new_handle();
+    // Safe: `action.inputs.len()` is already capped at `MAX_LOOKUP_INPUTS` above, well within i32.
+    let n_inputs = i32::try_from(action.inputs.len()).unwrap_or(i32::MAX);
+    let input_nodes: Vec<i32> = (0..n_inputs).map(|i| node + i).collect();
+    let param_node = node + n_inputs;
+    let action_node = param_node + 1;
+    let mut handles = Vec::with_capacity(action.inputs.len() + 2);
+    let mut objects = Vec::with_capacity(action.inputs.len() + 2);
+    for (input, &input_node) in action.inputs.iter().zip(&input_nodes) {
+        let h = d.new_handle();
+        objects.push(lookup_input_object(h, graph, input_node, input));
+        handles.push(h);
+    }
     let param_h = d.new_handle();
+    objects.push(lookup_param_object(param_h, graph, param_node, param));
+    handles.push(param_h);
     let action_h = d.new_handle();
-    let members = vec![input_h, param_h, action_h];
-    let objects = vec![
-        lookup_input_object(input_h, graph, input_node, input),
-        lookup_param_object(param_h, graph, param_node, param),
-        lookup_action_object(action_h, graph, action_node, input_node, param_node, param.at, action),
-    ];
+    objects.push(lookup_action_object(action_h, graph, action_node, &input_nodes, param_node, param.at, action));
+    handles.push(action_h);
     match target {
         Target::Fresh => {
             let (record_handle, key) = record_and_key(d, name);
-            finish(d, key, record_handle, graph, objects, members);
+            finish(d, key, record_handle, graph, objects, handles);
         }
-        Target::Append { .. } => finish_append(d, graph, objects, members),
+        Target::Append { .. } => finish_append(d, graph, objects, handles),
     }
     Ok(())
 }
@@ -2025,5 +2067,132 @@ mod tests {
         let m = super::super::dynamic_block(&d, "B").expect("B is still a dynamic block");
         assert_eq!(m.parameters.len(), 2, "{:?}", m.parameters);
         assert_eq!(m.actions.len(), 1, "{:?}", m.actions);
+    }
+
+    /// A Linear input, used by every one of these `author_lookup` tests below.
+    fn linear_input(base: Vec3, end: Vec3, label: &str) -> LinearParam {
+        LinearParam { base, end, label: label.into(), description: String::new(), from_midpoint: false, values: ValueSet::default() }
+    }
+
+    /// Two input Linear parameters and a 3-row table author three graph members beyond the
+    /// Lookup parameter itself (two input parameters plus the action), matching real AutoCAD's
+    /// own `BLOCKLOOKUPPARAMETER` model of any number of input columns — the data-model
+    /// restructure this crate's own `LookupAction::inputs` doc comment describes (2026-12-29g).
+    #[test]
+    fn two_input_lookup_table_authors_two_input_parameters_and_a_wide_table() {
+        let (mut d, _h1, _h2, _r) = fixture();
+        let param = LookupParam { at: Vec3::new(0.0, -2.0, 0.0), label: "Lookup1".into(), description: String::new() };
+        let action = LookupAction {
+            inputs: vec![
+                linear_input(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), "Width"),
+                linear_input(Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0), "Height"),
+            ],
+            rows: vec![
+                vec!["0".to_string(), "0".to_string(), "Small".to_string()],
+                vec!["4".to_string(), "0".to_string(), "Medium".to_string()],
+                vec!["4".to_string(), "2".to_string(), "Large".to_string()],
+            ],
+            unmatched: "Custom".into(),
+            name: "Lookup1".into(),
+        };
+        author_lookup(&mut d, "B", &param, &action).unwrap();
+        let m = super::super::dynamic_block(&d, "B").expect("B is now a dynamic block");
+        assert_eq!(m.parameters.len(), 3, "the Lookup parameter plus its two input parameters: {:?}", m.parameters);
+        assert_eq!(m.actions.len(), 1);
+        let super::super::ActionKind::Lookup { columns, rows } = &m.actions[0].kind else { panic!("{:?}", m.actions[0].kind) };
+        assert_eq!(columns.len(), 3, "two input columns plus the output column");
+        assert_eq!(columns.iter().filter(|c| !c.lookup).count(), 2);
+        assert_eq!(columns.iter().filter(|c| c.lookup).count(), 1);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.len() == 3));
+    }
+
+    /// Hostile/malformed `LookupAction::inputs`/`rows` shapes are refused, changing nothing —
+    /// never panicking, never silently truncating or padding a row to fit.
+    #[test]
+    fn hostile_lookup_action_shapes_are_refused_without_mutating_the_drawing() {
+        let param = LookupParam { at: Vec3::ZERO, label: "Lookup1".into(), description: String::new() };
+        let good_input = linear_input(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), "Width");
+
+        // No input parameters at all.
+        {
+            let (mut d, _h1, _h2, _r) = fixture();
+            let action = LookupAction { inputs: vec![], rows: vec![vec!["Only".to_string()]], unmatched: "Custom".into(), name: "Lookup1".into() };
+            let err = author_lookup(&mut d, "B", &param, &action).unwrap_err();
+            assert!(err.contains("at least one input"), "{err}");
+            assert!(super::super::dynamic_block(&d, "B").is_none(), "nothing authored");
+        }
+        // More input parameters than `MAX_LOOKUP_INPUTS`.
+        {
+            let (mut d, _h1, _h2, _r) = fixture();
+            let inputs: Vec<LinearParam> =
+                (0..=MAX_LOOKUP_INPUTS).map(|i| linear_input(Vec3::ZERO, Vec3::new(1.0, i as f64 + 1.0, 0.0), "Width")).collect();
+            let row: Vec<String> = (0..=inputs.len()).map(|i| i.to_string()).collect();
+            let action = LookupAction { inputs, rows: vec![row], unmatched: "Custom".into(), name: "Lookup1".into() };
+            let err = author_lookup(&mut d, "B", &param, &action).unwrap_err();
+            assert!(err.contains("most"), "{err}");
+            assert!(super::super::dynamic_block(&d, "B").is_none());
+        }
+        // A row narrower than `inputs.len() + 1`.
+        {
+            let (mut d, _h1, _h2, _r) = fixture();
+            let action = LookupAction {
+                inputs: vec![good_input.clone(), linear_input(Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0), "Height")],
+                rows: vec![vec!["0".to_string(), "Small".to_string()]], // needs 3 cells, has 2
+                unmatched: "Custom".into(),
+                name: "Lookup1".into(),
+            };
+            let err = author_lookup(&mut d, "B", &param, &action).unwrap_err();
+            assert!(err.contains("exactly"), "{err}");
+            assert!(super::super::dynamic_block(&d, "B").is_none());
+        }
+        // A row wider than `inputs.len() + 1`.
+        {
+            let (mut d, _h1, _h2, _r) = fixture();
+            let action = LookupAction {
+                inputs: vec![good_input.clone()],
+                rows: vec![vec!["0".to_string(), "0".to_string(), "Small".to_string()]], // needs 2 cells, has 3
+                unmatched: "Custom".into(),
+                name: "Lookup1".into(),
+            };
+            let err = author_lookup(&mut d, "B", &param, &action).unwrap_err();
+            assert!(err.contains("exactly"), "{err}");
+            assert!(super::super::dynamic_block(&d, "B").is_none());
+        }
+        // An empty cell in an otherwise well-shaped multi-input row.
+        {
+            let (mut d, _h1, _h2, _r) = fixture();
+            let action = LookupAction {
+                inputs: vec![good_input, linear_input(Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0), "Height")],
+                rows: vec![vec!["0".to_string(), " ".to_string(), "Small".to_string()]],
+                unmatched: "Custom".into(),
+                name: "Lookup1".into(),
+            };
+            let err = author_lookup(&mut d, "B", &param, &action).unwrap_err();
+            assert!(err.contains("non-empty"), "{err}");
+            assert!(super::super::dynamic_block(&d, "B").is_none());
+        }
+    }
+
+    /// A single-input Lookup table (the shape every pre-existing caller still authors) keeps
+    /// writing exactly one input parameter plus a 2-column table — the OLD behavior, now
+    /// expressed through `inputs: vec![one]` instead of a bare `input` field, is unchanged.
+    #[test]
+    fn single_input_lookup_table_still_authors_exactly_as_before_the_widening() {
+        let (mut d, _h1, _h2, _r) = fixture();
+        let param = LookupParam { at: Vec3::new(0.0, -2.0, 0.0), label: "Lookup1".into(), description: String::new() };
+        let action = LookupAction {
+            inputs: vec![linear_input(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), "Distance1")],
+            rows: vec![vec!["0".to_string(), "State1".to_string()], vec!["4".to_string(), "State2".to_string()]],
+            unmatched: "Custom".into(),
+            name: "Lookup1".into(),
+        };
+        author_lookup(&mut d, "B", &param, &action).unwrap();
+        let m = super::super::dynamic_block(&d, "B").expect("B is now a dynamic block");
+        assert_eq!(m.parameters.len(), 2, "the Lookup parameter plus its one input parameter");
+        assert_eq!(m.actions.len(), 1);
+        let super::super::ActionKind::Lookup { columns, rows } = &m.actions[0].kind else { panic!("{:?}", m.actions[0].kind) };
+        assert_eq!(columns.len(), 2);
+        assert_eq!(rows.len(), 2);
     }
 }
