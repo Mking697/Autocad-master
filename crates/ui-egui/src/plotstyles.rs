@@ -30,6 +30,52 @@ fn set_temp<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, id: &str, v: 
 /// Lineweights offered for a style, in millimetres.
 const LINEWEIGHTS: [f64; 12] = [0.0, 0.09, 0.13, 0.18, 0.25, 0.3, 0.35, 0.5, 0.7, 1.0, 1.4, 2.11];
 
+/// Line end styles offered for a style, with their AutoCAD JSON keyword and label.
+const END_STYLES: [(cadcraft_doc::EndStyle, &str); 5] = {
+    use cadcraft_doc::EndStyle::*;
+    [(Object, "Use object"), (Butt, "Butt"), (Square, "Square"), (Round, "Round"), (Diamond, "Diamond")]
+};
+/// Line join styles offered for a style.
+const JOIN_STYLES: [(cadcraft_doc::JoinStyle, &str); 5] = {
+    use cadcraft_doc::JoinStyle::*;
+    [(Object, "Use object"), (Miter, "Miter"), (Bevel, "Bevel"), (Round, "Round"), (Diamond, "Diamond")]
+};
+/// Fill styles offered for a style.
+const FILL_STYLES: [(cadcraft_doc::FillStyle, &str); 10] = {
+    use cadcraft_doc::FillStyle::*;
+    [
+        (Object, "Use object"),
+        (Solid, "Solid"),
+        (Checkerboard, "Checkerboard"),
+        (Crosshatch, "Crosshatch"),
+        (Diamonds, "Diamonds"),
+        (HorizontalBars, "Horizontal bars"),
+        (SlantLeft, "Slant left"),
+        (SlantRight, "Slant right"),
+        (SquareDots, "Square dots"),
+        (VerticalBars, "Vertical bars"),
+    ]
+};
+
+/// A labelled `ComboBox` over one of the `*_STYLES` tables, running `apply(selected)` into
+/// `action` (via `set`) when a different entry is clicked.
+fn style_combo<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    options: &[(T, &'static str)],
+    current: T,
+    mut apply: impl FnMut(T),
+) {
+    let label = options.iter().find(|(v, _)| *v == current).map_or("?", |(_, l)| l);
+    egui::ComboBox::from_id_salt(id).selected_text(crate::i18n::t(label)).width(130.0).show_ui(ui, |ui| {
+        for (v, l) in options {
+            if ui.selectable_label(*v == current, crate::i18n::t(l)).clicked() && *v != current {
+                apply(*v);
+            }
+        }
+    });
+}
+
 /// A command to run after the dialog is drawn.
 type Action = Option<(&'static str, Value)>;
 
@@ -121,7 +167,7 @@ fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             ui.label(RichText::new(crate::tl!("A built-in table: editing it keeps an edited copy in the drawing.")).color(t.text_faint));
         }
         egui::ScrollArea::vertical().id_salt("pstyle_rows").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-            egui::Grid::new("pstyle_grid").striped(true).num_columns(if named { 7 } else { 6 }).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+            egui::Grid::new("pstyle_grid").striped(true).num_columns(if named { 10 } else { 9 }).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
                 for h in [
                     crate::tl!("Plot style"),
                     crate::tl!("Color"),
@@ -129,6 +175,9 @@ fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                     crate::tl!("Screening"),
                     crate::tl!("Linetype"),
                     crate::tl!("Lineweight"),
+                    crate::tl!("Line End Style"),
+                    crate::tl!("Line Join Style"),
+                    crate::tl!("Fill Style"),
                 ] {
                     ui.label(RichText::new(h).strong());
                 }
@@ -185,6 +234,15 @@ fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                             }
                         }
                     });
+                    style_combo(ui, ("pstyle_end", &st.name), &END_STYLES, st.end, |v| {
+                        action = set(&table.name, style("end", json!(v)));
+                    });
+                    style_combo(ui, ("pstyle_join", &st.name), &JOIN_STYLES, st.join, |v| {
+                        action = set(&table.name, style("join", json!(v)));
+                    });
+                    style_combo(ui, ("pstyle_fill", &st.name), &FILL_STYLES, st.fill, |v| {
+                        action = set(&table.name, style("fill", json!(v)));
+                    });
                     if named {
                         let normal = st.name.eq_ignore_ascii_case(cadcraft_doc::NORMAL_STYLE);
                         if ui.add_enabled(!normal, egui::Button::new(crate::tl!("Remove"))).clicked() {
@@ -210,4 +268,107 @@ fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     set_temp(ctx, "pstyle_sel", sel);
     set_temp(ctx, "pstyle_new", new_style);
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use cadcraft_engine::Session;
+
+    /// A frame through the Plot Style Manager window.
+    fn frame(app: &mut CadApp, ctx: &egui::Context, open: &mut bool, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 900.0))),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| dialog(app, ui.ctx(), open),
+        )
+    }
+
+    /// Click the first text widget whose exact text is `label` (mirrors `managers.rs`'s own
+    /// helper, which isn't reachable from this sibling module).
+    fn click(app: &mut CadApp, ctx: &egui::Context, open: &mut bool, label: &str) {
+        for _ in 0..3 {
+            frame(app, ctx, open, Vec::new()).drop_without_applying_deltas();
+        }
+        let out = frame(app, ctx, open, Vec::new());
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing widget label {label}"));
+        out.drop_without_applying_deltas();
+        frame(app, ctx, open, vec![egui::Event::PointerMoved(pos)]).drop_without_applying_deltas();
+        frame(
+            app,
+            ctx,
+            open,
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default() })
+                .collect(),
+        )
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    /// F14: AutoCAD's Plot Style Table Editor has Line End Style/Line Join Style/Fill Style
+    /// dropdowns for every style (`PlotStyle::end`/`join`/`fill`, already read by
+    /// `STYLESMANAGER`'s own `set` action and by `cadcraft_render::pen` when plotting), but this
+    /// dialog never rendered them — the three columns simply didn't exist, a real engine-
+    /// complete-but-UI-missing gap in the same family as F14's prior "Edit style table…" button
+    /// and F3's Actions-tab combo box. Prove a real dialog round trip: open `default.stb` (its
+    /// `Normal` style starts at every "use object" default), open the End Style dropdown and
+    /// pick `Diamond`, and see the committed table carry it — the same path PDF/PNG/SVG plotting
+    /// reads (`cadcraft_render::pen::Pen::from`).
+    fn end_join_fill_style_columns_round_trip_through_a_real_dialog_click() {
+        let mut app = CadApp::new(Session::new(), Services::default());
+        let ctx = egui::Context::default();
+        let mut open = true;
+        set_temp(&ctx, "pstyle_sel", cadcraft_doc::DEFAULT_STB.to_string());
+
+        // Headers for the three new columns are really drawn, not just present in code.
+        for _ in 0..3 {
+            frame(&mut app, &ctx, &mut open, Vec::new()).drop_without_applying_deltas();
+        }
+        let out = frame(&mut app, &ctx, &mut open, Vec::new());
+        for label in ["Line End Style", "Line Join Style", "Fill Style"] {
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == label)),
+                "missing header {label}"
+            );
+        }
+        out.drop_without_applying_deltas();
+
+        // `Normal` (the table's first row) starts with every field at its "use object" default,
+        // so the very first "Use object" text in the window is its End Style combo.
+        click(&mut app, &ctx, &mut open, "Use object");
+        click(&mut app, &ctx, &mut open, "Diamond");
+
+        let d = app.session.doc().unwrap();
+        let t = cadcraft_doc::plot_style_table(d, cadcraft_doc::DEFAULT_STB).expect("default.stb still resolves");
+        let normal = t.styles.iter().find(|s| s.name.eq_ignore_ascii_case(cadcraft_doc::NORMAL_STYLE)).expect("Normal");
+        assert_eq!(normal.end, cadcraft_doc::EndStyle::Diamond, "the clicked option, not left at its default");
+        assert_eq!(normal.join, cadcraft_doc::JoinStyle::Object, "join untouched by the end-style click");
+        assert_eq!(normal.fill, cadcraft_doc::FillStyle::Object, "fill untouched by the end-style click");
+
+        // Joined/filled fields round trip through plotting the same way: a style that sets an
+        // explicit end/join/fill carries through `pen::Pen::of` rather than being dropped.
+        use cadcraft_render::pen::Pen;
+        let style = cadcraft_doc::PlotStyle {
+            end: cadcraft_doc::EndStyle::Round,
+            join: cadcraft_doc::JoinStyle::Bevel,
+            fill: cadcraft_doc::FillStyle::Solid,
+            ..cadcraft_doc::PlotStyle::default()
+        };
+        let pen = Pen::of(&style);
+        assert_eq!((pen.end, pen.join, pen.fill), (cadcraft_doc::EndStyle::Round, cadcraft_doc::JoinStyle::Bevel, cadcraft_doc::FillStyle::Solid));
+    }
 }
