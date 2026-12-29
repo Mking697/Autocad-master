@@ -343,6 +343,45 @@ Fence, Crossing, mOde, Project, Edge, eRase and Undo all present and reachable f
 — but that needs its own dedicated verification pass before the row is changed, so it is left
 untouched pending that check, not claimed closed here).
 
+**2026-12-29 (U1/U3/U4/F1, dynamic input depth — ARRAY's "Key point" option):** re-audited
+against actual source rather than the row's own prior summaries, which had already closed
+tracking/snaps/FROM/M2P/TK/dyninput-click-editability and the `grip_dyn.rs` field-click gap. The
+one genuinely new, still-stubbed Draw/Modify prompt option found: ARRAYRECT's and ARRAYPOLAR's
+"Specify base point or [Key point] <centroid>:" prompt declared the `Key point` keyword (visible,
+clickable, matches AutoCAD's real wording) but every stage that reached it
+(`RStage::Base`/`PStage::Base`/`PStage::CenterBase`) only echoed "Key points are not available
+yet; specify a point." and stayed put — a real, user-reachable dead end, not a cosmetic gap.
+AutoCAD's own ARRAYRECT help: "Key point — … specifies a valid constraint (or key point) on the
+source objects to align with [the array's base point]." Closed for ARRAYRECT and ARRAYPOLAR's own
+interactive base-point prompt: a new `RStage::KeyPoint`/`PStage::KeyPoint` stage requires the next
+point to land (within the usual pick aperture) on an actual key point — Endpoint, Midpoint,
+Center, Geometric Center, Node, Quadrant or Insertion — of the array's own selected source
+objects, not merely be typed near one; `crate::snap::key_points_of` (new, `snap.rs`) gathers those
+key points restricted to exactly the given handles (reusing the existing per-entity `Sink`
+candidate extraction `osnap`/`gather` already share, but without their nearby-anything aperture
+search, since "on the source objects" is an identity check, not a proximity one);
+`array::nearest_key_point` picks the closest one within tolerance. A point that lands on no key
+point of the selection is rejected with "Pick a point on one of the array's source objects." and
+the prompt asks again, exactly like a typed keyword AutoCAD doesn't recognise — it never silently
+accepts an arbitrary location as if it were a key point. PolarM's `CenterBase` (Key point reached
+while specifying the center) correctly returns to the Center prompt afterwards, not to Main,
+mirroring the existing Base-point return behaviour. Proven against the real `Session`/`Interactive`
+prompt machine, not JSON happy paths: `arrayrect_key_point_snaps_to_an_endpoint_of_the_source_objects`
+(a point typed near, not on, a line's far endpoint resolves the array's stored base to the exact
+endpoint — proving a snap, not literal use of the typed point), `arrayrect_key_point_rejects_a_point_off_the_source_objects`
+(a point nowhere near the selection is rejected and the command keeps asking, then a real key
+point is accepted normally), `arraypolar_center_base_key_point_snaps_then_returns_to_center`
+(PolarM's CenterBase variant, confirming the correct return stage and the resulting array's base).
+`cargo fmt --check`, `cargo clippy -p cadcraft-engine -p cadcraft-ui-egui --all-targets -- -D
+warnings` and `cargo test -p cadcraft-engine -p cadcraft-ui-egui` (948 + 171 lib tests across the
+two crates, plus every integration test binary) all clean. Still genuinely open: ARRAYEDIT's own
+`Base`/`RepBase` Key point option (editing an *existing* associative array's base point, or a
+REPlace item's) keeps the same "Key points are not available yet" message — restricting it to the
+array's own placed, already-built item geometry (rather than pre-array selection handles like
+ARRAYRECT/ARRAYPOLAR have) is a materially different, larger problem left for its own session, not
+attempted here; TRIM/EXTEND standard-mode's "remains open" note above is unchanged (still not
+independently re-verified).
+
 ## F3/F14 continuation — 2026-12-18 (saved Lookup editing and Plot Preview navigation)
 
 - F3: after BSAVE/BCLOSE and BEDIT reopen, the Actions tab edits an existing canonical Lookup
