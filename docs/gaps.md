@@ -1,6 +1,31 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** moderate (round 2 of
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** moderate (round 3 of
+> the alpha-gate rotation, 3 real fixes + 1 honest exhaustion disclosure: **F3** — closed a real
+> documented-but-unimplemented gap: `ActionKind::Array`'s own doc comment names "the connected
+> Point or XY parameter", but only the XY pairing (`author_xy_array`) was ever implemented —
+> pairing a Point parameter with an Array action was silently rejected at BSAVE. New
+> `author_point_array` closes it (both displacement connections name the same Point node, the
+> generic reader already handles it). **FF1** — a genuinely important correctness fix found by
+> reading the duplication code paths rather than more variant enumeration: every command that
+> clones an entity under a NEW handle (COPY, ROTATE/SCALE/MIRROR-with-copy, ARRAY, BLOCK/WBLOCK,
+> XREF BIND, INSERT-from-file, BREAKLINE's import, clipboard paste, grip-stretch copies — 12 call
+> sites) carried the original's opaque native DWG payload (with its handle-coded back references)
+> onto the duplicate verbatim; a DWG save would have silently reattached those bytes under a
+> DIFFERENT record's identity — not data loss but active, undetected corruption. New
+> `Entity::detach_duplicated_native_dwg()`, called at every rehandling site; a native-less
+> duplicate now hits the existing loud DWG-save rejection instead. **F14** — `PlotStyle::end`/
+> `join`/`fill` (Line End/Join/Fill Style) were engine-complete and already honoured by
+> `cadcraft_render::pen` when plotting, but the Plot Style Table Editor dialog never rendered them
+> — 3 new ComboBox columns close the UI gap. **Precision input** — after a careful fresh
+> investigation (every "not available yet" grep hit read in context, dynamic-input click/Tab
+> editability re-verified, object-snap tracking combinations re-checked, FROM/M2P/TK edge cases
+> live-tested), found NO further genuine gap — honestly disclosed as likely near its agent-
+> discoverable ceiling via this search pattern, no code changed for that row this round. All 3
+> real fixes landed in disjoint files, zero merge conflicts, re-verified on the merged tree
+> (`cargo fmt --check`/`clippy -D warnings` clean across `cadcraft-doc`/`-engine`/`-ui-egui`/
+> `-dwg`/`-io`; full `cargo test` across all 5 crates, 0 failures). See `plan/STATUS.md`'s
+> 2026-12-29d entry for full detail; previous change: moderate (round 2 of
 > the alpha-gate rotation, 4 more parallel sprints: **F3** — the pivot-connection combo box (last
 > round) now also has a canvas grip: a saved Rotate/Scale action's moving pivot shows as a
 > distinct hexagon marker at the connected parameter's live point; a free drag is deliberately not
