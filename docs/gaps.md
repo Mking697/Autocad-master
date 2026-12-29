@@ -1,6 +1,24 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** moderate (round 4 of
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** major (round 5 of the
+> alpha-gate rotation, 3 real fixes, PLUS a skeptical independent re-audit of all 5 alpha-gate rows
+> against `docs/roadmap.md`'s own exact criteria — the first genuinely conclusive status check
+> after 5 rounds. **F3**: Block Authoring Palette gets a real Value Set editor for saved Linear/
+> Rotation parameters (Minimum/Maximum/Increment/List), engine-complete, previously zero UI.
+> **FF1**: exhaustive `new_handle()` grep across the whole engine crate found 4 more genuinely
+> missing `detach_duplicated_native_dwg()` sites (EXPLODE/BURST, INSERT explode, REFEDIT ghost
+> copies, AUDIT rehandle, COMPAREEXPORT) — 18 total sites fixed across 3 rounds now. **F14**: Plot
+> Preview never resolved a plot style table at all (in Model OR a layout) and still ignored
+> round 4's model-space page setup — fixed to mirror the real plotter. **The audit** (read-only,
+> `docs/roadmap.md`'s own stale Oct-12 gate table corrected): precision input **now passes**
+> (closed 2026-11-23, independently re-confirmed twice this campaign); plotting is **ambiguous —
+> owner call** (every agent-closable item done; the sole remainder, OS-printer delivery, is
+> permanently blocked by `unsafe_code = "forbid"`, not an hours problem); blocks and lossless DWG
+> save **still fail** for real, named reasons (F3 needs a `BlockEdit` data-model restructure; FF1
+> needs a cross-version encoder plus the owner-only FF5 corpus/AutoCAD-check dependency).
+> `docs/roadmap.md`'s Alpha gate table and `ROADMAP.md`'s banner corrected with these findings —
+> "Hours to pass" revised from the stale ≈95-150h to ≈60-100h + 2 owner decisions. See
+> `plan/STATUS.md`'s 2026-12-29f entry for full detail; previous change: moderate (round 4 of
 > the alpha-gate rotation, 3 real fixes + 2 independent "found nothing broken" confirmations:
 > **F3** — AutoCAD's Visibility States ribbon control (seeing the canvas as each state would look
 > while still authoring) had no CADCraft equivalent; new `bparameter.visibility.preview` (session-

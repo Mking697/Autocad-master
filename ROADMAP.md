@@ -16,23 +16,25 @@ and Array grid fixes, multiple BSAVEs in one BEDIT session, Plot style-table Edi
 pre-alpha gate remains open; see `docs/gaps.md` for exact remaining limitations. No parity
 percentage was recalculated for this update.
 
-**Stage: pre-alpha** · next: alpha, ~1 point (47% → ~48% ready for real work composite; the gate is per-workflow, not the composite) and ~90–145 Opus 5.5 hours away (the four failing core workflows of the [alpha gate](docs/roadmap.md#alpha-gate))
+**Stage: pre-alpha** · next: alpha, ~60–100 Opus 5.5 agent-hours away + an owner plotting-definition call + the owner-only FF5 real-file-corpus dependency (2 of the 4 originally-failing [alpha gate](docs/roadmap.md#alpha-gate) rows now pass or are owner-decidable; 2 still fail for structural/owner-dependent reasons — see the gate table for each row's precise remaining blocker)
 
-> **Last reviewed:** 2026-12-29 · **Last updated:** 2026-12-29 · **Change:** minor (targeted re-audit of the 2 feature rows touched by the 45 commits since the 2026-12-22 baseline, 2 parallel read-only agents: 3D modelling 2%→8% off Phase 3's 5 real solid primitives + axis-aligned UCS + box-only booleans, still the largest gap by far; Blocks/attributes/xrefs/groups confirmed unchanged at 68% — the window's only touching commits were canvas-click proof tests, not new capability; see [target-app-parity.md](docs/target-app-parity.md) for full evidence) · **Target:** Autodesk AutoCAD 2027
+> **Last reviewed:** 2026-12-29 · **Last updated:** 2026-12-29 · **Change:** major (5 rounds / 20 real sprints of targeted alpha-gate work, then a skeptical independent re-audit of all 5 gate rows against `docs/roadmap.md`'s own exact pass criteria: precision input (U1/U3/U4/F1) **now passes** — confirmed closed since 2026-11-23, re-verified by 2 independent methods this campaign (source re-read, then live chained-command execution with exact-geometry assertions), no regression; plotting (F14) is now **ambiguous, an owner call** — every agent-closable plot-style/page-setup/PUBLISH/preview item is done and tested, the only remainder is real OS-printer delivery, permanently blocked by `AGENTS.md`'s `unsafe_code = "forbid"` rule, not an hours problem; blocks (F3) and lossless DWG save (FF1) **still fail** for real, named, structural/owner-dependent reasons (F3 needs a `BlockEdit` data-model restructure for general Lookup/graph editing; FF1 needs a cross-version custom-class encoder plus the owner-only FF5 licensed-corpus/AutoCAD-check). Also fixed 18 real silent-corruption bugs in DWG native-payload handling across 5 rounds (duplicate entities carrying a stale-handle-coded payload forward) — real correctness work, doesn't itself close the gate. See `docs/roadmap.md#alpha-gate` and `plan/STATUS.md`'s 2026-12-29b through 2026-12-29f entries for full evidence) · **Target:** Autodesk AutoCAD 2027
 
 CADCraft targets full parity with AutoCAD (2D drafting first, then annotation, layouts and
 plotting, DWG, parametrics and 3D), plus what AutoCAD doesn't have: agent control over MCP, a
 scriptable CLI, a web build, Linux and FreeBSD builds, and a free licence.
 
-**Why pre-alpha:** four of AutoCAD's five core workflows fail the [alpha gate](docs/roadmap.md#alpha-gate).
-Precise drafting lacks object snap tracking and has stubbed FROM/M2P/TK precision keywords;
-blocks can't be edited in a block editor the AutoCAD way (REFEDIT edits them in place, including
-xrefs; canvas grips now reach every dynamic-block parameter type, but new-parameter-type
-authoring still has no palette/picker and the single-pending-slot wall removal doesn't itself
-close the gate); plots ignore plot styles; and a DWG saved by CADCraft drops everything it
-doesn't model and has never been checked in AutoCAD — none of this moved in the 176-commit
-window this audit covers. Dimensioning passes. Ready for real work (≈ 47%) is over the ~40% alpha
-bar in the weighted composite, but the gate is pass/fail per workflow, not the composite — still
+**Why pre-alpha:** 2 of AutoCAD's five core workflows still fail the [alpha gate](docs/roadmap.md#alpha-gate)
+for real, structural reasons; a 3rd is an owner judgment call. Blocks can't be edited in a Block
+Editor to full AutoCAD depth (dynamic blocks remain a vertical-slice authoring tool — closing this
+needs a `BlockEdit` data-model restructure, not another narrow sprint). A DWG saved by CADCraft
+can't losslessly re-encode a custom class across a DWG version change, and no licensed real-file
+corpus or AutoCAD black-box check exists yet (owner-only). Plotting is now **ambiguous**: every
+agent-closable plot-style/page-setup/preview/PUBLISH item is done and tested — the only remainder
+is literal OS-printer delivery, which this repo's own `unsafe_code = "forbid"` rule permanently
+blocks without an owner decision to relax it. Precision drafting (object snap tracking, FROM/M2P/
+TK) and dimensioning both genuinely pass. Ready for real work (≈ 47%) is over the ~40% alpha bar
+in the weighted composite, but the gate is pass/fail per workflow, not the composite — still
 pre-alpha. Beta is ≈ 510–810 h away.
 
 ## Headline numbers
