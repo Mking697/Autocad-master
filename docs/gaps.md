@@ -1,6 +1,30 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** moderate (4 parallel
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** moderate (round 2 of
+> the alpha-gate rotation, 4 more parallel sprints: **F3** — the pivot-connection combo box (last
+> round) now also has a canvas grip: a saved Rotate/Scale action's moving pivot shows as a
+> distinct hexagon marker at the connected parameter's live point; a free drag is deliberately not
+> offered (a dependent pivot has no position of its own), clicking cycles the connection through
+> the block's parameters instead, same safe commit the combo box makes. **U1/U3/U4/F1** —
+> ARRAYEDIT's own "Key point" option (editing an *already-built* array's base, distinct from
+> ARRAYRECT/ARRAYPOLAR's creation-time version closed last round) now snaps to the array's own
+> source-block key points, correctly mapped through the array's placement transform; REPlace's own
+> Key point reuses the creation-time path directly (its objects are ordinary drawing handles).
+> **FF1** — a real cross-collection handle-collision hardening: `capture_native` keyed entities and
+> objects in one flat map by handle alone, so a hostile/corrupted file with a colliding handle
+> across the two collections would let one record's bytes silently clobber another's map slot and
+> then get reattached under the WRONG record's identity on the next save (corruption, not just
+> loss) — every colliding record is now dropped instead of mixed. **F14** — PUBLISH gained
+> AutoCAD's own "Multi-sheet File" Publish Option: every chosen sheet as one combined PDF instead
+> of one file per sheet, reusing `plot`'s existing `layouts` combining, now exposed as a Publish
+> dialog checkbox. All 4 landed in disjoint files, zero merge conflicts, re-verified on the merged
+> tree (`cargo fmt --check`/`clippy -D warnings` clean across `cadcraft-doc`/`-engine`/`-ui-egui`/
+> `-dwg`/`-io`; full `cargo test` across all 5 crates, 0 failures). See `plan/STATUS.md`'s
+> 2026-12-29c entry for full detail. Alpha gate still not fully closed — real remaining scope in
+> each row persists (F3: no reconnect-to-Fixed-then-back canvas gesture beyond cycling; FF1: no
+> further unmodeled native-content case was found after a systematic enumeration — that sub-item
+> may be near its practical ceiling; F14: shaded-viewport plotting still blocked on Phase 3);
+> previous change: moderate (4 parallel
 > alpha-gate sprints, each closing one of the remaining Phase 1 rows for real: **F3** — a saved
 > Rotate/Scale action's base-point "connection" (dependent/moving-pivot pairing with another
 > parameter, engine-complete but JSON-only since an earlier session) now has a real Actions-tab
