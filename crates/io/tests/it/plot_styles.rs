@@ -5,7 +5,7 @@
 use cadcraft_color::Color;
 use cadcraft_doc::{Common, Drawing, EntityKind, Line, Space};
 use cadcraft_geom::Vec3;
-use cadcraft_io::{read_dxf, svg, write_dxf};
+use cadcraft_io::{plotter, read_dxf, svg, write_dxf};
 use serde_json::json;
 
 fn layout_with_red_line() -> Drawing {
@@ -102,4 +102,74 @@ fn pdf_applies_a_named_table_from_the_drawing() {
     d.layouts[0].page.plot_style_table = "blue.stb".into();
     let text = pdf_text(&d, json!({}));
     assert!(text.contains("0 0 1 RG") && !text.contains("1 0 0 RG"), "{text}");
+}
+
+/// A real `plot`/`exportpdf{output:"svg"}` of a layout (not the screen-export `svg::export`
+/// family) must apply the page setup's plot style table and lineweights exactly as its PDF and
+/// PNG siblings do through the same hook — never gated on "Display plot styles" (that flag only
+/// controls on-screen display/export, not an actual plot). Before this fix, `plotter::svg`'s
+/// layout branch built with a table-less, lineweight-less `Options` via `build` (screen
+/// semantics) instead of `build_plot` with the resolved table, so a layout plotted to SVG kept
+/// its object colours and dropped lineweights whenever "Display plot styles" was off, while the
+/// identical layout plotted to PDF/PNG through the very same `plot` call already got it right.
+#[test]
+fn layout_svg_plot_applies_the_page_setup_table_like_pdf_and_png_do() {
+    let mut d = layout_with_red_line();
+    d.layouts[0].page.plot_style_table = "monochrome.ctb".into();
+    // "Display plot styles" is deliberately left off: a real plot ignores that flag.
+    assert!(!d.layouts[0].page.show_plot_styles);
+    let space = Space::Paper("Layout1".into());
+    let opts = json!({"output": "svg"});
+    let svg_bytes = plotter::plot(&d, &space, &opts).unwrap();
+    let s = String::from_utf8(svg_bytes).unwrap();
+    assert!(!s.contains("#ff0000") && s.contains("#000000"), "monochrome table must still print black, not red: {s}");
+    // The PDF plotted through the identical options already got this right; SVG must match it.
+    let pdf = pdf_text(&d, json!({}));
+    assert!(pdf.contains("0 0 0 RG") && !pdf.contains("1 0 0 RG"), "{pdf}");
+}
+
+/// Same plot, but the page setup's own `lineweights` flag (not the JSON option) must still
+/// widen a plot-style lineweight override into a real stroke width, again without relying on
+/// "Display plot styles".
+#[test]
+fn layout_svg_plot_applies_lineweights_from_the_page_setup() {
+    use cadcraft_doc::{EndStyle, PlotStyle, PlotStyleTable};
+    let mut d = Drawing::new_metric();
+    let line = EntityKind::Line(Line { a: Vec3::new(10.0, 10.0, 0.0), b: Vec3::new(100.0, 10.0, 0.0) });
+    d.add(&Space::Paper("Layout1".into()), Common { color: Color::Index(1), ..Default::default() }, line).unwrap();
+    // A pen wide enough (> 0.25 mm) to become a filled outline when lineweights are drawn.
+    let wide = PlotStyleTable::color_dependent("wide.ctb", "", |i| {
+        (i == 1).then(|| PlotStyle { lineweight: Some(100), end: EndStyle::Square, ..PlotStyle::default() })
+    });
+    d.plot_style_tables.push(wide);
+    d.layouts[0].page.plot_style_table = "wide.ctb".into();
+    d.layouts[0].page.lineweights = true;
+    let space = Space::Paper("Layout1".into());
+    let s = String::from_utf8(plotter::plot(&d, &space, &json!({"output": "svg"})).unwrap()).unwrap();
+    assert!(s.contains("<path") && !s.contains("<polyline"), "a wide square-ended pen is a filled outline: {s}");
+    // With the page setup's lineweights off, the same table draws a thin plain stroke again.
+    d.layouts[0].page.lineweights = false;
+    let thin = String::from_utf8(plotter::plot(&d, &space, &json!({"output": "svg"})).unwrap()).unwrap();
+    assert!(thin.contains("<polyline") && !thin.contains("<path"), "{thin}");
+}
+
+/// "Do not plot" layers (DXF's layer flag) are left out of a real plot, same as PDF/PNG.
+#[test]
+fn layout_svg_plot_skips_do_not_plot_layers() {
+    use cadcraft_doc::Layer;
+    let mut d = Drawing::new_metric();
+    d.layers.push(Layer { plot: false, ..Layer::new("NoPlot") });
+    d.add(
+        &Space::Paper("Layout1".into()),
+        Common { layer: "NoPlot".into(), ..Default::default() },
+        EntityKind::Line(Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(10.0, 0.0, 0.0) }),
+    )
+    .unwrap();
+    d.add(&Space::Paper("Layout1".into()), Common::default(), EntityKind::Line(Line { a: Vec3::new(0.0, 20.0, 0.0), b: Vec3::new(10.0, 20.0, 0.0) }))
+        .unwrap();
+    let space = Space::Paper("Layout1".into());
+    let s = String::from_utf8(plotter::plot(&d, &space, &json!({"output": "svg"})).unwrap()).unwrap();
+    // Two lines were added but only the plottable one's layer should reach a real plot.
+    let polylines = s.matches("<polyline").count();
+    assert_eq!(polylines, 1, "the NoPlot layer's line must not be plotted: {s}");
 }
