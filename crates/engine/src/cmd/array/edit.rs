@@ -18,7 +18,7 @@ use super::super::helpers::v3;
 use super::super::machines::{SelOutcome, SelectPhase, number};
 use super::super::{CommandSpec, bad, bool_or, point_param, targets};
 
-use super::{KEYWORDS, angle, check_size, count, fmt, nesting, other, yes, yes_no};
+use super::{KEYWORDS, angle, check_size, count, fmt, nearest_key_point, nesting, other, yes, yes_no};
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -65,6 +65,35 @@ fn item_place(p: &ArrayParams, item: (u32, u32, u32)) -> Result<Mat3> {
     let it =
         p.items().unwrap_or_default().into_iter().find(|it| (it.i, it.j, it.level) == item).ok_or_else(|| other("The array has no such item."))?;
     Ok(Mat3::translate(it.insert.xy()).then_before(Mat3::rotate(it.rotation)))
+}
+
+/// The key points (Endpoint, Midpoint, Center, Geometric Center, Node, Quadrant, Insertion) of
+/// an existing array's own source objects, in world space. Unlike ARRAYRECT/ARRAYPOLAR's
+/// creation-time "Key point" (restricted by drawing-level handle to the objects the user just
+/// selected, before any array exists), an already-built array has no such pre-array selection
+/// to restrict to: its "source objects" are the contents of its own source block (`p.source`),
+/// placed exactly where item (0, 0, 0) sits — the same placement the Base point prompt's Enter
+/// default already assumes for its centroid (see the `(Base, Input::Enter)` arm below).
+fn array_key_points(d: &Drawing, h: Handle) -> Result<Vec<Vec2>> {
+    let (ins, blk, p) = array_of(d, h)?;
+    let src = d.block(&p.source).ok_or_else(|| other("The array's source block is missing."))?;
+    let xf = ins.transform(blk.base.xy()).then_before(Mat3::translate(-src.base.xy()));
+    let local = crate::snap::key_points_in(&src.entities, &src.entities.handles(), None);
+    Ok(local.into_iter().map(|q| xf.apply(q)).filter(|q| q.is_finite()).collect())
+}
+
+/// The nearest key point of array `h`'s own source objects to `p`, within the usual pick
+/// aperture — `None` when `p` does not land on any feature of them. Mirrors
+/// [`super::nearest_key_point`] (ARRAYRECT/ARRAYPOLAR's creation-time version), but for an
+/// already-built array's placed source-block geometry rather than drawing-level handles.
+fn nearest_key_point_of_array(s: &Session, h: Handle, p: Vec2) -> Option<Vec2> {
+    if !p.is_finite() {
+        return None;
+    }
+    let d = s.doc().ok()?;
+    let pts = array_key_points(d, h).ok()?;
+    let tol = (s.pixel_size() * s.settings.pickbox.max(1.0) * 1.5).max(1e-6);
+    pts.into_iter().filter(|q| q.dist(p) <= tol).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)))
 }
 
 /// Item `item`'s insertion point as [`ArrayParams::items`] would place it with no move offset
@@ -580,6 +609,9 @@ enum Stage {
     /// REPlace: objects, their base point, then the items to replace.
     RepSelect,
     RepBase,
+    /// Base point's/RepBase's Key point option: the next point must land on a key point of the
+    /// relevant source objects; `after_key_point` says which stage to return to.
+    KeyPoint,
     RepItems,
     /// Delete item: pick items to exclude, one at a time, until Enter.
     DeleteItem,
@@ -597,6 +629,8 @@ struct EditM {
     sel: SelectPhase,
     rep_objs: Vec<Handle>,
     rep_block: Option<String>,
+    /// Which stage [`Stage::KeyPoint`] returns to once a valid key point is given.
+    after_key_point: Stage,
     /// Move item: the item picked, waiting for its new key point.
     move_item: Option<(u32, u32, u32)>,
 }
@@ -742,6 +776,7 @@ impl Interactive for EditM {
                 .kw(&["Source", "REPlace", "Base point", "Rows", "Columns", "Levels", "Delete item", "Move item", "RESet", "eXit"])
                 .default("eXit"),
             Base => Prompt::new("Specify base point", Accept::POINT).kw(&["Key point"]).default("centroid"),
+            KeyPoint => Prompt::new("Specify key point", Accept::POINT),
             ColsCount => Prompt::new("Enter the number of columns", Accept::NUMBER).default(cols.to_string()),
             ColsSpace => dist("Specify the distance between columns", cs).kw(&["Total"]),
             ColsTotal => dist("Specify the distance between the first and last column", total(cols, cs)),
@@ -825,9 +860,37 @@ impl Interactive for EditM {
                 }
                 Main
             }
+            (Base | RepBase, Input::Keyword(k)) if k == "Key point" => {
+                self.after_key_point = stage;
+                KeyPoint
+            }
             (Base | RepBase, Input::Keyword(_)) => {
-                s.echo("Key points are not available yet; specify a point.");
+                s.echo("Invalid option keyword.");
                 stage
+            }
+            (KeyPoint, Input::Point(p)) => {
+                let found =
+                    if self.after_key_point == RepBase { nearest_key_point(s, &self.rep_objs, *p) } else { nearest_key_point_of_array(s, h, *p) };
+                match found {
+                    Some(q) => match self.after_key_point {
+                        RepBase => {
+                            self.rep_block = Some(block_from(s, h, &self.rep_objs.clone(), q)?);
+                            RepItems
+                        }
+                        _ => {
+                            rebase(s, h, q)?;
+                            Main
+                        }
+                    },
+                    None => {
+                        s.echo("Pick a point on one of the array's source objects.");
+                        KeyPoint
+                    }
+                }
+            }
+            (KeyPoint, _) => {
+                s.echo("Requires a point on the source objects.");
+                KeyPoint
             }
             (ColsCount | Items, _) => match count(&i, c64, self.max_for(s, r64.saturating_mul(l64)))? {
                 Some(n) => {
