@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .noundo(),
         CommandSpec::new("publish", "Batch Publish...", run_publish)
             .menu(&["File", "Batch Publish..."])
-            .params("{path?: \"NAME.pdf\" (writes NAME-<sheet>.pdf per sheet; else returns base64 `data` per sheet), layouts?: [name | \"Model\"] (default: Model if it has objects, then every layout in tab order)} → {sheets: [{layout, bytes, path? | data}]}")
+            .params("{path?: \"NAME.pdf\" (writes NAME-<sheet>.pdf per sheet, or NAME.pdf itself when multiSheet; else returns base64 `data` per sheet, or once when multiSheet), layouts?: [name | \"Model\"] (default: Model if it has objects, then every layout in tab order), multiSheet?: bool (default false: one PDF per sheet; true: every sheet as one page of a single combined PDF, AutoCAD's Publish Options \"Multi-sheet File\")} → {sheets: [{layout, bytes, path? | data}]} (multiSheet: {sheets: [name], pages, bytes, path? | data})")
             .noundo(),
         CommandSpec::new("pdfbook", "Sheet Books to PDF...", run_pdfbook)
             .menu(&["File", "Sheet Books to PDF..."])
@@ -417,6 +417,26 @@ fn run_publish(s: &mut Session, p: &Value) -> Result<Value> {
         let stem = pb.file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Drawing".into());
         (pb.parent().map(std::path::Path::to_path_buf).unwrap_or_default(), stem)
     });
+    // AutoCAD's Publish Options: "Multi-sheet File" combines every selected sheet into one PDF
+    // (one page each, labelled by layout) instead of a separate file per sheet; `plot`/`exportpdf`
+    // already supports this (`layouts`), PUBLISH just didn't offer it.
+    if p.get("multiSheet").and_then(Value::as_bool) == Some(true) {
+        let mut q = json!({ "layouts": sheets });
+        if let Some(path) = str_param(p, "path") {
+            q["path"] = json!(path);
+        }
+        let r = s.execute("plot", &q).map_err(|e| bad("publish", e.to_string()))?;
+        let message = match (&base, r["path"].as_str()) {
+            (Some(_), Some(path)) => format!("Published {} sheet(s) as one file: {path}", sheets.len()),
+            _ => format!("Published {} sheet(s) as one file", sheets.len()),
+        };
+        let mut out = r;
+        if let Some(o) = out.as_object_mut() {
+            o.insert("sheets".into(), json!(sheets));
+            o.insert("message".into(), json!(message));
+        }
+        return Ok(out);
+    }
     let mut out = Vec::new();
     for name in &sheets {
         let mut q = json!({ "layout": name });
@@ -795,6 +815,37 @@ mod tests {
         for p in [json!({ "layouts": [] }), json!({ "layouts": ["Nope"] }), json!({ "layouts": "Layout1" }), json!({ "layouts": [1] })] {
             assert!(s.execute("publish", &p).is_err(), "{p}");
         }
+    }
+
+    /// The "Multi-sheet File" option (AutoCAD's Publish Options): every chosen sheet becomes one
+    /// page of a single combined PDF through the same `layouts` combining `plot` already has,
+    /// instead of a separate file per sheet.
+    #[test]
+    fn publish_multi_sheet_combines_every_sheet_into_one_plot_call() {
+        our_hooks();
+        let mut s = session();
+        if io().and_then(|h| h.plot).is_none() {
+            return;
+        }
+        let r = s.execute("publish", &json!({ "multiSheet": true })).unwrap();
+        // One combined plot, not one per sheet: the fake plotter encodes `layouts` into the bytes.
+        assert_eq!(r["sheets"], json!(["Model", "Layout1", "Layout2"]));
+        let text = String::from_utf8(base64_decode(r["data"].as_str().unwrap()).unwrap()).unwrap();
+        assert!(text.contains(r#""layouts":["Model","Layout1","Layout2"]"#), "{text}");
+        assert!(r["message"].as_str().unwrap().contains("as one file"), "{}", r["message"]);
+
+        // With a path, one file is written (not `NAME-<sheet>.pdf` per sheet).
+        let path = temp("combined.pdf");
+        let r = s.execute("publish", &json!({ "path": path.to_string_lossy(), "multiSheet": true, "layouts": ["layout2", "MODEL"] })).unwrap();
+        assert_eq!(r["path"].as_str(), Some(path.to_string_lossy().as_ref()));
+        assert_eq!(r["sheets"], json!(["Layout2", "Model"]));
+        let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+        assert!(text.contains(r#""layouts":["Layout2","Model"]"#), "{text}");
+        let _ = std::fs::remove_file(&path);
+
+        // The per-sheet (default) behaviour is unchanged when `multiSheet` is left out or false.
+        let r = s.execute("publish", &json!({ "multiSheet": false })).unwrap();
+        assert!(r["sheets"].as_array().unwrap().iter().all(|s| s["layout"].is_string()), "still per-sheet objects: {r}");
     }
 
     #[test]
