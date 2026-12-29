@@ -1,6 +1,30 @@
 # Where CADCraft falls short of AutoCAD
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** moderate (round 3 of
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-29 · **Change:** moderate (round 4 of
+> the alpha-gate rotation, 3 real fixes + 2 independent "found nothing broken" confirmations:
+> **F3** — AutoCAD's Visibility States ribbon control (seeing the canvas as each state would look
+> while still authoring) had no CADCraft equivalent; new `bparameter.visibility.preview` (session-
+> only, via the existing `hidden_objects`/ISOLATEOBJECTS mechanism, never persisted) plus a real
+> Preview-state combo box in the Block Authoring Palette. **FF1** — a 14th rehandling site found by
+> the same method round 3 used (reading actual duplication code paths): REFSET sweeping an
+> ordinary drawing object into a block reference's working set, then REFCLOSE Save moving it
+> permanently into the block definition under a brand-new handle, carried the object's native DWG
+> payload forward unchanged — the identical silent-corruption shape as round 3's 12 sites, just one
+> `detach_duplicated_native_dwg()` call short. **F14** — the real, structural gap behind 3 rounds
+> of narrower fixes: model space had no page setup of its own at all (`Drawing` had no
+> `model_page`) — the DXF reader actively discarded the `Model` LAYOUT object's own
+> `AcDbPlotSettings` on read, PAGESETUP outright errored on it, and the Plot dialog's "Apply to
+> Layout" button was hard-disabled for Model. Added `Drawing::model_page`, wired through DXF read/
+> write, PAGESETUP (now accepts `layout: "Model"` or the current Model tab, with model-appropriate
+> `plotArea` options including View), `pdf::page_for`, and the Plot dialog's now-working "Apply to
+> Model" button. **Precision input** — a second, independent, different-method pass (live chained
+> command sequences with exact-geometry assertions: Dynamic Input boxes through nested FROM+OSNAP-
+> override, OFFSET-then-Fence-TRIM) found no engine defects, only 2 bugs in the test author's own
+> setup (fixed) — strengthens confidence the row is solid rather than closing it. All 3 real fixes
+> landed in disjoint files, zero merge conflicts, re-verified on the merged tree (`cargo fmt
+> --check`/`clippy -D warnings` clean across `cadcraft-doc`/`-engine`/`-ui-egui`/`-dwg`/`-io`; full
+> `cargo test` across all 5 crates, 0 failures). See `plan/STATUS.md`'s 2026-12-29e entry for full
+> detail; previous change: moderate (round 3 of
 > the alpha-gate rotation, 3 real fixes + 1 honest exhaustion disclosure: **F3** — closed a real
 > documented-but-unimplemented gap: `ActionKind::Array`'s own doc comment names "the connected
 > Point or XY parameter", but only the XY pairing (`author_xy_array`) was ever implemented —
