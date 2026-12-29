@@ -548,6 +548,79 @@ mod tests {
         assert!(close(end, Vec2::new(0.0, 40.0)), "{end:?}");
     }
 
+    /// A genuinely new combination: typing `FROM` then an object-snap override (`END`) at the
+    /// command line, then finishing BOTH of those sub-prompts' points through the Dynamic Input
+    /// value boxes (not the command line) — the box's own `Frame` is rebuilt from whatever
+    /// overlay prompt `FROM`/`END` are currently showing ([`crate::cmdline::dyn_frame`]), so a
+    /// box-typed point must resolve through the *same* point-modifier stack a command-line-typed
+    /// point would: the loosely-typed base snaps exactly onto the line's endpoint (not the typed
+    /// digits), and the offset box, shown in polar format because the resolved endpoint becomes
+    /// the prompt's base, lands exactly `base + (distance, angle)` away — proving the box's own
+    /// polar/relative math and the engine's FROM+END modifier stack compose correctly when
+    /// neither one alone is being exercised.
+    #[test]
+    fn dynamic_input_box_resolves_through_nested_from_and_snap_override() {
+        let mut app = crate::CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, Vec::new());
+        // A reference line whose far endpoint is (20, 0).
+        app.cmdline("line 0,0 20,0");
+        app.cmdline("");
+        assert!(app.session.running.is_none());
+        let before = app.session.doc().unwrap().model.len();
+
+        app.cmdline("line");
+        app.cmdline("from"); // "Base point:" — no base yet, box defaults to Cartesian
+        app.cmdline("end"); // nests an Endpoint override on top of FROM: "Endpoint of:"
+        let hover = vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))]; // nowhere near (20,0)
+        run_frame(&mut app, &ctx, hover);
+
+        // Type a point close to, but not exactly on, the endpoint (well inside the default
+        // 0.125-unit aperture): the box sends it through the command line exactly like typed
+        // text, so the engine's END override still snaps it.
+        run_frame(&mut app, &ctx, vec![text("1"), text("9"), text(".9"), text("8"), text(","), text("0"), text(".0"), text("2")]);
+        assert_eq!(app.cmd.buffer, "19.98,0.02");
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        assert!(app.session.running.is_some(), "LINE is still asking for its first point's offset");
+        assert_eq!(app.session.point_mods.len(), 1, "END resolved and only FROM's own frame remains pending");
+        assert_eq!(
+            app.session.point_mods.first(),
+            Some(&cadcraft_engine::pointmod::Frame::From { base: Some(Vec2::new(20.0, 0.0)) }),
+            "{:?}",
+            app.session.point_mods
+        );
+
+        // FROM's offset prompt now has a base (the snapped endpoint), so the box defaults to
+        // polar: distance 5, angle 90 degrees locked through Tab exactly as a cursor-free typed
+        // entry would.
+        run_frame(&mut app, &ctx, vec![text("5")]);
+        assert_eq!(app.cmd.buffer, "5");
+        run_frame(&mut app, &ctx, key(egui::Key::Tab));
+        assert_eq!(app.cmd.buffer, "5<", "the offset box, with a base, defaults to polar");
+        run_frame(&mut app, &ctx, vec![text("9"), text("0")]);
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        assert!(app.session.point_mods.is_empty(), "both nested frames resolved");
+        assert!(app.session.running.is_some(), "LINE is still running, asking for the next point");
+
+        // A second point, so LINE actually has a segment to commit, then end it.
+        app.cmdline("0,0");
+        run_frame(&mut app, &ctx, Vec::new());
+        run_frame(&mut app, &ctx, key(egui::Key::Enter));
+        assert!(app.session.running.is_none());
+
+        let model = app.session.doc().unwrap();
+        assert_eq!(model.model.len(), before + 1, "exactly one new Line entity");
+        let seg = model.model.iter().last().and_then(|e| match &e.kind {
+            cadcraft_engine::doc::EntityKind::Line(l) => Some((Vec2::new(l.a.x, l.a.y), Vec2::new(l.b.x, l.b.y))),
+            _ => None,
+        });
+        let (start, end) = seg.expect("the line was placed");
+        // FROM's base snapped exactly to the reference line's endpoint (20,0), not the loosely
+        // typed (19.98, 0.02); the offset then lands exactly 5 units at 90 degrees from it.
+        assert!(close(Some(start), Vec2::new(20.0, 5.0)), "{start:?}");
+        assert!(close(Some(end), Vec2::ZERO), "{end:?}");
+    }
+
     /// Escape while a value is typed into the box cancels the whole running command.
     #[test]
     fn escape_while_editing_the_box_cancels_the_whole_command() {
