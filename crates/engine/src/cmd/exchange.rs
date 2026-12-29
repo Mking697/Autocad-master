@@ -310,9 +310,13 @@ fn run_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut page = match space.layout() {
         Some(n) => d.layout(n).map(|l| l.page.clone()).unwrap_or_default(),
         None => {
-            // Model space plots on A4 (metric) or ANSI A, like the PDF plotter.
-            let mut page = PageSetup::default();
-            if paper::paper_unit_mm(d) == 1.0
+            // Model space's own page setup (`d.model_page`, PAGESETUP `layout: "Model"`), same as
+            // the real plotter (`cadcraft_io::pdf::page_for`): a never-configured model space
+            // still plots on A4 (metric) or ANSI A (the historical default), but a page setup the
+            // user actually chose (device, paper, plot style table, ...) carries into the preview.
+            let mut page = d.model_page.clone();
+            if page.paper == PageSetup::default().paper
+                && paper::paper_unit_mm(d) == 1.0
                 && let Some(a4) = paper::paper_size("A4")
             {
                 page.paper = a4.name.into();
@@ -334,6 +338,12 @@ fn run_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let sheet = Sheet::from_page(&page, paper::page_unit_mm(d, &page));
     let lineweights = p.get("lineweights").and_then(Value::as_bool).unwrap_or(if space.is_paper() { page.lineweights } else { true });
     let transparency = super::plotters::plot_transparency(s, p).unwrap_or(page.plot_transparency);
+    // A real plot always applies its page setup's plot style table ("Display plot styles" only
+    // gates the on-screen/layout-tab view, see `cadcraft_render::Options::plot_style_table`'s own
+    // doc comment); `build_plot` draws none unless the caller resolves and passes one in, exactly
+    // like the real PDF/PNG/SVG plotter does (`cadcraft_io::pdf::sheet`) — Preview had never done
+    // this, so it always ignored plot styles, in both Model and a layout.
+    let plot_style_table = cadcraft_doc::plot_style_table(d, &page.plot_style_table).map(Arc::new);
     let fit = p.get("fit").and_then(Value::as_bool).unwrap_or(matches!(space, Space::Model));
     let scale = p.get("scale").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
     let width = p.get("width").and_then(Value::as_u64).unwrap_or(PREVIEW_PX).clamp(16, MAX_PREVIEW_PX);
@@ -350,6 +360,7 @@ fn run_preview(s: &mut Session, p: &Value) -> Result<Value> {
         fill: true,
         lineweights,
         transparency,
+        plot_style_table,
         ..Default::default()
     };
     let list = cadcraft_render::build_plot(d, &space, &ropts);
@@ -758,6 +769,44 @@ mod tests {
         let default = png(&mut s, json!({ "layout": "Layout1", "width": 200 }));
         assert_eq!(png(&mut s, json!({ "layout": "Layout1", "width": 200, "fit": false, "scale": 1 })), default, "scale 1 is the 1:1 default");
         assert_ne!(png(&mut s, json!({ "layout": "Layout1", "width": 200, "fit": false, "scale": 0.5 })), default, "scale 0.5 is not 1:1");
+    }
+
+    /// Plot Preview must draw what a real plot would: before this fix `run_preview` never
+    /// resolved a plot style table at all (`cadcraft_render::Options::plot_style_table` stayed
+    /// `None`, and `build_plot` draws nothing by it when `None`), so colour/lineweight overrides
+    /// from a page setup's CTB/STB table never showed in the Preview dialog, in Model space or a
+    /// layout — unlike the real PDF/PNG/SVG plot, which has always resolved one
+    /// (`cadcraft_io::pdf::sheet`). Model space's own page setup (`d.model_page`, round 4's fix)
+    /// was also never read here: the preview always rebuilt a bare default instead.
+    #[test]
+    fn preview_applies_the_page_setups_plot_style_table() {
+        let mut s = Session::new();
+        s.execute("color", &json!({ "color": "red" })).unwrap();
+        s.cmdline("line 0,0 100,0").unwrap();
+        s.cmdline("").unwrap();
+
+        let is_grayscale = |data: &str| {
+            let png = base64_decode(data).unwrap();
+            image::load_from_memory(&png).unwrap().to_rgba8().pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2])
+        };
+
+        // Model space, no page setup table yet: the line previews in its own red.
+        let r = s.execute("preview", &json!({ "layout": "Model", "width": 100 })).unwrap();
+        assert!(!is_grayscale(r["data"].as_str().unwrap()), "no page setup table yet: preview should still show red");
+
+        // Model space's own page setup (PAGESETUP `layout: "Model"`) assigns a monochrome table:
+        // the preview must draw the line black like a real plot would, not its own red.
+        s.execute("pagesetup", &json!({ "layout": "Model", "plotStyleTable": "monochrome.ctb" })).unwrap();
+        let r = s.execute("preview", &json!({ "layout": "Model", "width": 100 })).unwrap();
+        assert!(is_grayscale(r["data"].as_str().unwrap()), "model page setup's monochrome table must reach the preview");
+
+        // A layout's own plot style table reaches its preview the same way.
+        s.execute("pagesetup", &json!({ "layout": "Layout1", "plotStyleTable": "monochrome.ctb" })).unwrap();
+        s.execute("layout.set", &json!({ "name": "Layout1" })).unwrap();
+        s.cmdline("line 0,0 100,0").unwrap();
+        s.cmdline("").unwrap();
+        let r = s.execute("preview", &json!({ "layout": "Layout1", "width": 100 })).unwrap();
+        assert!(is_grayscale(r["data"].as_str().unwrap()), "layout page setup's monochrome table must reach the preview");
     }
 
     #[test]
