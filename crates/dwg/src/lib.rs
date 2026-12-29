@@ -206,7 +206,7 @@ mod native {
     /// instead of the save silently losing them later (#528/FF1).
     fn capture_native(doc: &acadrust::CadDocument) -> (super::NativePayloads, usize) {
         use acadrust::entities::{EntityType, ExtendedEntityData};
-        use acadrust::objects::ObjectType;
+        use acadrust::objects::{ClassObjectData, ObjectType};
         let mut out = super::NativePayloads::new();
         let mut truncated = 0usize;
         for e in doc.entities() {
@@ -250,17 +250,35 @@ mod native {
             }
         }
         for o in doc.objects.values() {
-            if let ObjectType::Unknown { handle, raw_dwg_data: Some(data), raw_dwg_handle_bits, raw_dwg_version: Some(version), .. } = o
-                && let Some(version) = version_code(*version)
-            {
+            let found = match o {
+                ObjectType::Unknown { handle, raw_dwg_data: Some(data), raw_dwg_handle_bits, raw_dwg_version: Some(version), .. } => {
+                    version_code(*version).map(|version| (handle.value(), *raw_dwg_handle_bits, version, data))
+                }
+                // `CSACDOCUMENTOPTIONS` (`ClassObjectData::CsacDocumentOptions`) is the same
+                // kind of case as `LayoutPrintConfig`/`Format` above: a real, class-registered
+                // DWG object `acadrust` models structurally, but whose own DXF writer emits only
+                // `class_version` (a single field) via `write_class_object_header(object, "")`,
+                // leaving the rest of the real payload out — so every DWG→DXF→DWG round trip
+                // through CADCraft's bridge silently empties it, with no note and no error
+                // (#528/FF1). It carries the identical `raw_dwg_data`/`raw_dwg_handle_bits`/
+                // `raw_dwg_version` triple, consulted by `acadrust`'s own DWG object writer for
+                // verbatim passthrough the same way `Unknown`'s is.
+                ObjectType::ClassObject(c) => match &c.data {
+                    ClassObjectData::CsacDocumentOptions(d) => d
+                        .raw_dwg_data
+                        .as_ref()
+                        .zip(d.raw_dwg_version.and_then(version_code))
+                        .map(|(data, version)| (c.handle.value(), d.raw_dwg_handle_bits, version, data)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((handle, handle_bits, version, data)) = found {
                 if out.len() >= super::MAX_NATIVE {
                     truncated += 1;
                     continue;
                 }
-                out.insert(
-                    handle.value(),
-                    super::NativePayload { type_code: 0, handle_bits: *raw_dwg_handle_bits, version: version.to_string(), data: data.clone() },
-                );
+                out.insert(handle, super::NativePayload { type_code: 0, handle_bits, version: version.to_string(), data: data.clone() });
             }
         }
         (out, truncated)
@@ -292,7 +310,7 @@ mod native {
     /// so this never hands it bytes it could misread as another version's record.
     fn apply_native(doc: &mut acadrust::CadDocument, native: &super::NativePayloads) {
         use acadrust::entities::{EntityType, ExtendedEntityData};
-        use acadrust::objects::ObjectType;
+        use acadrust::objects::{ClassObjectData, ObjectType};
         let Some(target) = version_code(doc.version) else { return };
         for e in doc.entities_mut() {
             let handle = e.common().handle.value();
@@ -327,14 +345,31 @@ mod native {
             }
         }
         for o in doc.objects.values_mut() {
-            if let ObjectType::Unknown { handle, raw_dwg_data, raw_dwg_handle_bits, raw_dwg_version, .. } = o
-                && let Some(p) = native.get(&handle.value())
-                && p.version == target
-                && let Some(version) = parse_version(&p.version)
-            {
-                *raw_dwg_data = Some(p.data.clone());
-                *raw_dwg_handle_bits = p.handle_bits;
-                *raw_dwg_version = Some(version);
+            match o {
+                ObjectType::Unknown { handle, raw_dwg_data, raw_dwg_handle_bits, raw_dwg_version, .. } => {
+                    if let Some(p) = native.get(&handle.value())
+                        && p.version == target
+                        && let Some(version) = parse_version(&p.version)
+                    {
+                        *raw_dwg_data = Some(p.data.clone());
+                        *raw_dwg_handle_bits = p.handle_bits;
+                        *raw_dwg_version = Some(version);
+                    }
+                }
+                // See [`capture_native`]'s doc comment: carries the same kind of preservable
+                // raw bytes `Unknown` does, outside its own variant (#528/FF1).
+                ObjectType::ClassObject(c) => {
+                    if let ClassObjectData::CsacDocumentOptions(d) = &mut c.data
+                        && let Some(p) = native.get(&c.handle.value())
+                        && p.version == target
+                        && let Some(version) = parse_version(&p.version)
+                    {
+                        d.raw_dwg_data = Some(p.data.clone());
+                        d.raw_dwg_handle_bits = p.handle_bits;
+                        d.raw_dwg_version = Some(version);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -357,7 +392,7 @@ mod native {
     /// (#528/FF1). Each entry is that payload's own DWG version code (e.g. `"AC1018"`).
     fn version_locked_native(doc: &acadrust::CadDocument, native: &super::NativePayloads) -> Vec<String> {
         use acadrust::entities::{EntityType, ExtendedEntityData};
-        use acadrust::objects::ObjectType;
+        use acadrust::objects::{ClassObjectData, ObjectType};
         let mut out = Vec::new();
         for e in doc.entities() {
             let raw_is_none = match e {
@@ -374,9 +409,15 @@ mod native {
             }
         }
         for o in doc.objects.values() {
-            if let ObjectType::Unknown { handle, raw_dwg_data: None, .. } = o
-                && let Some(p) = native.get(&handle.value())
-            {
+            let (handle, raw_is_none) = match o {
+                ObjectType::Unknown { handle, raw_dwg_data: None, .. } => (handle.value(), true),
+                ObjectType::ClassObject(c) => match &c.data {
+                    ClassObjectData::CsacDocumentOptions(d) => (c.handle.value(), d.raw_dwg_data.is_none()),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if raw_is_none && let Some(p) = native.get(&handle) {
                 out.push(p.version.clone());
             }
         }
@@ -905,6 +946,7 @@ mod native {
     mod tests {
         use super::*;
         use acadrust::entities::{EntityCommon, EntityType, ExtendedEntity, ExtendedEntityData, FormatData, LayoutPrintConfigData, UnknownEntity};
+        use acadrust::objects::{ClassObject, ClassObjectData, CsacDocumentOptions};
 
         /// #528/FF1 limitation 2: a document with more unmodelled records carrying preservable
         /// raw bytes than [`super::super::MAX_NATIVE`] has the excess silently dropped instead of
@@ -1208,6 +1250,125 @@ mod native {
             let (native, truncated) = capture_native(&doc);
             assert_eq!(native.len(), super::super::MAX_NATIVE, "the shared cap must still hold");
             assert_eq!(truncated, 1, "the LayoutPrintConfig past the cap must be counted, not silently dropped");
+        }
+
+        /// A `CsacDocumentOptions` object with `raw_dwg_data` set.
+        fn csac_object(handle: u64, raw_dwg_data: Option<Vec<u8>>, raw_dwg_version: Option<acadrust::DxfVersion>) -> ClassObject {
+            let mut object = ClassObject::new(ClassObjectData::CsacDocumentOptions(CsacDocumentOptions {
+                class_version: 1,
+                raw_dwg_data,
+                raw_dwg_handle_bits: 7,
+                raw_dwg_version,
+            }));
+            object.handle = acadrust::Handle::new(handle);
+            object
+        }
+
+        /// #528/FF1 remainder: `CSACDOCUMENTOPTIONS` (`ObjectType::ClassObject(ClassObjectData::
+        /// CsacDocumentOptions)`) is the same kind of still-unmodelled case `LayoutPrintConfig`/
+        /// `Format` were before this fix — `acadrust` models it as a real class-registered object,
+        /// but its own DXF writer emits only its fixed-field header with no class name and no
+        /// fields at all (`write_class_object_header(object, "")`), so every DWG→DXF→DWG round
+        /// trip through CADCraft's bridge silently emptied its real content, same as the other
+        /// two. [`capture_native`] must capture it the same way.
+        #[test]
+        fn class_object_csac_document_options_native_bytes_are_captured_not_dropped() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032;
+            let object = csac_object(40, Some(vec![0xAB, 0xCD, 0xEF]), Some(doc.version));
+            doc.objects.insert(object.handle, acadrust::objects::ObjectType::ClassObject(object));
+            // A CsacDocumentOptions with no raw bytes at all must not be captured.
+            let empty = csac_object(41, None, None);
+            doc.objects.insert(empty.handle, acadrust::objects::ObjectType::ClassObject(empty));
+
+            let (native, truncated) = capture_native(&doc);
+            assert_eq!(truncated, 0);
+            assert_eq!(native.len(), 1, "exactly the one CsacDocumentOptions with real bytes: {native:?}");
+            assert_eq!(native.get(&40).map(|p| p.data.clone()), Some(vec![0xAB, 0xCD, 0xEF]));
+        }
+
+        /// Byte round-trip proof for `CsacDocumentOptions`, mirroring
+        /// `extended_entity_native_bytes_round_trip_through_apply`: bytes [`capture_native`]
+        /// captured from a "source" document reattach, unchanged, onto a "target" document
+        /// whose matching object has lost them (standing in for the DXF text bridge) — proving
+        /// the previously-lost content now survives a save/reopen cycle (#528/FF1).
+        #[test]
+        fn class_object_csac_document_options_native_bytes_round_trip_through_apply() {
+            let mut source = acadrust::CadDocument::new();
+            source.version = acadrust::DxfVersion::AC1032;
+            let object = csac_object(40, Some(vec![0xAB, 0xCD, 0xEF]), Some(source.version));
+            source.objects.insert(object.handle, acadrust::objects::ObjectType::ClassObject(object));
+            let (native, truncated) = capture_native(&source);
+            assert_eq!(truncated, 0);
+
+            // Same handle, same version, but the raw bytes are gone — exactly what the DXF
+            // text bridge leaves behind (nothing at all) after a round trip.
+            let mut target = acadrust::CadDocument::new();
+            target.version = acadrust::DxfVersion::AC1032;
+            let emptied = csac_object(40, None, None);
+            target.objects.insert(emptied.handle, acadrust::objects::ObjectType::ClassObject(emptied));
+
+            apply_native(&mut target, &native);
+            assert!(version_locked_native(&target, &native).is_empty(), "must now be attached, not locked out");
+
+            let mut found = false;
+            for o in target.objects.values() {
+                if let acadrust::objects::ObjectType::ClassObject(c) = o
+                    && let ClassObjectData::CsacDocumentOptions(d) = &c.data
+                {
+                    assert_eq!(d.raw_dwg_data, Some(vec![0xAB, 0xCD, 0xEF]), "CsacDocumentOptions bytes must round-trip exactly");
+                    found = true;
+                }
+            }
+            assert!(found, "the object must have been visited and checked");
+        }
+
+        /// The same version-lock diagnostic `LayoutPrintConfig`/`Format`/`Unknown` already get
+        /// must also cover `CsacDocumentOptions`: a payload captured at one DWG version and
+        /// saved at another is correctly left unattached by [`apply_native`], and the caller
+        /// must be told, not left to find an empty `CSACDOCUMENTOPTIONS` with no idea why
+        /// (#528/FF1).
+        #[test]
+        fn class_object_csac_document_options_version_mismatch_is_locked_not_silently_lost() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032; // the save target
+            let object = csac_object(50, None, None);
+            doc.objects.insert(object.handle, acadrust::objects::ObjectType::ClassObject(object));
+            let mut native = super::super::NativePayloads::new();
+            // Captured at AC1024 (2010), not the AC1032 (2018) target.
+            native.insert(50, super::super::NativePayload { type_code: 0, handle_bits: 0, version: "AC1024".into(), data: vec![1, 2] });
+
+            apply_native(&mut doc, &native);
+            let locked = version_locked_native(&doc, &native);
+            assert_eq!(locked, vec!["AC1024".to_string()], "the mismatched record must be reported, not silently empty: {locked:?}");
+
+            let err = version_locked_native_error(&locked, "AC1032");
+            assert!(err.starts_with("DWG:"), "{err}");
+            assert!(err.contains("2010") && err.contains("2018"), "{err}");
+        }
+
+        /// Corrupted/hostile native payloads for `CsacDocumentOptions` must never panic
+        /// [`capture_native`], [`apply_native`] or [`version_locked_native`] — only ever a clean
+        /// (no-op) result, the same guarantee `Unknown`/`LayoutPrintConfig`/`Format` already
+        /// have (#528/FF1).
+        #[test]
+        fn class_object_csac_document_options_hostile_native_payload_does_not_panic() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032;
+            let hostile = csac_object(60, Some(vec![0xFF; 3]), Some(doc.version));
+            doc.objects.insert(hostile.handle, acadrust::objects::ObjectType::ClassObject(hostile));
+            let (native, _truncated) = capture_native(&doc);
+
+            let mut target = acadrust::CadDocument::new();
+            target.version = acadrust::DxfVersion::AC1032;
+            let emptied = csac_object(60, None, None);
+            target.objects.insert(emptied.handle, acadrust::objects::ObjectType::ClassObject(emptied));
+            // A stray entry for a handle the document doesn't have at all, and an empty payload.
+            let mut native = native;
+            native.insert(0xDEAD_BEEF, super::super::NativePayload { type_code: -1, handle_bits: i64::MIN, version: String::new(), data: vec![] });
+
+            apply_native(&mut target, &native);
+            let _ = version_locked_native(&target, &native);
         }
     }
 }
