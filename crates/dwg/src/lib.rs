@@ -202,15 +202,28 @@ mod native {
     /// bridge otherwise has no way to carry further. Capped at [`super::MAX_NATIVE`]
     /// records: a hostile file with unbounded unknown records keeps this bounded rather than an
     /// unlimited memory copy of the whole file's payloads. The second value is how many more
-    /// otherwise-eligible records were left out past that cap, so the caller can tell the user
-    /// instead of the save silently losing them later (#528/FF1).
+    /// otherwise-eligible records were left out — either past that cap, or (see below) because
+    /// two eligible records shared the same handle — so the caller can tell the user instead of
+    /// the save silently losing them, or silently mixing them up, later (#528/FF1).
+    ///
+    /// `doc.entities()` and `doc.objects` are two separate collections, but DWG handles are a
+    /// single namespace across both: a well-formed file never reuses one, but a hostile or
+    /// corrupted file can (`acadrust` itself defends against this on its own read path, see
+    /// `document.rs`'s object/table handle-collision resolution). [`super::NativePayloads`] is
+    /// one flat map keyed only by that numeric handle, with no room to record which record a
+    /// payload came from — so if two eligible records collided, keying by handle alone would
+    /// silently let one clobber the other's entry, and [`apply_native`] would then reattach
+    /// *that* payload's bytes (and `type_code`) to *both* records by that same handle: not a
+    /// loss but active corruption, one record's raw DWG bytes written back under the other's
+    /// identity. Every eligible record is gathered first and handles counted before anything is
+    /// inserted, so a collision drops every colliding record's payload (counted in `truncated`,
+    /// same as the cap) instead of mixing their bytes.
     fn capture_native(doc: &acadrust::CadDocument) -> (super::NativePayloads, usize) {
         use acadrust::entities::{EntityType, ExtendedEntityData};
         use acadrust::objects::{ClassObjectData, ObjectType};
-        let mut out = super::NativePayloads::new();
-        let mut truncated = 0usize;
+        let mut found: Vec<(u64, super::NativePayload)> = Vec::new();
         for e in doc.entities() {
-            let found = match e {
+            let hit = match e {
                 EntityType::Unknown(u) => u
                     .raw_dwg_data
                     .as_ref()
@@ -238,19 +251,15 @@ mod native {
                 },
                 _ => None,
             };
-            if let Some((type_code, handle_bits, version, data)) = found {
-                if out.len() >= super::MAX_NATIVE {
-                    truncated += 1;
-                    continue;
-                }
-                out.insert(
+            if let Some((type_code, handle_bits, version, data)) = hit {
+                found.push((
                     e.common().handle.value(),
                     super::NativePayload { type_code, handle_bits, version: version.to_string(), data: data.clone() },
-                );
+                ));
             }
         }
         for o in doc.objects.values() {
-            let found = match o {
+            let hit = match o {
                 ObjectType::Unknown { handle, raw_dwg_data: Some(data), raw_dwg_handle_bits, raw_dwg_version: Some(version), .. } => {
                     version_code(*version).map(|version| (handle.value(), *raw_dwg_handle_bits, version, data))
                 }
@@ -273,13 +282,29 @@ mod native {
                 },
                 _ => None,
             };
-            if let Some((handle, handle_bits, version, data)) = found {
-                if out.len() >= super::MAX_NATIVE {
-                    truncated += 1;
-                    continue;
-                }
-                out.insert(handle, super::NativePayload { type_code: 0, handle_bits, version: version.to_string(), data: data.clone() });
+            if let Some((handle, handle_bits, version, data)) = hit {
+                found.push((handle, super::NativePayload { type_code: 0, handle_bits, version: version.to_string(), data: data.clone() }));
             }
+        }
+        let mut counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for (handle, _) in &found {
+            *counts.entry(*handle).or_insert(0) += 1;
+        }
+        let mut out = super::NativePayloads::new();
+        let mut truncated = 0usize;
+        for (handle, payload) in found {
+            // More than one eligible record shares this handle (hostile/corrupted input): drop
+            // every one of them rather than let the last write silently win and get reattached
+            // under another record's identity.
+            if counts.get(&handle).copied().unwrap_or(0) > 1 {
+                truncated += 1;
+                continue;
+            }
+            if out.len() >= super::MAX_NATIVE {
+                truncated += 1;
+                continue;
+            }
+            out.insert(handle, payload);
         }
         (out, truncated)
     }
@@ -1071,6 +1096,104 @@ mod native {
             assert_eq!(locked, vec!["not a version".to_string()], "only the real, unmatched handle is reported");
             let err = version_locked_native_error(&locked, "AC1032");
             assert!(err.contains("not a version"), "{err}");
+        }
+
+        /// #528/FF1 remainder: `doc.entities()` and `doc.objects` are two separate collections,
+        /// but DWG handles are one namespace across both — a well-formed file never reuses one,
+        /// but a hostile or corrupted file can. Before this fix, [`capture_native`] keyed its one
+        /// flat map purely by that numeric handle: an `Unknown` entity and a `CsacDocumentOptions`
+        /// object colliding on the same handle would have the second silently clobber the
+        /// first's map entry, and [`apply_native`] would then reattach *that* payload's bytes
+        /// under *both* records' identity on the next save — not a loss but active corruption.
+        /// Every colliding record's payload must now be dropped instead (and counted, same as
+        /// the [`super::MAX_NATIVE`] cap), never mixed.
+        #[test]
+        fn capture_native_drops_colliding_handles_instead_of_mixing_record_types() {
+            let mut doc = acadrust::CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1032;
+
+            // An `Unknown` entity and a `CsacDocumentOptions` object sharing the same handle:
+            // only possible in a hostile/corrupted file, but never a panic and never a mix-up.
+            let mut u = UnknownEntity::new("ACAD_PROXY_ENTITY");
+            u.common.handle = acadrust::Handle::new(5);
+            u.dwg_type_code = 500;
+            u.dwg_handle_bits = 7;
+            u.raw_dwg_data = Some(vec![0xAA, 0xBB]);
+            u.dwg_source_version = Some(doc.version);
+            doc.add_entity(EntityType::Unknown(u)).expect("add_entity");
+
+            let mut c = ClassObject::new(ClassObjectData::CsacDocumentOptions(CsacDocumentOptions {
+                raw_dwg_data: Some(vec![0xCC, 0xDD, 0xEE]),
+                raw_dwg_handle_bits: 3,
+                raw_dwg_version: Some(doc.version),
+                ..CsacDocumentOptions::default()
+            }));
+            c.handle = acadrust::Handle::new(5);
+            doc.objects.insert(c.handle, acadrust::objects::ObjectType::ClassObject(c));
+
+            // An unrelated, non-colliding record at a different handle must be unaffected.
+            let mut other = UnknownEntity::new("ACAD_PROXY_ENTITY");
+            other.common.handle = acadrust::Handle::new(6);
+            other.dwg_type_code = 500;
+            other.raw_dwg_data = Some(vec![1, 2, 3]);
+            other.dwg_source_version = Some(doc.version);
+            doc.add_entity(EntityType::Unknown(other)).expect("add_entity");
+
+            let (native, truncated) = capture_native(&doc);
+            assert!(!native.contains_key(&5), "a colliding handle must capture neither record's bytes: {native:?}");
+            assert_eq!(native.get(&6).map(|p| p.data.clone()), Some(vec![1, 2, 3]), "the non-colliding record must still be captured");
+            assert_eq!(truncated, 2, "both colliding records are counted as left out, not silently merged: {truncated}");
+        }
+
+        /// The same collision as
+        /// [`capture_native_drops_colliding_handles_instead_of_mixing_record_types`], carried
+        /// through [`apply_native`] on a fresh document: because [`capture_native`] now drops
+        /// both colliding payloads up front, [`apply_native`] has nothing to (mis)attach for that
+        /// handle, so neither record on the target ends up with the other's raw DWG bytes.
+        #[test]
+        fn capture_native_collision_never_misattaches_through_apply_native() {
+            let mut source = acadrust::CadDocument::new();
+            source.version = acadrust::DxfVersion::AC1032;
+            let mut u = UnknownEntity::new("ACAD_PROXY_ENTITY");
+            u.common.handle = acadrust::Handle::new(5);
+            u.dwg_type_code = 500;
+            u.raw_dwg_data = Some(vec![0xAA, 0xBB]);
+            u.dwg_source_version = Some(source.version);
+            source.add_entity(EntityType::Unknown(u)).expect("add_entity");
+            let mut c = ClassObject::new(ClassObjectData::CsacDocumentOptions(CsacDocumentOptions {
+                raw_dwg_data: Some(vec![0xCC, 0xDD, 0xEE]),
+                raw_dwg_version: Some(source.version),
+                ..CsacDocumentOptions::default()
+            }));
+            c.handle = acadrust::Handle::new(5);
+            source.objects.insert(c.handle, acadrust::objects::ObjectType::ClassObject(c));
+            let (native, truncated) = capture_native(&source);
+            assert_eq!(truncated, 2);
+
+            // A fresh target document with the same two colliding records, but no raw bytes of
+            // its own (standing in for the DXF text bridge, which can't carry binary data at all).
+            let mut target = acadrust::CadDocument::new();
+            target.version = acadrust::DxfVersion::AC1032;
+            let mut u2 = UnknownEntity::new("ACAD_PROXY_ENTITY");
+            u2.common.handle = acadrust::Handle::new(5);
+            target.add_entity(EntityType::Unknown(u2)).expect("add_entity");
+            let mut c2 = ClassObject::new(ClassObjectData::CsacDocumentOptions(CsacDocumentOptions::default()));
+            c2.handle = acadrust::Handle::new(5);
+            target.objects.insert(c2.handle, acadrust::objects::ObjectType::ClassObject(c2));
+
+            apply_native(&mut target, &native);
+            for e in target.entities() {
+                if let EntityType::Unknown(u) = e {
+                    assert!(u.raw_dwg_data.is_none(), "the entity must not receive the object's bytes under its own identity");
+                }
+            }
+            for o in target.objects.values() {
+                if let acadrust::objects::ObjectType::ClassObject(c) = o
+                    && let ClassObjectData::CsacDocumentOptions(d) = &c.data
+                {
+                    assert!(d.raw_dwg_data.is_none(), "the object must not receive the entity's bytes under its own identity");
+                }
+            }
         }
 
         /// A minimal `ExtendedEntity` wrapping `data`, with `handle` set so it lands in the
