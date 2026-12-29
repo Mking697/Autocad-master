@@ -539,8 +539,9 @@ pub fn page_for(d: &Drawing, space: &Space, o: &PdfOptions) -> Result<PageSetup>
     let mut page = match space.layout() {
         Some(n) => d.layout(n).map(|l| l.page.clone()).ok_or_else(|| IoError::Format(format!("no layout `{n}`")))?,
         None => {
-            let mut p = PageSetup::default();
-            if paper::paper_unit_mm(d) == 1.0
+            let mut p = d.model_page.clone();
+            if p.paper == PageSetup::default().paper
+                && paper::paper_unit_mm(d) == 1.0
                 && let Some(a4) = paper::paper_size("A4")
             {
                 p.paper = a4.name.into();

@@ -1577,21 +1577,27 @@ fn plot_stamp_params(st: &PlotStampUi, title: &str) -> Option<Value> {
     }))
 }
 
-/// The page setup a plot of `target` starts from: the layout's, or model-space defaults (fitted
-/// extents on A4 in metric drawings, ANSI A otherwise).
+/// The page setup a plot of `target` starts from: the layout's, model space's own saved one
+/// (`d.model_page`; PAGESETUP `layout: "Model"`), with its plot area always re-asserted (the
+/// layout branch likewise re-asserts "layout"), falling back to fitted extents on A4 in metric
+/// drawings (ANSI A otherwise) only the first time, before anything was ever saved for Model.
 fn plot_page(d: &cadcraft_doc::Drawing, target: &str) -> cadcraft_doc::PageSetup {
     if let Some(l) = d.layouts.iter().find(|l| l.name == target) {
         let mut page = l.page.clone();
         page.plot_area = "layout".into();
         return page;
     }
-    let mut page = cadcraft_doc::PageSetup { plot_area: "extents".into(), scale_to_fit: true, ..Default::default() };
-    if cadcraft_render::paper::paper_unit_mm(d) == 1.0
-        && let Some(a4) = cadcraft_render::paper_size("A4")
-    {
-        page.paper = a4.name.into();
-        page.width_mm = a4.width_mm;
-        page.height_mm = a4.height_mm;
+    let mut page = d.model_page.clone();
+    if page == cadcraft_doc::PageSetup::default() {
+        page.plot_area = "extents".into();
+        page.scale_to_fit = true;
+        if cadcraft_render::paper::paper_unit_mm(d) == 1.0
+            && let Some(a4) = cadcraft_render::paper_size("A4")
+        {
+            page.paper = a4.name.into();
+            page.width_mm = a4.width_mm;
+            page.height_mm = a4.height_mm;
+        }
     }
     page
 }
@@ -1829,7 +1835,8 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         });
         ui.separator();
         ui.horizontal(|ui| {
-            if !model && ui.button("Apply to Layout").on_hover_text("Save these settings in the layout's page setup").clicked() {
+            let apply_label = if model { "Apply to Model" } else { "Apply to Layout" };
+            if ui.button(apply_label).on_hover_text("Save these settings in this tab's own page setup").clicked() {
                 let page = &st.page;
                 let mut fields = json!({
                     "layout": st.target,
@@ -1840,6 +1847,9 @@ fn plot(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                     "displayPlotStyles": page.show_plot_styles,
                 });
                 if let Some(obj) = fields.as_object_mut() {
+                    if style_label(page) != "None" {
+                        obj.insert("plotStyleTable".into(), json!(page.plot_style_table));
+                    }
                     // A custom (device-less) size isn't a known paper name PAGESETUP can look
                     // up; send the width/height it actually took instead (`run_pagesetup`).
                     if cadcraft_render::paper_size(&page.paper).is_some() {
@@ -2334,6 +2344,36 @@ mod plot_dialog_tests {
             offset_mm: [0.0, 0.0],
             stamp: PlotStampUi::default(),
         }
+    }
+
+    #[test]
+    fn model_plot_style_table_persists_through_pagesetup_and_reopens_with_it() {
+        // F14: model-space plots had no page setup to persist a plot style table in at all
+        // (`Drawing` had no `model_page`); PAGESETUP errored on model space and the Plot
+        // dialog's "Apply to Layout" button was disabled for it. Prove the whole loop: picking
+        // a table for Model in the dialog, saving it through `pagesetup`, and reopening the
+        // dialog for Model later sees that same table, the way a layout always has.
+        let mut st = state("Model");
+        apply_page_change(&mut st.page, "plotStyleTable", &json!("monochrome.ctb"));
+        assert_eq!(st.page.plot_style_table, "monochrome.ctb");
+
+        let mut s = Session::new();
+        // No `layout` while the session's own current tab is Model (the default) reaches the
+        // same page setup PAGESETUP uses for a named layout.
+        let r = s.execute("pagesetup", &json!({ "plotStyleTable": "monochrome.ctb", "lineweights": false })).unwrap();
+        assert_eq!(r["layout"], "Model");
+        assert_eq!(s.doc().unwrap().model_page.plot_style_table, "monochrome.ctb");
+        assert!(!s.doc().unwrap().model_page.lineweights);
+
+        // Reopening the Plot dialog for Model (as `plot_page` does on every open) now starts
+        // from that saved table instead of a fresh, table-less default.
+        let reopened = plot_page(s.doc().unwrap(), "Model");
+        assert_eq!(reopened.plot_style_table, "monochrome.ctb");
+        assert!(!reopened.lineweights);
+
+        // Explicit `layout: "Model"` (any case) reaches the identical page setup.
+        s.execute("pagesetup", &json!({ "layout": "MODEL", "plotStyleTable": "grayscale.ctb" })).unwrap();
+        assert_eq!(plot_page(s.doc().unwrap(), "Model").plot_style_table, "grayscale.ctb");
     }
 
     #[test]
