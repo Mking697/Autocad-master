@@ -298,3 +298,80 @@ fn visibility_states_editor_rejects_an_empty_rename_without_changing_the_saved_s
     retype(&mut h, 0, "");
     assert_eq!(visibility_states(&h), vec![("Visible1".to_string(), vec![handle.clone()]), ("Visible2".to_string(), vec![])]);
 }
+
+/// A saved block's Rotate action base-point connection (`bactiontool {node, baseConnection}`,
+/// engine-only until now — see `cadcraft_doc::dynblock::ActionKind::Rotate`'s own doc comment)
+/// gets a real Actions-tab combo box once the block is reopened: default "Fixed", pick a
+/// parameter to make the pivot dependent on it, pick "Fixed" again to clear it. No new engine
+/// code: this proves the already-existing `bactiontool` edit path through a real UI control
+/// rather than hand-typed JSON, and that the change survives a BSAVE/BCLOSE/DXF round trip.
+#[test]
+fn saved_rotate_action_base_connection_combo_edits_reopened_graph_and_survives_a_round_trip() {
+    let mut h = harness();
+    h.state_mut().run("bparameter.rotation", json!({"base": [0.0, 0.0], "end": [5.0, 0.0]})).unwrap();
+    let line = h.state_mut().run("line", json!({"points": [[0.0, 0.0], [5.0, 0.0]]})).unwrap();
+    let handle = line["handles"][0].as_str().unwrap().to_string();
+    h.state_mut().run("bactiontool", json!({"type": "rotate", "handles": [handle]})).unwrap();
+    h.state_mut().run("bsave", json!({})).unwrap();
+    h.state_mut().run("bclose", json!({"save": true})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("bedit", json!({"name": "PaletteBlock"})).unwrap();
+    h.run_steps(5);
+    h.get_by_label("Actions").click();
+    h.run_steps(3);
+
+    let (rotation_node, rotation_element) = {
+        let state = h.state().session.state().unwrap();
+        let graph = cadcraft_doc::dynblock::dynamic_block(&state.doc, "PaletteBlock").unwrap();
+        let p = graph.parameters.iter().find(|p| matches!(p.kind, cadcraft_doc::dynblock::ParameterKind::Rotation { .. })).unwrap();
+        (p.node, p.element.clone())
+    };
+    let pivot_label = format!("{rotation_element} (node {rotation_node})");
+
+    let combo = h.get_by_role(Role::ComboBox);
+    assert_eq!(combo.accesskit_node().value().as_deref(), Some("Fixed"), "no connection authored yet");
+    combo.click();
+    h.run_steps(2);
+    h.get_by_label(pivot_label.as_str()).click();
+    h.run_steps(3);
+
+    {
+        let state = h.state().session.state().unwrap();
+        let graph = cadcraft_doc::dynblock::dynamic_block(&state.doc, "PaletteBlock").unwrap();
+        let rotate = graph.actions.iter().find(|a| matches!(a.kind, cadcraft_doc::dynblock::ActionKind::Rotate { .. })).unwrap();
+        assert!(
+            matches!(rotate.kind, cadcraft_doc::dynblock::ActionKind::Rotate { base_connection, .. } if base_connection == Some(rotation_node)),
+            "the combo's own selection committed a real baseConnection edit, got {:?}",
+            rotate.kind
+        );
+    }
+    assert_eq!(h.get_by_role(Role::ComboBox).accesskit_node().value().as_deref(), Some(pivot_label.as_str()));
+
+    // Round trip through a real BCLOSE/BEDIT reopen: the edit is a saved document change (it
+    // went through `edited_action_fields`'s own `ForeignObject` write, the same path the saved
+    // Lookup editor above already proves persists across a close), not UI-only state.
+    h.state_mut().run("bclose", json!({"save": true})).unwrap();
+    h.run_steps(3);
+    h.state_mut().run("bedit", json!({"name": "PaletteBlock"})).unwrap();
+    h.run_steps(5);
+    let state = h.state().session.state().unwrap();
+    let graph = cadcraft_doc::dynblock::dynamic_block(&state.doc, "PaletteBlock").unwrap();
+    let rotate = graph.actions.iter().find(|a| matches!(a.kind, cadcraft_doc::dynblock::ActionKind::Rotate { .. })).unwrap();
+    assert!(matches!(rotate.kind, cadcraft_doc::dynblock::ActionKind::Rotate { base_connection, .. } if base_connection == Some(rotation_node)));
+    h.get_by_label("Actions").click();
+    h.run_steps(3);
+
+    // Clearing it back to "Fixed" through the combo removes the connection again.
+    h.get_by_role(Role::ComboBox).click();
+    h.run_steps(2);
+    h.get_by_label("Fixed").click();
+    h.run_steps(3);
+    let state = h.state().session.state().unwrap();
+    let graph = cadcraft_doc::dynblock::dynamic_block(&state.doc, "PaletteBlock").unwrap();
+    let rotate = graph.actions.iter().find(|a| matches!(a.kind, cadcraft_doc::dynblock::ActionKind::Rotate { .. })).unwrap();
+    assert!(
+        matches!(rotate.kind, cadcraft_doc::dynblock::ActionKind::Rotate { base_connection: None, .. }),
+        "selecting Fixed again cleared the connection, got {:?}",
+        rotate.kind
+    );
+}

@@ -298,6 +298,36 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     if pending_lookup.is_none() && saved_lookup.is_none() {
         app.lookup_table = None;
     }
+    // A reopened block's own saved Rotate/Scale actions, each with its optional base-point
+    // connection (a pivot tied to another parameter's own point — `ActionKind::Scale`'s own doc
+    // comment gives the evaluation-time algorithm). Until now this field was JSON-only
+    // (`bactiontool {node, baseConnection}`, already supported by the engine); this is its first
+    // canvas-adjacent UI, a combo box per saved action rather than a draggable grip (a real pivot
+    // grip is a larger, separate addition). Parameter names used as combo labels come from the
+    // same graph read, each paired with its node id to disambiguate same-named parameters.
+    let (saved_pivots, graph_params): (Vec<(i32, String, Option<i32>)>, Vec<(i32, String)>) = if !has_pending && !has_action {
+        let block = if be.current { "*Model_Space" } else { &be.name };
+        app.session
+            .state()
+            .ok()
+            .and_then(|s| dynamic_block(&s.doc, block))
+            .map(|graph| {
+                let pivots = graph
+                    .actions
+                    .iter()
+                    .filter_map(|a| match &a.kind {
+                        ActionKind::Rotate { base_connection, .. } => Some((a.node, a.name.clone(), *base_connection)),
+                        ActionKind::Scale { base_connection, .. } => Some((a.node, a.name.clone(), *base_connection)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let params = graph.parameters.iter().map(|p| (p.node, p.element.clone())).collect::<Vec<_>>();
+                (pivots, params)
+            })
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     ui.add_space(6.0);
     ui.label(RichText::new(name.clone()).color(t.text).strong());
@@ -311,6 +341,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     ui.separator();
     let mut clicked = None;
     let mut run_table_edit: Option<serde_json::Value> = None;
+    let mut pivot_edit: Option<(i32, Option<i32>)> = None;
     match app.ui.authoring_tab {
         Tab::Parameters => {
             ui.label(RichText::new(crate::tl!("Place a parameter on the drawing")).color(t.text_dim));
@@ -365,11 +396,41 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
             } else {
                 ui.label(crate::tl!("Select objects in the drawing when prompted. Linear offers Stretch or Scale."));
             }
+            if !saved_pivots.is_empty() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new(crate::tl!("Base point connection (reopened block)")).color(t.text).strong());
+                for (node, action_name, connection) in &saved_pivots {
+                    ui.horizontal(|ui| {
+                        ui.label(action_name.as_str());
+                        let current_text = connection
+                            .and_then(|n| graph_params.iter().find(|(pn, _)| *pn == n))
+                            .map(|(pn, element)| format!("{element} (node {pn})"))
+                            .unwrap_or_else(|| crate::tl!("Fixed").to_string());
+                        egui::ComboBox::from_id_salt(("pivot-connection", *node)).selected_text(current_text).show_ui(ui, |ui| {
+                            if ui.selectable_label(connection.is_none(), crate::tl!("Fixed")).clicked() && connection.is_some() {
+                                pivot_edit = Some((*node, None));
+                            }
+                            for (pnode, element) in &graph_params {
+                                let label = format!("{element} (node {pnode})");
+                                if ui.selectable_label(*connection == Some(*pnode), label).clicked() && *connection != Some(*pnode) {
+                                    pivot_edit = Some((*node, Some(*pnode)));
+                                }
+                            }
+                        });
+                    });
+                }
+            }
         }
     }
     if let Some(id) = clicked {
         app.cmd.buffer.clear();
         app.start(id);
+    }
+    if let Some((node, connection)) = pivot_edit
+        && let Err(e) = app.run("bactiontool", json!({"node": node, "baseConnection": connection}))
+    {
+        app.set_status(e);
     }
     if let Some(mut params) = run_table_edit {
         if params.is_null() {
