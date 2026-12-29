@@ -214,6 +214,11 @@ pub(super) fn explode_insert(s: &mut Session, h: Handle) -> Result<Vec<Handle>> 
     let mut out = Vec::new();
     for mut p in parts {
         p.handle = d.new_handle();
+        // `parts` for a block reference come from `explode_block_ref`'s clone of the block's own
+        // entities (verbatim kind, including a possible `Unknown` with a native DWG payload); the
+        // part is joining the host space under a brand-new handle, so the old-handle-coded
+        // payload must not ride along (#528/FF1 -- same shape as COPY/ARRAY/etc.).
+        p.detach_duplicated_native_dwg();
         out.push(p.handle);
         if let Some(st) = d.space_mut(&space) {
             st.push(p);

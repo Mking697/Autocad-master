@@ -167,6 +167,14 @@ fn apply(d: &mut Drawing, loc: &Loc, actions: Vec<Action>) {
                 if let (Some(e), Some(new)) = (st.remove(h), fresh.next()) {
                     let mut e = (*e).clone();
                     e.handle = new;
+                    // A handle-collision fix: the object itself is unchanged, but it is now
+                    // written under a DIFFERENT handle than the one its own native DWG payload
+                    // (if `Unknown`) was captured for. Writing that payload's old-handle-coded
+                    // back references back out under the new handle on the next DWG save is the
+                    // same silent-corruption shape `detach_duplicated_native_dwg` exists to close
+                    // for every other rehandling site (#528/FF1) -- reachable here via a hostile/
+                    // hand-edited file with a duplicate-handle `Unknown` entity.
+                    e.detach_duplicated_native_dwg();
                     st.push(e);
                 }
             }
