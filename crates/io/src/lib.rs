@@ -245,6 +245,9 @@ mod dxf_box3d;
 mod dxf_cone3d;
 /// Cylinder3d solids, written as a base-circle CIRCLE + CADCRAFT xdata.
 mod dxf_cylinder3d;
+/// Polysolid3d solids, written as a path-centreline LWPOLYLINE (PSOLWIDTH carried natively via
+/// the LWPOLYLINE const-width field) + CADCRAFT xdata.
+mod dxf_polysolid3d;
 /// Pyramid3d solids, written as a closed base-polygon LWPOLYLINE + CADCRAFT xdata (the real N-
 /// sided footprint, unlike the circular primitives above).
 mod dxf_pyramid3d;

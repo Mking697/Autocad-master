@@ -61,7 +61,7 @@
 //!   input (many subtrahends can split exponentially); past the cap the command refuses cleanly
 //!   rather than allocating unbounded memory.
 
-use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Pyramid3d, Sphere3d, Torus3d, Wedge3d};
+use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Polysolid3d, PolysolidJustify, Pyramid3d, Sphere3d, Torus3d, Wedge3d};
 use cadcraft_geom::Vec3;
 use serde_json::{Value, json};
 
@@ -111,6 +111,13 @@ pub fn specs() -> Vec<CommandSpec> {
                  0 (a true point-apex pyramid), a nonzero `topRadius` produces a frustum. The \
                  Edge-length base-definition input mode and an explicit base rotation are out \
                  of scope (disclosed); the base polygon's first vertex is always along local +X",
+        ),
+        CommandSpec::new("polysolid", "Polysolid", run_polysolid).menu(&["Draw", "Modeling", "Polysolid"]).params(
+            "{points: [[x,y,z], ...] (2+), height: h, width: w, justify?: left/center/right, \
+                 closed?: bool} — upright wall-like solid extruded along +Z from the points' own \
+                 flat elevation plane; `justify` defaults to center (AutoCAD's own POLYSOLID \
+                 default). Curved (Arc) segments and the Object-conversion input mode are out of \
+                 scope (disclosed) — straight segments only",
         ),
     ]
 }
@@ -407,6 +414,70 @@ fn run_pyramid(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let handle = s.add_entity(EntityKind::Pyramid3d(py))?;
+    Ok(json!({ "handle": handle.hex() }))
+}
+
+// ---------------- POLYSOLID ----------------
+
+/// Phase 3's eighth solid primitive: AutoCAD's own POLYSOLID (a path of 2+ points, `height`,
+/// `width`, an optional `justify` and an optional `closed`). Unlike every other primitive in
+/// this file, its defining geometry is itself a *list* of points rather than a single centre —
+/// each is read and UCS-transformed individually via [`ucs_aware_point`], the same point-level
+/// UCS-awareness every other non-box primitive already uses (`cylinder`/`sphere`/`cone`/
+/// `torus`/`pyramid`'s own base point); no axis-flip sign handling is ever needed for a point
+/// list the way `box`/`wedge`'s own extent is, since each point is independently transformed.
+/// Same JSON-only, no-prompt-sequence shape as the other non-box primitives; it does not
+/// participate in `union`/`intersect`/`subtract`'s box-only CSG path either (disclosed, out of
+/// scope, same as the others). Curved (Arc) segments and the Object-conversion input mode are
+/// out of scope this slice (disclosed in `Polysolid3d`'s own doc comment).
+fn run_polysolid(s: &mut Session, p: &Value) -> Result<Value> {
+    let pts = p.get("points").and_then(Value::as_array).ok_or_else(|| bad("polysolid", "`points` (array of [x,y,z], 2+) is required"))?;
+    if pts.len() < 2 {
+        return Err(bad("polysolid", "`points` needs at least 2 entries"));
+    }
+    const MAX_POLYSOLID_INPUT_POINTS: usize = 100_000;
+    if pts.len() > MAX_POLYSOLID_INPUT_POINTS {
+        return Err(bad("polysolid", format!("too many points ({} > {MAX_POLYSOLID_INPUT_POINTS})", pts.len())));
+    }
+    let height = p.get("height").and_then(Value::as_f64).ok_or_else(|| bad("polysolid", "`height` (number) is required"))?;
+    let width = p.get("width").and_then(Value::as_f64).ok_or_else(|| bad("polysolid", "`width` (number) is required"))?;
+    let justify = match p.get("justify").and_then(Value::as_str) {
+        None | Some("center") => PolysolidJustify::Center,
+        Some("left") => PolysolidJustify::Left,
+        Some("right") => PolysolidJustify::Right,
+        Some(other) => return Err(bad("polysolid", format!("`justify` must be \"left\", \"center\" or \"right\", got `{other}`"))),
+    };
+    let closed = p.get("closed").and_then(Value::as_bool).unwrap_or(false);
+    // Each point is given in the session's current UCS, same convention as `cylinder`/`sphere`/
+    // `cone`/`torus`/`pyramid`'s own base point; transformed into WCS one at a time.
+    let mut wcs_points = Vec::with_capacity(pts.len());
+    for (i, v) in pts.iter().enumerate() {
+        let x = v.as_array().and_then(|a| a.first()).and_then(Value::as_f64);
+        let y = v.as_array().and_then(|a| a.get(1)).and_then(Value::as_f64);
+        let z = v.as_array().and_then(|a| a.get(2)).and_then(Value::as_f64).unwrap_or(0.0);
+        let (Some(x), Some(y)) = (x, y) else { return Err(bad("polysolid", format!("`points[{i}]` must be [x, y] or [x, y, z]"))) };
+        let local = Vec3::new(x, y, z);
+        if !local.is_finite() {
+            return Err(bad("polysolid", format!("`points[{i}]` must be finite")));
+        }
+        wcs_points.push(ucs_aware_point(s, "polysolid", local)?);
+    }
+    // A polysolid is always planar in this slice (see `Polysolid3d`'s own doc comment): the
+    // first point's own Z becomes the single shared elevation plane, matching real AutoCAD's
+    // own LWPOLYLINE-backed POLYSOLID representation (which this is written as — see
+    // `dxf_polysolid3d`'s own doc comment).
+    let elevation = wcs_points.first().map(|pt: &Vec3| pt.z).unwrap_or(0.0);
+    let points = wcs_points.iter().map(|p| p.xy()).collect();
+    let ps = Polysolid3d { points, elevation, height, width, justify, closed };
+    if !ps.is_valid() {
+        return Err(bad(
+            "polysolid",
+            "`height` and `width` must both be finite and strictly positive, `points` must have \
+             2-100000 finite entries, and no two consecutive points (including the closing \
+             segment when `closed`) may coincide",
+        ));
+    }
+    let handle = s.add_entity(EntityKind::Polysolid3d(ps))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 

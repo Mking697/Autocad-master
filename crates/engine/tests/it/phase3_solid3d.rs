@@ -3,7 +3,7 @@
 //! degenerate input never panicking.
 
 use cadcraft_engine::Session;
-use cadcraft_engine::doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Pyramid3d, Sphere3d, Torus3d, Wedge3d};
+use cadcraft_engine::doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Polysolid3d, PolysolidJustify, Pyramid3d, Sphere3d, Torus3d, Wedge3d};
 use cadcraft_engine::ucs::Ucs;
 use cadcraft_geom::Vec3;
 use serde_json::json;
@@ -60,6 +60,13 @@ fn torus3d(s: &Session) -> Option<(String, Torus3d)> {
 fn pyramid3d(s: &Session) -> Option<(String, Pyramid3d)> {
     s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
         EntityKind::Pyramid3d(p) => Some((e.handle.hex(), p.clone())),
+        _ => None,
+    })
+}
+
+fn polysolid3d(s: &Session) -> Option<(String, Polysolid3d)> {
+    s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+        EntityKind::Polysolid3d(p) => Some((e.handle.hex(), p.clone())),
         _ => None,
     })
 }
@@ -1802,4 +1809,272 @@ fn pyramid_under_a_tilted_ucs_is_cleanly_refused() {
     let err = s.execute("pyramid", &json!({ "base": [1, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 2.0 })).unwrap_err();
     assert!(err.to_string().contains("pyramid"), "{err}");
     assert!(pyramid3d(&s).is_none());
+}
+
+// ---------------- POLYSOLID ----------------
+
+#[test]
+fn polysolid_json_creates_an_open_wall_with_center_justify_default() {
+    let mut s = Session::new();
+    let r = s.execute("polysolid", &json!({ "points": [[0, 0, 1], [10, 0, 1], [10, 10, 1]], "height": 4.0, "width": 0.5 })).unwrap();
+    let (h, p) = polysolid3d(&s).expect("a Polysolid3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!(p.points.len(), 3);
+    assert_eq!(p.elevation, 1.0, "elevation is taken from the first point's own Z");
+    assert_eq!(p.height, 4.0);
+    assert_eq!(p.width, 0.5);
+    assert_eq!(p.justify, PolysolidJustify::Center, "AutoCAD's own POLYSOLID default is Center");
+    assert!(!p.closed);
+    assert!(p.is_valid());
+}
+
+#[test]
+fn polysolid_accepts_left_right_justify_and_closed() {
+    let mut s = Session::new();
+    s.execute(
+        "polysolid",
+        &json!({ "points": [[0, 0], [10, 0], [10, 10], [0, 10]], "height": 3.0, "width": 1.0, "justify": "left", "closed": true }),
+    )
+    .unwrap();
+    let (_, p) = polysolid3d(&s).unwrap();
+    assert_eq!(p.justify, PolysolidJustify::Left);
+    assert!(p.closed);
+
+    let mut s2 = Session::new();
+    s2.execute("polysolid", &json!({ "points": [[0, 0], [10, 0]], "height": 3.0, "width": 1.0, "justify": "right" })).unwrap();
+    let (_, p2) = polysolid3d(&s2).unwrap();
+    assert_eq!(p2.justify, PolysolidJustify::Right);
+}
+
+#[test]
+fn polysolid_edge_offsets_match_justify_convention_on_a_straight_segment() {
+    // A single straight segment along +X: left/right edges must sit exactly `width`-related
+    // distances away on Y, per justify's own documented convention.
+    let mut s = Session::new();
+    s.execute("polysolid", &json!({ "points": [[0, 0], [10, 0]], "height": 1.0, "width": 2.0, "justify": "center" })).unwrap();
+    let (_, p) = polysolid3d(&s).unwrap();
+    let left = p.left_edge();
+    let right = p.right_edge();
+    assert!((left[0].y - 1.0).abs() < 1e-9, "{left:?}");
+    assert!((right[0].y - -1.0).abs() < 1e-9, "{right:?}");
+
+    let mut s2 = Session::new();
+    s2.execute("polysolid", &json!({ "points": [[0, 0], [10, 0]], "height": 1.0, "width": 2.0, "justify": "left" })).unwrap();
+    let (_, p2) = polysolid3d(&s2).unwrap();
+    assert!((p2.left_edge()[0].y - 0.0).abs() < 1e-9, "Left justify: the path IS the left edge");
+    assert!((p2.right_edge()[0].y - -2.0).abs() < 1e-9);
+
+    let mut s3 = Session::new();
+    s3.execute("polysolid", &json!({ "points": [[0, 0], [10, 0]], "height": 1.0, "width": 2.0, "justify": "right" })).unwrap();
+    let (_, p3) = polysolid3d(&s3).unwrap();
+    assert!((p3.left_edge()[0].y - 2.0).abs() < 1e-9, "Right justify: the path IS the right edge");
+    assert!((p3.right_edge()[0].y - 0.0).abs() < 1e-9);
+}
+
+#[test]
+fn polysolid_grips_and_prims_match_the_actual_path_and_ribbon() {
+    let mut s = Session::new();
+    s.execute("polysolid", &json!({ "points": [[0, 0], [10, 0], [10, 10]], "height": 2.0, "width": 1.0 })).unwrap();
+    let (h, p) = polysolid3d(&s).unwrap();
+    let e = s.doc().unwrap().entity(cadcraft_engine::doc::Handle::parse_hex(&h).unwrap()).unwrap().clone();
+    let grips = e.kind.grips();
+    assert_eq!(grips, p.points, "grips are the path's own real vertices");
+    let prims = e.kind.prims();
+    assert_eq!(prims.len(), 1);
+    match &prims[0] {
+        cadcraft_engine::doc::Prim::Fill(poly) => assert_eq!(poly.len(), 6, "open path: left edge out + right edge back, 3+3"),
+        other => panic!("expected a filled ribbon footprint, got {other:?}"),
+    }
+}
+
+#[test]
+fn polysolid_closed_footprint_is_a_single_outer_loop_not_an_annulus() {
+    let mut s = Session::new();
+    s.execute("polysolid", &json!({ "points": [[0, 0], [10, 0], [10, 10], [0, 10]], "height": 2.0, "width": 1.0, "closed": true })).unwrap();
+    let (_, p) = polysolid3d(&s).unwrap();
+    let footprint = p.footprint_polygon();
+    // Disclosed simplification: a closed polysolid's true footprint is an annulus (outer +
+    // inner loop); only one loop (the outer one, by enclosed area) comes back here.
+    assert_eq!(footprint.len(), 4, "one loop only, same vertex count as the path itself");
+}
+
+#[test]
+fn polysolid_rejects_degenerate_and_hostile_input_without_panicking() {
+    let mut s = Session::new();
+    for p in [
+        json!({ "points": [[0, 0]], "height": 1.0, "width": 1.0 }),
+        json!({ "points": [], "height": 1.0, "width": 1.0 }),
+        json!({ "points": [[0, 0], [0, 0]], "height": 1.0, "width": 1.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": 0.0, "width": 1.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": -1.0, "width": 1.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": 1.0, "width": 0.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": 1.0, "width": -1.0 }),
+        json!({ "points": [[f64::NAN, 0], [10, 0]], "height": 1.0, "width": 1.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": f64::NAN, "width": 1.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": f64::INFINITY, "width": 1.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": 1.0, "width": 1.0, "justify": "sideways" }),
+        // A closed path whose last vertex already coincides with the first has a zero-length
+        // closing segment — rejected, same reasoning as any other zero-length segment.
+        json!({ "points": [[0, 0], [10, 0], [0, 0]], "height": 1.0, "width": 1.0, "closed": true }),
+        json!({ "points": [[0, 0], [10, 0]], "width": 1.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": 1.0 }),
+        json!({ "height": 1.0, "width": 1.0 }),
+        json!({}),
+    ] {
+        assert!(s.execute("polysolid", &p).is_err(), "{p}");
+    }
+    assert!(polysolid3d(&s).is_none(), "no polysolid should have been created by any hostile input");
+}
+
+#[test]
+fn polysolid_dxf_round_trips_open_closed_and_every_justify_through_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("polysolid", &json!({ "points": [[1.5, -2.5, 0.25], [11.5, -2.5, 0.25], [11.5, 7.5, 0.25]], "height": 4.0, "width": 0.75 })).unwrap();
+    s.execute(
+        "polysolid",
+        &json!({ "points": [[0, 0], [20, 0], [20, 20], [0, 20]], "height": 3.0, "width": 1.5, "justify": "left", "closed": true }),
+    )
+    .unwrap();
+    s.execute("polysolid", &json!({ "points": [[0, 0], [5, 0]], "height": 2.0, "width": 0.5, "justify": "right" })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let polysolids: Vec<Polysolid3d> = reopened
+        .model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Polysolid3d(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(polysolids.len(), 3, "all three must round trip");
+    let center = polysolids.iter().find(|p| p.points.len() == 3).expect("the center-justify open wall");
+    assert_eq!(center.elevation, 0.25);
+    assert_eq!(center.height, 4.0);
+    assert_eq!(center.width, 0.75);
+    assert_eq!(center.justify, PolysolidJustify::Center);
+    assert!(!center.closed);
+    assert_eq!((center.points[0].x, center.points[0].y), (1.5, -2.5));
+    let left_closed = polysolids.iter().find(|p| p.closed).expect("the closed left-justify wall");
+    assert_eq!(left_closed.points.len(), 4);
+    assert_eq!(left_closed.justify, PolysolidJustify::Left);
+    assert_eq!(left_closed.width, 1.5);
+    let right = polysolids.iter().find(|p| p.justify == PolysolidJustify::Right).expect("the right-justify wall");
+    assert_eq!(right.points.len(), 2);
+    assert_eq!(right.width, 0.5);
+}
+
+#[test]
+fn polysolid_dxf_without_cadcraft_xdata_reads_as_a_plain_open_polyline() {
+    // A foreign open LWPOLYLINE (no CADCRAFT marker) must stay an ordinary LwPolyline, never be
+    // misread as a polysolid, and must not be confused with a pyramid or a region either.
+    let mut s = Session::new();
+    s.execute("pline", &json!({ "vertices": [[0, 0], [10, 0], [10, 10]], "closed": false })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert!(!reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Polysolid3d(_))));
+    assert!(reopened.model.iter().any(|e| matches!(e.kind, EntityKind::LwPolyline(_))));
+}
+
+#[test]
+fn polysolid_pyramid_torus_cone_cylinder_and_sphere_all_in_one_file_round_trip_independently() {
+    // The xdata markers (POLYSOLID3D vs PYRAMID3D vs TORUS3D vs CONE3D vs CYLINDER3D vs
+    // SPHERE3D) must not cross-read into the wrong entity kind, and the polysolid's own
+    // LWPOLYLINE-based marker must not be confused with a pyramid's or a region's either.
+    let mut s = Session::new();
+    s.execute("polysolid", &json!({ "points": [[0, 0], [10, 0]], "height": 2.0, "width": 0.5 })).unwrap();
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 5, "baseRadius": 2.0, "height": 4.0 })).unwrap();
+    s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 3.0, "radius2": 1.0 })).unwrap();
+    s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("cylinder", &json!({ "base": [5, 5, 5], "radius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("sphere", &json!({ "center": [10, 10, 10], "radius": 3.0 })).unwrap();
+    s.execute("pline", &json!({ "vertices": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let polysolids = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Polysolid3d(_))).count();
+    let pyramids = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Pyramid3d(_))).count();
+    let toruses = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Torus3d(_))).count();
+    let cones = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cone3d(_))).count();
+    let cylinders = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cylinder3d(_))).count();
+    let spheres = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Sphere3d(_))).count();
+    let polylines = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::LwPolyline(_))).count();
+    assert_eq!(polysolids, 1);
+    assert_eq!(pyramids, 1);
+    assert_eq!(toruses, 1);
+    assert_eq!(cones, 1);
+    assert_eq!(cylinders, 1);
+    assert_eq!(spheres, 1);
+    assert_eq!(polylines, 1, "the plain foreign closed polyline must stay a plain polyline");
+}
+
+#[test]
+fn polysolid_move_transform_shifts_every_point_and_scales_width() {
+    let mut s = Session::new();
+    s.execute("polysolid", &json!({ "points": [[0, 0], [10, 0], [10, 10]], "height": 5.0, "width": 1.0 })).unwrap();
+    let (h, _) = polysolid3d(&s).unwrap();
+    s.execute("move", &json!({ "handles": [h], "from": [0, 0, 0], "to": [5, 5, 0] })).unwrap();
+    let (_, p) = polysolid3d(&s).unwrap();
+    assert_eq!((p.points[0].x, p.points[0].y), (5.0, 5.0));
+    assert_eq!((p.points[1].x, p.points[1].y), (15.0, 5.0));
+    assert_eq!((p.points[2].x, p.points[2].y), (15.0, 15.0));
+    assert_eq!(p.width, 1.0, "move is pure translation: scale factor 1, width unchanged");
+    assert_eq!(p.height, 5.0, "height has no 2D-plane orientation; untouched by move");
+}
+
+// ---------------- POLYSOLID under a non-World UCS ----------------
+
+#[test]
+fn polysolid_under_world_ucs_is_unchanged_from_before() {
+    let mut s = Session::new();
+    let r = s.execute("polysolid", &json!({ "points": [[1, 2, 3], [11, 2, 3]], "height": 2.0, "width": 0.5 })).unwrap();
+    let (h, p) = polysolid3d(&s).expect("a Polysolid3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((p.points[0].x, p.points[0].y), (1.0, 2.0));
+    assert_eq!(p.elevation, 3.0);
+}
+
+#[test]
+fn polysolid_under_a_90_degree_rotated_ucs_repositions_every_point_into_wcs() {
+    let mut s = Session::new();
+    // A 90-degree UCS rotation about Z at the world origin: local +X maps to world +Y (same
+    // UCS `pyramid`'s own equivalent test already confirms for a single point).
+    let u = Ucs::from_origin_x(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)).unwrap();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [0, 1, 0] })).unwrap();
+    // Varying only local X (not Y): this UCS's Y axis doesn't lie in the world XY plane (see
+    // `Ucs::from_origin_x`'s own "Z as close to world-up as the X axis allows" convention), so a
+    // local-Y difference would collapse into WCS Z, which `Polysolid3d` (a single flat
+    // elevation plane) can't represent — out of this test's scope; local X is what this UCS
+    // maps cleanly into WCS XY.
+    s.execute("polysolid", &json!({ "points": [[3, 0, 0], [8, 0, 0]], "height": 2.0, "width": 0.5 })).unwrap();
+    let (_, p) = polysolid3d(&s).expect("a Polysolid3d entity");
+    let expect = |local: Vec3| u.origin + u.x_axis * local.x + u.y_axis * local.y + u.z_axis() * local.z;
+    let w0 = expect(Vec3::new(3.0, 0.0, 0.0));
+    let w1 = expect(Vec3::new(8.0, 0.0, 0.0));
+    assert!((p.points[0].x - w0.x).abs() < 1e-9 && (p.points[0].y - w0.y).abs() < 1e-9, "{p:?} vs {w0:?}");
+    assert!((p.points[1].x - w1.x).abs() < 1e-9 && (p.points[1].y - w1.y).abs() < 1e-9, "{p:?} vs {w1:?}");
+    // The two points must stay distinct in WCS too (the UCS transform is a genuine bijection).
+    assert!(p.points[0].dist(p.points[1]) > 1e-6);
+}
+
+#[test]
+fn polysolid_under_a_tilted_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 1] })).unwrap();
+    let err = s.execute("polysolid", &json!({ "points": [[1, 0, 0], [5, 0, 0]], "height": 2.0, "width": 0.5 })).unwrap_err();
+    assert!(err.to_string().contains("polysolid"), "{err}");
+    assert!(polysolid3d(&s).is_none());
+}
+
+#[test]
+fn polysolid_never_panics_under_hostile_or_degenerate_input_through_the_crash_guard() {
+    let mut s = Session::new();
+    for p in [
+        json!({ "points": "not an array", "height": 1.0, "width": 1.0 }),
+        json!({ "points": [["x", "y"]], "height": 1.0, "width": 1.0 }),
+        json!({ "points": [[0, 0], null], "height": 1.0, "width": 1.0 }),
+        json!({ "points": [[0, 0], [10, 0]], "height": "nope", "width": 1.0 }),
+        json!(null),
+    ] {
+        assert!(s.execute("polysolid", &p).is_err());
+    }
+    assert!(polysolid3d(&s).is_none());
 }
