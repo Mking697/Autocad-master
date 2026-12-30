@@ -26,13 +26,14 @@
 //! - `ucs`'s current/named state persists through DXF/DWG save/reopen (see `crate::ucs`'s own
 //!   doc comment for the exact header variables and table used); `BOX`'s own corner/size still
 //!   stay in WCS regardless of the current UCS — unrelated to persistence, see below.
-//! - `box`/`cylinder`/`sphere`/`wedge` all honour an axis-aligned current UCS the same way: their
-//!   point/center/corner parameters are read in the session's current UCS's local frame and
+//! - `box`/`cylinder`/`sphere`/`wedge`/`cone` all honour an axis-aligned current UCS the same way:
+//!   their point/center/corner parameters are read in the session's current UCS's local frame and
 //!   transformed into WCS (`ucs_to_wcs_point`) whenever that UCS is `Ucs::WORLD` or any
 //!   90-degree-rotation/axis-flip of it (`Ucs::is_axis_aligned`); a genuinely tilted UCS is
 //!   refused with a clear, named error rather than silently producing wrong or rotated geometry
-//!   — none of `Box3d`/`Cylinder3d`/`Sphere3d`/`Wedge3d` carry a 3D rotation, so that's the limit
-//!   of what they can represent. `box`/`wedge` additionally re-derive their extent/size from the
+//!   — none of `Box3d`/`Cylinder3d`/`Sphere3d`/`Wedge3d`/`Cone3d` carry a 3D rotation, so that's
+//!   the limit of what they can represent. `box`/`wedge` additionally re-derive their extent/size
+//!   from the
 //!   transformed near and far corners (handling axis-flip sign correctly, since the transform is
 //!   affine); `cylinder`/`sphere` only reposition their single point — a radius/height is never
 //!   negative in either frame, so no sign handling applies to them. `sphere`'s radius has no
@@ -317,6 +318,10 @@ fn run_cone(s: &mut Session, p: &Value) -> Result<Value> {
     let base_radius = p.get("baseRadius").and_then(Value::as_f64).ok_or_else(|| bad("cone", "`baseRadius` (number) is required"))?;
     let height = p.get("height").and_then(Value::as_f64).ok_or_else(|| bad("cone", "`height` (number) is required"))?;
     let top_radius = p.get("topRadius").and_then(Value::as_f64).unwrap_or(0.0);
+    // `base` is given in the session's current UCS, same convention as `box`/`cylinder`/`sphere`.
+    // Neither radius is ever negative in either frame, so — like `cylinder`/`sphere` and unlike
+    // `box`'s extent/size — only the base point needs repositioning, not any sign handling.
+    let base = ucs_aware_point(s, "cone", base)?;
     let c = Cone3d { base_center: base, base_radius, height, top_radius };
     if !c.is_valid() {
         return Err(bad(

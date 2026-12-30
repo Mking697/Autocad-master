@@ -820,6 +820,98 @@ fn cone_move_transform_shifts_base_center_and_scales_both_radii() {
     assert_eq!(c.height, 5.0);
 }
 
+// ---------------- CONE under a non-World UCS ----------------
+
+#[test]
+fn cone_under_world_ucs_is_unchanged_from_before() {
+    // Non-regression: with no `ucs` command ever run, behaviour is byte-for-byte the pre-UCS-
+    // aware code path (World UCS, identity transform).
+    let mut s = Session::new();
+    let r = s.execute("cone", &json!({ "base": [1, 2, 3], "baseRadius": 4.0, "height": 6.0 })).unwrap();
+    let (h, c) = cone3d(&s).expect("a Cone3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (1.0, 2.0, 3.0));
+    assert_eq!(c.base_radius, 4.0);
+    assert_eq!(c.height, 6.0);
+}
+
+#[test]
+fn cone_under_90_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // UCS rotated 90 degrees about Z: local +X -> world +Y, local +Y -> world -X.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(10.0, 0.0, 0.0), x_axis: Vec3::new(0.0, 1.0, 0.0), y_axis: Vec3::new(-1.0, 0.0, 0.0) };
+    s.execute("cone", &json!({ "base": [2, 3, 0], "baseRadius": 1.0, "height": 1.0 })).unwrap();
+    let (_, c) = cone3d(&s).expect("a Cone3d entity");
+    // local (2,3,0) -> world origin + x_axis*2 + y_axis*3 = (10,0,0) + (0,2,0) + (-3,0,0) = (7,2,0)
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (7.0, 2.0, 0.0));
+}
+
+#[test]
+fn cone_under_180_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // 180 degrees about Z: local +X -> world -X, local +Y -> world -Y.
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(5.0, 5.0, 0.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, -1.0, 0.0) };
+    s.execute("cone", &json!({ "base": [1, 2, 0], "baseRadius": 1.0, "height": 1.0 })).unwrap();
+    let (_, c) = cone3d(&s).expect("a Cone3d entity");
+    // local (1,2,0) -> (5,5,0) + (-1,0,0) + (0,-2,0) = (4,3,0)
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (4.0, 3.0, 0.0));
+}
+
+#[test]
+fn cone_under_270_degree_z_rotated_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    // 270 degrees about Z (i.e. -90): local +X -> world -Y, local +Y -> world +X.
+    s.state_mut().unwrap().ucs.current = Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.0, -1.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) };
+    s.execute("cone", &json!({ "base": [2, 3, 0], "baseRadius": 1.0, "height": 1.0 })).unwrap();
+    let (_, c) = cone3d(&s).expect("a Cone3d entity");
+    // local (2,3,0) -> (0,-2,0) + (3,0,0) = (3,-2,0)
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (3.0, -2.0, 0.0));
+}
+
+#[test]
+fn cone_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    assert!(s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("cone", &json!({ "base": [3, 2, 0], "baseRadius": 1.0, "height": 1.0 })).unwrap();
+    let (_, c) = cone3d(&s).expect("a Cone3d entity");
+    // local (3,2,0) -> (1,1,1) + (-3,0,0) + (0,2,0) = (-2,3,1)
+    assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (-2.0, 3.0, 1.0));
+}
+
+#[test]
+fn cone_under_non_axis_aligned_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
+    let err = s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 1.0 })).unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
+    assert!(cone3d(&s).is_none(), "no cone should have been created under a tilted UCS");
+}
+
+#[test]
+fn cone_never_panics_under_hostile_or_degenerate_ucs_state() {
+    for u in [
+        Ucs { origin: Vec3::new(f64::NAN, 0.0, 0.0), x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(f64::INFINITY, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::ZERO, y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.5, 0.5, 0.5), y_axis: Vec3::new(-0.5, 0.5, 0.5) },
+    ] {
+        let mut s = Session::new();
+        s.state_mut().unwrap().ucs.current = u;
+        let r = s.execute("cone", &json!({ "base": [1, 2, 3], "baseRadius": 4.0, "height": 5.0 }));
+        if r.is_err() {
+            assert!(cone3d(&s).is_none());
+        } else if let Some((_, c)) = cone3d(&s) {
+            assert!(c.is_valid());
+        }
+    }
+}
+
 // ---------------- WEDGE under a non-World UCS ----------------
 
 #[test]
