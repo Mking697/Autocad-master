@@ -920,6 +920,13 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             common(w, e, owner, paper, "AcDbCircle");
             w.t.extend(crate::dxf_cone3d::tags(cn));
         }
+        // Same simplification, one tier simpler still: a plain CIRCLE on the outer-edge
+        // footprint (`radius1 + radius2`, the real silhouette) + CADCRAFT xdata.
+        EntityKind::Torus3d(tr) => {
+            w.s(0, "CIRCLE");
+            common(w, e, owner, paper, "AcDbCircle");
+            w.t.extend(crate::dxf_torus3d::tags(tr));
+        }
         EntityKind::AttDef(a) => {
             w.s(0, "ATTDEF");
             common(w, e, owner, paper, "AcDbText");

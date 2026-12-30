@@ -247,6 +247,8 @@ mod dxf_cone3d;
 mod dxf_cylinder3d;
 /// Sphere3d solids, written as an equator-circle CIRCLE + CADCRAFT xdata.
 mod dxf_sphere3d;
+/// Torus3d solids, written as an outer-edge-circle CIRCLE + CADCRAFT xdata (same shape as Cone3d).
+mod dxf_torus3d;
 /// Wedge3d solids, written as a base-rectangle 3DFACE + CADCRAFT xdata (same footprint as Box3d).
 mod dxf_wedge3d;
 
