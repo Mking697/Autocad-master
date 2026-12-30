@@ -61,7 +61,7 @@
 //!   input (many subtrahends can split exponentially); past the cap the command refuses cleanly
 //!   rather than allocating unbounded memory.
 
-use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Sphere3d, Torus3d, Wedge3d};
+use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Pyramid3d, Sphere3d, Torus3d, Wedge3d};
 use cadcraft_geom::Vec3;
 use serde_json::{Value, json};
 
@@ -102,6 +102,15 @@ pub fn specs() -> Vec<CommandSpec> {
                  is the tube's own cross-section radius; `radius2` greater than `radius1` \
                  produces a self-intersecting torus with no centre hole (a valid real AutoCAD \
                  TORUS, not rejected)",
+        ),
+        CommandSpec::new("pyramid", "Pyramid", run_pyramid).menu(&["Draw", "Modeling", "Pyramid"]).params(
+            "{base: [x,y,z], sides: n (3-32), baseRadius: r, height: h, topRadius?: r2, \
+                 circumscribed?: bool} — upright, axis-aligned regular-polygon pyramid; \
+                 `baseRadius`/`topRadius` are inscribed (apothem) radii unless `circumscribed` \
+                 is `true` (AutoCAD's own PYRAMID default is inscribed); `topRadius` defaults to \
+                 0 (a true point-apex pyramid), a nonzero `topRadius` produces a frustum. The \
+                 Edge-length base-definition input mode and an explicit base rotation are out \
+                 of scope (disclosed); the base polygon's first vertex is always along local +X",
         ),
     ]
 }
@@ -361,6 +370,43 @@ fn run_torus(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("torus", "`radius1` and `radius2` must both be finite and strictly positive"));
     }
     let handle = s.add_entity(EntityKind::Torus3d(t))?;
+    Ok(json!({ "handle": handle.hex() }))
+}
+
+// ---------------- PYRAMID ----------------
+
+/// Phase 3's seventh solid primitive: AutoCAD's own PYRAMID (base centre, number of `sides`
+/// 3-32, `baseRadius`, `height`, optional `topRadius` for a frustum). Same JSON-only, WCS-
+/// coordinates, no-prompt-sequence shape as `cylinder`/`sphere`/`wedge`/`cone`/`torus`; it does
+/// not participate in `union`/`intersect`/`subtract`'s box-only CSG path either (disclosed, out
+/// of scope, same as the other non-box primitives). The Edge-length base-definition input mode
+/// and an explicit base rotation are out of scope this slice (disclosed in `Pyramid3d`'s own
+/// doc comment); `baseRadius`/`topRadius` default to AutoCAD's own real default for this
+/// prompt — inscribed (apothem) — unless `circumscribed` is given as `true`.
+fn run_pyramid(s: &mut Session, p: &Value) -> Result<Value> {
+    let base = vec3_param(p, "base").ok_or_else(|| bad("pyramid", "`base` ([x, y, z]) is required"))?;
+    let sides = p.get("sides").and_then(Value::as_u64).ok_or_else(|| bad("pyramid", "`sides` (integer, 3-32) is required"))?;
+    let sides = u32::try_from(sides).map_err(|_| bad("pyramid", "`sides` must fit in a 32-bit integer"))?;
+    let base_radius = p.get("baseRadius").and_then(Value::as_f64).ok_or_else(|| bad("pyramid", "`baseRadius` (number) is required"))?;
+    let height = p.get("height").and_then(Value::as_f64).ok_or_else(|| bad("pyramid", "`height` (number) is required"))?;
+    let top_radius = p.get("topRadius").and_then(Value::as_f64).unwrap_or(0.0);
+    let circumscribed = p.get("circumscribed").and_then(Value::as_bool).unwrap_or(false);
+    // `base` is given in the session's current UCS, same convention as `box`/`cylinder`/
+    // `sphere`/`cone`/`torus`. Neither radius is ever negative in either frame and the base
+    // polygon's own orientation is fixed (no rotation parameter in this slice), so — like
+    // `cylinder`/`sphere`/`cone`/`torus` and unlike `box`'s extent/size — only the base point
+    // needs repositioning, not any sign handling.
+    let base = ucs_aware_point(s, "pyramid", base)?;
+    let py = Pyramid3d { base_center: base, sides, base_radius, circumscribed, height, top_radius };
+    if !py.is_valid() {
+        return Err(bad(
+            "pyramid",
+            "`sides` must be an integer from 3 to 32, `baseRadius` and `height` must both be \
+             finite and strictly positive, and `topRadius` (if given) must be finite and \
+             non-negative",
+        ));
+    }
+    let handle = s.add_entity(EntityKind::Pyramid3d(py))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 

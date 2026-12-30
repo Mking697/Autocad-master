@@ -927,6 +927,14 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
             common(w, e, owner, paper, "AcDbCircle");
             w.t.extend(crate::dxf_torus3d::tags(tr));
         }
+        // Unlike the circular primitives above, a pyramid's true plan-view footprint is its own
+        // N-sided base polygon, so written as a closed LWPOLYLINE tracing the exact base polygon
+        // + CADCRAFT xdata, never fabricated ACIS data.
+        EntityKind::Pyramid3d(py) => {
+            w.s(0, "LWPOLYLINE");
+            common(w, e, owner, paper, "AcDbPolyline");
+            w.t.extend(crate::dxf_pyramid3d::tags(py));
+        }
         EntityKind::AttDef(a) => {
             w.s(0, "ATTDEF");
             common(w, e, owner, paper, "AcDbText");

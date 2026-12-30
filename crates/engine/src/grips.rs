@@ -118,6 +118,8 @@ pub fn stretch_grip(kind: &EntityKind, index: usize, to: Vec2) -> Option<EntityK
         EntityKind::Cone3d(_) => return Some(translated(kind, delta)),
         // Same disclosed move-only scope for the torus primitive.
         EntityKind::Torus3d(_) => return Some(translated(kind, delta)),
+        // Same disclosed move-only scope for the pyramid primitive.
+        EntityKind::Pyramid3d(_) => return Some(translated(kind, delta)),
         EntityKind::Circle(c) => {
             if index == 0 {
                 return Some(translated(kind, delta));

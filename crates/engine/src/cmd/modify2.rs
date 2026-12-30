@@ -1378,6 +1378,7 @@ pub(crate) fn flatten_kind(k: &mut EntityKind) {
         EntityKind::Wedge3d(_) => {}
         EntityKind::Cone3d(_) => {}
         EntityKind::Torus3d(_) => {}
+        EntityKind::Pyramid3d(_) => {}
     }
 }
 
