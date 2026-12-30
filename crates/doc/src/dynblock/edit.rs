@@ -613,6 +613,287 @@ fn apply_action_selection(action: &super::Action, object: &mut ForeignObject, se
 /// structural edit, unlike every other field `edit.rs` touches) — only the frame region itself
 /// is spliced; the listed vertices, distance multiplier/angle offset, connections and every
 /// other opaque tag are left exactly as stored.
+/// The result of removing a parameter or action node: the objects to drop entirely from
+/// `Drawing::foreign.objects` (`removed`, including any cascaded dependent actions) and the
+/// evaluation graph's own object with those same handles already stripped from its member
+/// list (`graph`) — the caller installs both atomically (never one without the other, or the
+/// graph would list a member handle that no longer has an object). `detached` names every
+/// action (node, name) removed only because it depended on the parameter being removed (empty
+/// for [`remove_action`], and for [`remove_parameter`] when nothing depended on it).
+pub struct RemovalPlan {
+    pub removed: Vec<Handle>,
+    pub graph: ForeignObject,
+    pub detached: Vec<(i32, String)>,
+}
+
+/// The validated `ACAD_EVALUATION_GRAPH` object block `block`'s xdict currently points at — the
+/// same lookup [`validate_graph_identity`] re-validates structurally, returned as an owned clone
+/// ready for a member-list edit. Unlike [`validate_graph_identity`] (which only checks shape),
+/// this is the object [`remove_graph_members`] actually rewrites.
+fn located_graph(d: &Drawing, block: &str) -> Result<ForeignObject, String> {
+    let key = ("BLOCK_RECORD".to_string(), block.trim().to_ascii_uppercase());
+    let xdict = d.foreign.records.get(&key).and_then(|r| r.xdict).ok_or("Missing graph dictionary.")?;
+    let dict = d.foreign.objects.iter().find(|o| o.handle == xdict).ok_or("Missing graph dictionary object.")?;
+    let mut entries = dict.tags.iter().enumerate().filter(|(_, t)| t.code == 3 && t.value.eq_ignore_ascii_case("ACAD_ENHANCEDBLOCK"));
+    let (entry, _) = entries.next().ok_or("Missing graph dictionary entry.")?;
+    if entries.next().is_some() {
+        return Err("Ambiguous graph dictionary entry.".into());
+    }
+    let graph_handle = dict
+        .tags
+        .get(entry + 1)
+        .filter(|t| matches!(t.code, 350 | 360))
+        .and_then(|t| Handle::parse_hex(&t.value))
+        .ok_or("Missing evaluation graph.")?;
+    let mut graphs = d.foreign.objects.iter().filter(|o| o.handle == graph_handle);
+    let graph = graphs.next().ok_or("Missing evaluation graph object.")?;
+    if graphs.next().is_some() {
+        return Err("Ambiguous evaluation graph object handle.".into());
+    }
+    if !graph.kind.eq_ignore_ascii_case("ACAD_EVALUATION_GRAPH") {
+        return Err("Missing evaluation graph object.".into());
+    }
+    Ok(graph.clone())
+}
+
+/// Strip every handle in `remove` from `graph`'s own `AcDbEvalGraph` member list (each a plain
+/// `360`-coded handle — [`author::graph_object`]'s own exact, never-mixed layout; any other
+/// shape refuses rather than guessing which entries are members). Errors, changing nothing,
+/// unless every handle in `remove` was found exactly once (never a silent partial removal).
+fn remove_graph_members(graph: &mut ForeignObject, remove: &[Handle]) -> Result<(), String> {
+    let (start, end) = subclass_bounds(graph, "AcDbEvalGraph")?;
+    let tags = graph.tags.get(start..end).ok_or("Missing graph members.")?;
+    if tags.iter().any(|t| t.code != 360) {
+        return Err("Unsupported evaluation graph layout; refusing a structural rewrite.".into());
+    }
+    let mut seen: HashSet<Handle> = HashSet::new();
+    let kept: Vec<RawTag> = tags
+        .iter()
+        .filter(|t| match Handle::parse_hex(&t.value) {
+            Some(h) if remove.contains(&h) => {
+                seen.insert(h);
+                false
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    if seen.len() != remove.len() {
+        return Err("Could not locate every member to remove in the evaluation graph.".into());
+    }
+    graph.tags.splice(start..end, kept);
+    Ok(())
+}
+
+/// Every action in `graph` that depends on parameter node `node`: its own driving connection(s)
+/// (`Action::connections`), a Rotate/Scale action's optional base-point connection (see
+/// [`apply_action_base_connection`]'s own doc comment), or — for a Lookup action — any of its
+/// table's own input or output columns (`ActionKind::Lookup`'s own `columns`). Matches
+/// generically on the data [`super::dynamic_block`] already reads back, rather than re-deriving
+/// it from raw tags, so this agrees with the reader by construction.
+fn dependents_of(graph: &super::DynamicBlock, node: i32) -> Vec<(i32, String)> {
+    graph
+        .actions
+        .iter()
+        .filter(|a| {
+            a.connections.iter().any(|(n, _)| *n == node)
+                || matches!(&a.kind, super::ActionKind::Rotate { base_connection: Some(n), .. } if *n == node)
+                || matches!(&a.kind, super::ActionKind::Scale { base_connection: Some(n), .. } if *n == node)
+                || matches!(&a.kind, super::ActionKind::Lookup { columns, .. } if columns.iter().any(|c| c.node == node))
+        })
+        .map(|a| (a.node, a.name.clone()))
+        .collect()
+}
+
+/// Remove an existing parameter node from a saved graph, with dependent-action handling:
+/// `cascade: false` refuses, changing nothing, when any action still connects to it (naming
+/// every one by node and name in the error, so the caller can decide); `cascade: true` removes
+/// the parameter *and* every dependent action together in one atomic [`RemovalPlan`]. Cascading
+/// a whole dependent action — rather than surgically clearing just the one stale connection
+/// inside it and leaving the rest of the action alone — is an intentionally coarser, but always
+/// safe and never-dangling, simplification: every action this build's own `author` module ever
+/// writes connects to exactly one distinct parameter node (Lookup's own multi-column table is
+/// the sole exception, and is cascaded whole for the same reason — a lookup table missing one
+/// of its own input columns is not a well-formed table, not a smaller valid one), so there is no
+/// "other half" of such an action left to preserve once its one connected parameter is gone. A
+/// future slice reconnecting a surviving multi-connection action for a richer native file is
+/// still open; this always gets rid of the connection cleanly rather than leaving a dangling
+/// reference, which is the invariant this fn exists to guarantee.
+pub fn remove_parameter(d: &Drawing, block: &str, node: i32, cascade: bool) -> Result<RemovalPlan, String> {
+    validate_graph_identity(d, block)?;
+    let graph_model = super::dynamic_block(d, block).ok_or("No readable dynamic-block graph in this block.")?;
+    let mut parameters = graph_model.parameters.iter().filter(|p| p.node == node);
+    let parameter = parameters.next().ok_or("Parameter node not found.")?;
+    if parameters.next().is_some() || graph_model.actions.iter().any(|a| a.node == node) {
+        return Err("Ambiguous parameter node.".into());
+    }
+    let dependents = dependents_of(&graph_model, node);
+    if !dependents.is_empty() && !cascade {
+        let names: Vec<String> = dependents.iter().map(|(n, name)| format!("{name} (node {n})")).collect();
+        return Err(format!(
+            "Parameter node {node} is still connected to {} {}: {}. Pass `cascade: true` to remove them together, or detach/remove them first.",
+            dependents.len(),
+            if dependents.len() == 1 { "action" } else { "actions" },
+            names.join(", ")
+        ));
+    }
+    let mut removed = vec![parameter.handle];
+    for (dep_node, _) in &dependents {
+        let action = graph_model.actions.iter().find(|a| a.node == *dep_node).ok_or("Dependent action node not found.")?;
+        removed.push(action.handle);
+    }
+    let mut graph = located_graph(d, block)?;
+    remove_graph_members(&mut graph, &removed)?;
+    Ok(RemovalPlan { removed, graph, detached: dependents })
+}
+
+/// Remove an existing action node from a saved graph. No other graph member can depend on an
+/// action (only parameters are ever named by a connection, base-point connection or lookup
+/// column), so this never has a dependent to cascade or report — just the one object and its
+/// own graph-member entry.
+pub fn remove_action(d: &Drawing, block: &str, node: i32) -> Result<RemovalPlan, String> {
+    validate_graph_identity(d, block)?;
+    let graph_model = super::dynamic_block(d, block).ok_or("No readable dynamic-block graph in this block.")?;
+    let mut actions = graph_model.actions.iter().filter(|a| a.node == node);
+    let action = actions.next().ok_or("Action node not found.")?;
+    if actions.next().is_some() || graph_model.parameters.iter().any(|p| p.node == node) {
+        return Err("Ambiguous action node.".into());
+    }
+    let removed = vec![action.handle];
+    let mut graph = located_graph(d, block)?;
+    remove_graph_members(&mut graph, &removed)?;
+    Ok(RemovalPlan { removed, graph, detached: Vec::new() })
+}
+
+/// Whether parameter kind `target` may drive an action of `kind` through its own *main* data
+/// connection(s) — read off the exact same value-shape matches `apply.rs`'s own `current`/
+/// `delta`/`rotation_delta`/`scale_ratio` already make at evaluation time, never a separately
+/// guessed rule. A Flip action's single connection is matched by literal parameter-kind
+/// identity in `apply.rs` (not by value shape), so it accepts only another Flip parameter;
+/// every other connected action kind here (Stretch/Move/Array/PolarStretch/Rotate/Scale) reads
+/// its connected parameter through `current()`'s generic `Val::Point`/`Val::Points` shape, so
+/// any parameter kind producing that shape is accepted — Point and BasePoint give `Val::Point`;
+/// Linear, Rotation, Polar, Xy and Alignment give `Val::Points` (Rotate/Scale additionally need
+/// `Val::Points` specifically, since `rotation_delta`/`scale_ratio` only accept two-point
+/// values, so a one-point Point/BasePoint target is rejected for those two, even though
+/// Stretch/Move/Array/PolarStretch accept it). Visibility and Lookup parameters produce neither
+/// shape (`current()` returns `None` for a bare Lookup; Visibility's own `Val::Text` is never
+/// read by any of these action kinds) and are never accepted.
+fn connection_compatible(action: &super::ActionKind, target: &ParameterKind) -> bool {
+    let is_point = matches!(target, ParameterKind::Point { .. } | ParameterKind::BasePoint { .. });
+    let is_points = matches!(
+        target,
+        ParameterKind::Linear { .. }
+            | ParameterKind::Rotation { .. }
+            | ParameterKind::Polar { .. }
+            | ParameterKind::Xy { .. }
+            | ParameterKind::Alignment { .. }
+    );
+    match action {
+        super::ActionKind::Flip => matches!(target, ParameterKind::Flip { .. }),
+        super::ActionKind::Rotate { .. } | super::ActionKind::Scale { .. } => is_points,
+        super::ActionKind::Stretch { .. }
+        | super::ActionKind::Move { .. }
+        | super::ActionKind::Array { .. }
+        | super::ActionKind::PolarStretch { .. } => is_point || is_points,
+        _ => false,
+    }
+}
+
+/// The subclass and `(node-code, property-code)` pairs [`rewired_action_connection`] rewrites
+/// for action kind `kind` — exactly the group codes `author.rs`'s own writers use for each
+/// action's main data connection(s), never its base-point connection (already edited
+/// separately by [`apply_action_base_connection`]): `AcDbBlockStretchAction`/
+/// `AcDbBlockMoveAction`/`AcDbBlockArrayAction`/`AcDbBlockPolarStretchAction` each write two
+/// (92/301, 93/302); `AcDbBlockRotationAction`/`AcDbBlockScaleAction` write one (94/303);
+/// `AcDbBlockFlipAction` writes four (92/301…95/304 — see `flip_action_object`'s own doc
+/// comment for why all four stay in sync even though only the first is evaluated). A Lookup
+/// action's own table columns are not covered here (see [`rewired_action_connection`]'s own
+/// doc comment for why).
+fn connection_layout(kind: &super::ActionKind) -> Option<(&'static str, &'static [(i32, i32)])> {
+    match kind {
+        super::ActionKind::Stretch { .. } => Some(("AcDbBlockStretchAction", [(92, 301), (93, 302)].as_slice())),
+        super::ActionKind::Move { .. } => Some(("AcDbBlockMoveAction", [(92, 301), (93, 302)].as_slice())),
+        super::ActionKind::Array { .. } => Some(("AcDbBlockArrayAction", [(92, 301), (93, 302)].as_slice())),
+        super::ActionKind::PolarStretch { .. } => Some(("AcDbBlockPolarStretchAction", [(92, 301), (93, 302)].as_slice())),
+        super::ActionKind::Rotate { .. } => Some(("AcDbBlockRotationAction", [(94, 303)].as_slice())),
+        super::ActionKind::Scale { .. } => Some(("AcDbBlockScaleAction", [(94, 303)].as_slice())),
+        super::ActionKind::Flip => Some(("AcDbBlockFlipAction", [(92, 301), (93, 302), (94, 303), (95, 304)].as_slice())),
+        _ => None,
+    }
+}
+
+/// Rewire a saved action's own main data connection(s) from whichever single parameter node it
+/// currently follows to a different one (`target`), the general-graph-editing operation real
+/// AutoCAD's Block Editor allows: dragging an action's connection line off one parameter's grip
+/// and onto another's. Available for Stretch, Move, Array, PolarStretch, Rotate, Scale and Flip
+/// — every action kind whose connections [`connection_layout`] knows how to locate and rewrite
+/// structurally. **Not available for Lookup**: its table has a separate input column per
+/// parameter (arbitrary width) rather than one shared node repeated across fixed property
+/// pairs, so "the one node it follows" isn't well-defined for it; remove and re-author the
+/// table instead (`remove_action` + a fresh `bactiontool` "lookup" call), which is always safe
+/// and never leaves a partial table. Refuses, changing nothing, when: the action node doesn't
+/// exist or is ambiguous; its connections don't all name the same single parameter node already
+/// (an unsupported, non-self-authored shape — never guessed at); `target` doesn't name an
+/// existing parameter node in this same block; or `target`'s own kind cannot drive this action
+/// kind (see [`connection_compatible`]). Rewiring to the parameter already connected is a safe
+/// no-op (returns the object unchanged rather than erroring).
+pub fn rewired_action_connection(d: &Drawing, block: &str, node: i32, target: i32) -> Result<ForeignObject, String> {
+    let (graph, action, mut object) = located_action(d, block, node)?;
+    let Some((subclass, pairs)) = connection_layout(&action.kind) else {
+        return Err(
+            "Rewiring the connected parameter is available for Stretch, Move, Array, PolarStretch, Rotate, Scale and Flip actions only (a Lookup \
+             action's own table columns are not supported yet; remove and re-author it instead)."
+                .into(),
+        );
+    };
+    let (start, end) = subclass_bounds(&object, subclass)?;
+    let mut current_nodes: HashSet<i32> = HashSet::new();
+    for (node_code, _) in pairs {
+        let mut matches = object.tags.iter().enumerate().take(end).skip(start).filter(|(_, t)| t.code == *node_code);
+        let field = matches.next().ok_or("Missing connection field; refusing a structural rewrite.")?;
+        if matches.next().is_some() {
+            return Err("Ambiguous connection field.".into());
+        }
+        let n: i32 = field.1.value.trim().parse().map_err(|_| "Invalid connection node id.".to_string())?;
+        current_nodes.insert(n);
+    }
+    if current_nodes.len() != 1 {
+        return Err("This action's own connections don't all name the same parameter; rewiring isn't supported for this shape.".into());
+    }
+    let old = *current_nodes.iter().next().ok_or("Missing connection.")?;
+    if old == target {
+        return Ok(object);
+    }
+    let target_param = graph.parameters.iter().find(|p| p.node == target).ok_or("`target` must name an existing parameter node in this block.")?;
+    if !connection_compatible(&action.kind, &target_param.kind) {
+        return Err("That parameter's value cannot drive this action; the two kinds are incompatible.".into());
+    }
+    for (node_code, _) in pairs {
+        overwrite_one(&mut object, start, end, *node_code, target.to_string())?;
+    }
+    Ok(object)
+}
+
+/// The one action object node `node` names, re-validated against the whole raw graph, alongside
+/// the graph model itself (so a caller can look up other parameters/actions by node without a
+/// second read). A clone of the object, ready for in-place tag edits.
+fn located_action(d: &Drawing, block: &str, node: i32) -> Result<(super::DynamicBlock, super::Action, ForeignObject), String> {
+    validate_graph_identity(d, block)?;
+    let graph = super::dynamic_block(d, block).ok_or("No readable dynamic-block graph in this block.")?;
+    let mut actions = graph.actions.iter().filter(|a| a.node == node);
+    let action = actions.next().ok_or("Action node not found.")?.clone();
+    if actions.next().is_some() || graph.parameters.iter().any(|p| p.node == node) {
+        return Err("Ambiguous action node.".into());
+    }
+    let mut objects = d.foreign.objects.iter().filter(|o| o.handle == action.handle);
+    let object = objects.next().ok_or("Action object not found.")?.clone();
+    if objects.next().is_some() {
+        return Err("Ambiguous action object handle.".into());
+    }
+    Ok((graph, action, object))
+}
+
 fn apply_action_frame(action: &super::Action, object: &mut ForeignObject, frame: &[Vec2]) -> Result<(), String> {
     if frame.len() < 2 || frame.len() > super::MAX_NODES {
         return Err("A stretch frame needs between 2 and 10000 points.".into());

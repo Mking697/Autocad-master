@@ -23,7 +23,10 @@ mod apply;
 mod author;
 mod edit;
 mod grips;
-pub use edit::{edited_action_fields, edited_action_selection, edited_lookup_table, edited_parameter_fields};
+pub use edit::{
+    RemovalPlan, edited_action_fields, edited_action_selection, edited_lookup_table, edited_parameter_fields, remove_action, remove_parameter,
+    rewired_action_connection,
+};
 mod reference;
 pub use apply::{drag_grip, set_property};
 pub use author::{

@@ -133,6 +133,21 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                 "{state: string | null} — AutoCAD's own Visibility States ribbon control: while a Visibility parameter is pending in this BEDIT session, hides every one of its controlled objects that isn't in the named state (any object NOT under visibility control always stays visible); `null` (or omitting `state`) clears the preview back to showing every controlled object. Scope matches `bparameter.visibility.states`: only the still-pending parameter, not an older saved graph. Implemented through `Drawing::hidden_objects` (the same mechanism as ISOLATEOBJECTS/HIDEOBJECTS), on the editor's own live document only — BSAVE/BCLOSE never carry it into the block or the host drawing.",
             )
             .enabled(has_pending_visibility),
+        CommandSpec::new("bparameter.remove", "Remove Parameter", run_bparameter_remove)
+            .params(
+                "{node: integer, cascade?: bool (default false)} — removes an existing saved parameter node from the block currently open in BEDIT (general graph editing: the parameter/action pairing is no longer append-only). Refuses, changing nothing, when the node doesn't exist or is ambiguous, or when any action still connects to it (its own driving connection, a Rotate/Scale base-point connection, or a Lookup table column) and `cascade` isn't `true` — the error names every dependent action by node and name. `cascade: true` removes the parameter and every dependent action together in one step (never leaves a dangling reference). Unavailable while a BPARAMETER/BACTIONTOOL authoring is still pending in this BEDIT session (close and reopen first).",
+            )
+            .enabled(editing),
+        CommandSpec::new("bactiontool.remove", "Remove Action", run_bactiontool_remove)
+            .params(
+                "{node: integer} — removes an existing saved action node from the block currently open in BEDIT. No other graph member can depend on an action, so this never cascades or reports a dependent. Refuses, changing nothing, when the node doesn't exist or is ambiguous. Unavailable while a BPARAMETER/BACTIONTOOL authoring is still pending in this BEDIT session (close and reopen first).",
+            )
+            .enabled(editing),
+        CommandSpec::new("bactiontool.rewire", "Rewire Action", run_bactiontool_rewire)
+            .params(
+                "{node: integer, target: integer} — reconnects an existing saved action's own main data connection(s) from whichever single parameter node it currently follows to a different parameter node (`target`) in the same block: the general-graph-editing connection-rewiring operation. Available for Stretch, Move, Array, PolarStretch, Rotate, Scale and Flip actions (not Lookup — its table has its own separate input columns; remove and re-author it with `bactiontool` type \"lookup\" instead). Refuses, changing nothing, when the action node doesn't exist or is ambiguous, its connections don't already all name one single parameter (an unsupported, non-self-authored shape), `target` doesn't name an existing parameter node in this block, or `target`'s own kind cannot drive this action (e.g. rewiring a Rotate/Scale action to a one-point Point/BasePoint parameter, or a Flip action to anything but another Flip parameter). Rewiring to the parameter already connected is a harmless no-op. Unavailable while a BPARAMETER/BACTIONTOOL authoring is still pending in this BEDIT session (close and reopen first).",
+            )
+            .enabled(editing),
         CommandSpec::new("bactiontool", "Action Tool", run_bactiontool)
             .menu(&["Tools", "Block Editor", "Action Tool", "Stretch"])
             .alias(&["actiontool"])
@@ -1124,6 +1139,74 @@ fn edit_existing_parameter(s: &mut Session, p: &Value) -> Result<Value> {
         *destination = edited;
     }
     Ok(json!({"node": node}))
+}
+
+/// Apply a [`cadcraft_doc::dynblock::RemovalPlan`] to the drawing currently open in BEDIT:
+/// drop every removed object and install the already-stripped evaluation graph object, as one
+/// atomic change (never the objects without the graph update, or vice versa — the two always
+/// travel together, see `RemovalPlan`'s own doc comment).
+fn apply_removal(s: &mut Session, cmd: &'static str, plan: cadcraft_doc::dynblock::RemovalPlan) -> Result<()> {
+    let foreign = std::sync::Arc::make_mut(&mut s.doc_mut()?.foreign);
+    let before = foreign.objects.len();
+    foreign.objects.retain(|o| !plan.removed.contains(&o.handle));
+    if foreign.objects.len() + plan.removed.len() != before {
+        return Err(bad(cmd, "Could not locate every object to remove."));
+    }
+    let index = foreign.objects.iter().position(|o| o.handle == plan.graph.handle).ok_or_else(|| bad(cmd, "Evaluation graph object not found."))?;
+    foreign.objects[index] = plan.graph;
+    Ok(())
+}
+
+fn run_bparameter_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "bparameter.remove";
+    let node = p.get("node").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad(cmd, "`node` must be an i32 integer."))?;
+    let cascade = bool_or(p, "cascade", false);
+    let st = s.state()?;
+    let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    if be.pending_param.is_some() || be.pending_action.is_some() {
+        return Err(bad(cmd, "Close and reopen the Block Editor before editing a saved graph with pending authoring."));
+    }
+    let block = if be.current { "*Model_Space".to_string() } else { be.name.clone() };
+    let plan = cadcraft_doc::dynblock::remove_parameter(&st.doc, &block, node, cascade).map_err(|e| bad(cmd, e))?;
+    let detached: Vec<Value> = plan.detached.iter().map(|(n, name)| json!({"node": n, "name": name})).collect();
+    let removed_count = plan.removed.len();
+    apply_removal(s, cmd, plan)?;
+    Ok(json!({"node": node, "removed": removed_count, "detachedActions": detached}))
+}
+
+fn run_bactiontool_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "bactiontool.remove";
+    let node = p.get("node").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad(cmd, "`node` must be an i32 integer."))?;
+    let st = s.state()?;
+    let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    if be.pending_param.is_some() || be.pending_action.is_some() {
+        return Err(bad(cmd, "Close and reopen the Block Editor before editing a saved graph with pending authoring."));
+    }
+    let block = if be.current { "*Model_Space".to_string() } else { be.name.clone() };
+    let plan = cadcraft_doc::dynblock::remove_action(&st.doc, &block, node).map_err(|e| bad(cmd, e))?;
+    apply_removal(s, cmd, plan)?;
+    Ok(json!({"node": node}))
+}
+
+fn run_bactiontool_rewire(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "bactiontool.rewire";
+    let node = p.get("node").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad(cmd, "`node` must be an i32 integer."))?;
+    let target =
+        p.get("target").and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| bad(cmd, "`target` must be an i32 integer."))?;
+    let st = s.state()?;
+    let be = st.block_edit.as_ref().ok_or_else(|| bad(cmd, "The Block Editor is not open."))?;
+    if be.pending_param.is_some() || be.pending_action.is_some() {
+        return Err(bad(cmd, "Close and reopen the Block Editor before editing a saved graph with pending authoring."));
+    }
+    let block = if be.current { "*Model_Space".to_string() } else { be.name.clone() };
+    let edited = cadcraft_doc::dynblock::rewired_action_connection(&st.doc, &block, node, target).map_err(|e| bad(cmd, e))?;
+    let index = st.doc.foreign.objects.iter().position(|o| o.handle == edited.handle).ok_or_else(|| bad(cmd, "Action object not found."))?;
+    if st.doc.foreign.objects.get(index) != Some(&edited) {
+        let foreign = std::sync::Arc::make_mut(&mut s.doc_mut()?.foreign);
+        let destination = foreign.objects.get_mut(index).ok_or_else(|| bad(cmd, "Action object not found."))?;
+        *destination = edited;
+    }
+    Ok(json!({"node": node, "target": target}))
 }
 
 /// BPARAMETER's Rotation menu/toolbar entry: shares BPARAMETER's own JSON form and node-edit
