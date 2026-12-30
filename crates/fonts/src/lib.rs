@@ -31,7 +31,7 @@ pub use mtext::{
 mod craft_fonts;
 pub use craft_fonts::{CRAFT_FONTS, CraftFont};
 pub mod shx;
-pub use shx::{ShxError, ShxFont};
+pub use shx::{CodePage, ShxError, ShxFont};
 
 /// Name of the built-in font.
 pub const BUILTIN_FONT: &str = "CADCraft Stroke";

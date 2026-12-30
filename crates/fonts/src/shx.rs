@@ -43,6 +43,27 @@
 //! for a character the primary SHX font doesn't define, the same chokepoint
 //! ([`shape`]/[`width`]) every other SHX character already goes through.
 //!
+//! ## DBCS code-page translation for real CJK big fonts
+//! A **real** Autodesk-numbered CJK big font indexes its glyphs by the character's byte
+//! sequence in one of four double-byte code pages (GB2312 for simplified Chinese, Big5 for
+//! traditional Chinese, KSC 5601 for Korean, Shift-JIS for Japanese — the four CJK big-font code
+//! pages AutoCAD itself ships/documents support for), not by the character's own Unicode code
+//! point. [`CodePage`] and [`dbcs_index`] translate a drawn `char` into that index — packed as
+//! `(lead_byte << 8) | trail_byte` for a genuine two-byte code, or the single byte unchanged for
+//! an ASCII-range one — via `encoding_rs`'s standard, publicly documented GBK/Big5/EUC-KR/
+//! Shift_JIS tables (GBK and EUC-KR are strict supersets of GB2312 and KSC 5601 respectively, so
+//! every true GB2312/KSC-5601 character encodes identically through them). A big font only gets
+//! this treatment once a code page is attached to it — [`register_big_font`] for an
+//! embedding host or this module's own tests, or the `CADCRAFT_SHX_CODEPAGE_<NAME>` environment
+//! variable (`GB2312`/`BIG5`/`KSC5601`/`SHIFTJIS`, case-insensitive) for a big font found on
+//! disk — so a Unicode-keyed/unifont-style big font (what every one of this module's
+//! pre-existing tests and, most likely, a user's own hand-authored big font already use) keeps
+//! exactly its previous raw-code-point lookup. When a code page *is* attached, the raw code
+//! point is never consulted as a fallback: a character with no mapping in that code page (an
+//! `encoding_rs` encode failure) reports no glyph at all, which [`shape`]/[`width`] then draw as
+//! the missing-glyph box — never the file's own, unrelated glyph that happens to sit at that
+//! character's numeric Unicode value, which would be silently *wrong* rather than simply absent.
+//!
 //! Cross-checked, since the format isn't described at this byte level in Autodesk's published
 //! Customization Guide (which documents only the plain-text `.shp` source a `BIGFONT`-linked
 //! font compiles from — "About Defining a Big Font", "About Defining an Extended Big Font
@@ -55,14 +76,6 @@
 //!
 //! ## What this wiring does *not* cover
 //! Disclosed explicitly, rather than left to be discovered as a bug:
-//! - **Code-page translation**: a big font's characters are looked up by the drawn character's
-//!   own Unicode code point (the same convention [`parse_unifont`] already uses for its shape
-//!   numbers), not by first re-encoding it into the double-byte code page (GB2312, Big5, KSC
-//!   5601, Shift-JIS…) a real CJK big font's codes are actually numbered in. A synthetic big
-//!   font built with Unicode-valued codes (this module's own tests) round-trips exactly; a real
-//!   DBCS-numbered big font's glyphs for characters above the ranges it declares (ASCII-range
-//!   codes, typically) won't line up without that translation, so they draw like a character
-//!   neither font defines (the missing-glyph box) rather than the wrong glyph.
 //! - **Composite ("extended") big-font characters**, whose shapes combine scaled, positioned
 //!   *primitives* via a `code,0,primitive#,basepoint-x,basepoint-y,width,height` form of
 //!   subshape call (Autodesk's "About Defining an Extended Big Font File"), are not specially
@@ -146,6 +159,90 @@ pub struct ShxFont {
     shapes: BTreeMap<u32, Vec<u8>>,
     /// Unifont subshape references (code 7) are 2 bytes; old-format ones are 1 byte.
     wide_subshapes: bool,
+    /// When this font is used as a *big* font ([`crate::TextFont::Shx`]'s second field), the
+    /// DBCS code page its glyphs are really numbered in, if one has been configured for it
+    /// ([`register_big_font`], or the `CADCRAFT_SHX_CODEPAGE_<NAME>` environment variable for a
+    /// disk-found font — see the module doc). `None` for a plain/primary font (code pages only
+    /// apply to a lookup made *as* a linked big font) and for a big font nothing configured a
+    /// code page for, which keeps the previous raw-Unicode-code-point lookup unchanged.
+    code_page: Option<CodePage>,
+}
+
+/// A DBCS (double-byte character set) code page a real CJK SHX big font's glyphs may be
+/// numbered in, instead of by Unicode code point. These are the four CJK big-font code pages
+/// AutoCAD itself ships/documents support for (Autodesk's Customization Guide, "About Defining
+/// a Big Font" / "About Unicode Font Descriptions", and the `BIGFONT` system variable's own
+/// documented code-page list): GB2312 for simplified Chinese, Big5 for traditional Chinese,
+/// KSC 5601 for Korean, Shift-JIS for Japanese.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodePage {
+    /// Simplified Chinese (GB2312). Encoded via `encoding_rs`'s GBK table, a strict superset of
+    /// GB2312 that encodes every true GB2312 character to its identical GB2312 byte pair.
+    Gb2312,
+    /// Traditional Chinese (Big5).
+    Big5,
+    /// Korean (KSC 5601). Encoded via `encoding_rs`'s EUC-KR table, a strict superset of
+    /// KSC 5601 that encodes every true KSC 5601 character to its identical byte pair.
+    Ksc5601,
+    /// Japanese (Shift-JIS).
+    ShiftJis,
+}
+
+impl CodePage {
+    /// Parses one of the four code-page names (case-insensitive; a couple of common aliases
+    /// accepted), for `register_big_font` callers and the `CADCRAFT_SHX_CODEPAGE_<NAME>`
+    /// environment variable. `None` for anything else, rather than guessing.
+    pub fn from_name(s: &str) -> Option<CodePage> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "GB2312" | "GBK" | "GB" | "CHINESE" | "CHINESE_SIMPLIFIED" => Some(CodePage::Gb2312),
+            "BIG5" | "BIG-5" | "CHINESE_TRADITIONAL" => Some(CodePage::Big5),
+            "KSC5601" | "KSC-5601" | "KSC" | "EUCKR" | "EUC-KR" | "KOREAN" => Some(CodePage::Ksc5601),
+            "SHIFTJIS" | "SHIFT-JIS" | "SHIFT_JIS" | "SJIS" | "JAPANESE" => Some(CodePage::ShiftJis),
+            _ => None,
+        }
+    }
+
+    fn encoding(self) -> &'static encoding_rs::Encoding {
+        match self {
+            CodePage::Gb2312 => encoding_rs::GBK,
+            CodePage::Big5 => encoding_rs::BIG5,
+            CodePage::Ksc5601 => encoding_rs::EUC_KR,
+            CodePage::ShiftJis => encoding_rs::SHIFT_JIS,
+        }
+    }
+}
+
+/// Re-encodes `c` into `page`'s DBCS byte sequence, packed into one lookup index exactly as a
+/// real big font's own `(u16 code, …)` index entries number it: a genuine two-byte code as
+/// `(lead_byte << 8) | trail_byte`, or the single byte unchanged for an ASCII-range character
+/// (every DBCS code page keeps the ASCII range as single-byte pass-through). `None` when `c`
+/// has no mapping in `page` at all (`encoding_rs` reports an encode failure) — never a guess, so
+/// the caller falls back to the missing-glyph box rather than risk the file's own, unrelated
+/// glyph that happens to occupy that numeric value.
+fn dbcs_index(page: CodePage, c: char) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    let input = c.encode_utf8(&mut buf);
+    let (bytes, _, had_errors) = page.encoding().encode(input);
+    if had_errors {
+        return None;
+    }
+    match bytes.as_ref() {
+        [b] => Some(u32::from(*b)),
+        [hi, lo] => Some((u32::from(*hi) << 8) | u32::from(*lo)),
+        _ => None,
+    }
+}
+
+/// Resolves the lookup index for drawing/measuring `c` from a linked **big** font: its own DBCS
+/// index when `big` has a [`CodePage`] configured ([`register_big_font`]; never falling back to
+/// the raw Unicode code point for an unmapped character — see the module doc), or the raw
+/// Unicode code point unchanged when it doesn't (every pre-existing Unicode-keyed/unifont-style
+/// big font, including this module's own tests).
+fn big_font_index(big: &ShxFont, c: char) -> Option<u32> {
+    match big.code_page {
+        Some(page) => dbcs_index(page, c),
+        None => Some(u32::from(c)),
+    }
 }
 
 impl ShxFont {
@@ -223,7 +320,7 @@ fn parse_old(data: &[u8]) -> Result<ShxFont, ShxError> {
     }
     // Shape 0 (old-format fonts only) carries the font's own above/below/mode instead of a glyph.
     let (above, below) = shapes.remove(&0).and_then(|v| Some((*v.first()?, *v.get(1)?))).unwrap_or((0, 0));
-    Ok(ShxFont { above, below, shapes, wide_subshapes: false })
+    Ok(ShxFont { above, below, shapes, wide_subshapes: false, code_page: None })
 }
 
 /// The `unifont 1.0` format: a `0x1A` sentinel, 6 reserved bytes, a nul-terminated font name,
@@ -250,13 +347,14 @@ fn parse_unifont(data: &[u8]) -> Result<ShxFont, ShxError> {
         shapes.insert(number, rec[name_len + 1..].to_vec());
         pos += byte_len;
     }
-    Ok(ShxFont { above, below, shapes, wide_subshapes: true })
+    Ok(ShxFont { above, below, shapes, wide_subshapes: true, code_page: None })
 }
 
 /// The `bigfont 1.0` format: a `0x1A` sentinel, then `u16` index-entry size (must be `8`, the
 /// only size cross-checked examples use), `u16` record count, `u16` lead-byte-range count, that
-/// many `(u16 first, u16 last)` ranges (kept only as data — a character is looked up by its own
-/// code point, not by re-deriving a code page's lead/trail split; see the module doc), then
+/// many `(u16 first, u16 last)` ranges (kept only as data — a lead-byte range describes the
+/// code page's own first-byte layout, not a per-character lookup; see [`dbcs_index`] for the
+/// actual code-page-aware lookup this module performs against a configured [`CodePage`]), then
 /// `count` 8-byte `(u16 code, u16 byte_len, u32 absolute_offset)` index entries, each pointing
 /// elsewhere in the file at a NUL-terminated name followed by `byte_len - name_len - 1` program
 /// bytes. Record `0`'s program carries the font's own `above`/`below`, exactly as [`parse_old`]
@@ -312,7 +410,7 @@ fn parse_bigfont(data: &[u8]) -> Result<ShxFont, ShxError> {
             shapes.insert(code, body.to_vec());
         }
     }
-    Ok(ShxFont { above, below, shapes, wide_subshapes: true })
+    Ok(ShxFont { above, below, shapes, wide_subshapes: true, code_page: None })
 }
 
 /// Unit vectors for the 16 vector directions a plain vector code (`code > 15`) draws in: index
@@ -906,11 +1004,27 @@ pub fn find(name: &str) -> Option<Arc<ShxFont>> {
     }
     let path = g.paths.get(&stem)?.clone();
     let bytes = read_file(&path)?;
-    let font = Arc::new(parse(&bytes).ok()?);
+    let mut parsed = parse(&bytes).ok()?;
+    parsed.code_page = configured_code_page(&stem);
+    let font = Arc::new(parsed);
     if g.fonts.len() < MAX_CACHED_SHX_FONTS {
         g.fonts.insert(stem, font.clone());
     }
     Some(font)
+}
+
+/// `CADCRAFT_SHX_CODEPAGE_<NAME>` (`<NAME>` the font's own file stem, upper-cased with every
+/// non alphanumeric byte turned into `_`) configures the DBCS code page a disk-found big font's
+/// glyphs are really numbered in — see the module doc and [`CodePage::from_name`] for the
+/// accepted values. Unset, or set to something [`CodePage::from_name`] doesn't recognise,
+/// leaves the font's previous raw-Unicode-code-point lookup unchanged (never panics on a
+/// misconfigured or absent value).
+fn configured_code_page(stem: &str) -> Option<CodePage> {
+    let mut var = String::from("CADCRAFT_SHX_CODEPAGE_");
+    for b in stem.to_ascii_uppercase().bytes().take(128) {
+        var.push(if b.is_ascii_alphanumeric() { b as char } else { '_' });
+    }
+    CodePage::from_name(&std::env::var(var).ok()?)
 }
 
 /// Register already-read SHX/SHP bytes under a name, taking priority over a disk scan: used by
@@ -918,6 +1032,18 @@ pub fn find(name: &str) -> Option<Arc<ShxFont>> {
 /// web has no file system to scan).
 pub fn register(name: &str, bytes: &[u8]) -> Result<(), ShxError> {
     let font = parse(bytes)?;
+    lock().fonts.insert(key(name), Arc::new(font));
+    Ok(())
+}
+
+/// As [`register`], but for a **big** font whose glyphs are really numbered in `code_page`
+/// (one of the four real CJK DBCS big-font code pages — see the module doc), not by Unicode
+/// code point: every subsequent lookup through this font as a linked big font
+/// ([`crate::TextFont::resolve_with_big_font`]) re-encodes the drawn character into that code
+/// page first ([`dbcs_index`]), instead of using its raw code point.
+pub fn register_big_font(name: &str, bytes: &[u8], code_page: CodePage) -> Result<(), ShxError> {
+    let mut font = parse(bytes)?;
+    font.code_page = Some(code_page);
     lock().fonts.insert(key(name), Arc::new(font));
     Ok(())
 }
@@ -951,9 +1077,9 @@ fn draw_shx_char(out: &mut crate::Shaped, font: &ShxFont, number: u32, x: f64, s
 /// convention as the built-in stroke font), baseline at y = 0, x from 0, using the file's own
 /// real glyph shapes and (through [`ShxFont::advance_width`]) its own real advance widths. A
 /// character the primary font doesn't define is drawn from `big` (a text style's linked
-/// `BIGFONT`, looked up by the character's own Unicode code point — see the module doc's
-/// disclosed code-page-translation limitation) when it has one, else as the stroke font's
-/// missing-glyph box (see the module doc for what else isn't covered).
+/// `BIGFONT`, looked up through [`big_font_index`] — the character's own DBCS index when `big`
+/// has a [`CodePage`] configured, else its raw Unicode code point) when it has one, else as the
+/// stroke font's missing-glyph box (see the module doc for what else isn't covered).
 pub fn shape(font: &ShxFont, big: Option<&ShxFont>, s: &str, height: f64, width_factor: f64, oblique: f64) -> crate::Shaped {
     let h = if height.is_finite() && height > 0.0 { height } else { 1.0 };
     let wf = if width_factor.is_finite() && width_factor.abs() > 1e-6 { width_factor } else { 1.0 };
@@ -969,7 +1095,11 @@ pub fn shape(font: &ShxFont, big: Option<&ShxFont>, s: &str, height: f64, width_
         }
         let number = u32::from(c);
         let adv = draw_shx_char(&mut out, font, number, x, scale, wf, shear)
-            .or_else(|| big.zip(big_scale).and_then(|(b, bs)| draw_shx_char(&mut out, b, number, x, bs, wf, shear)))
+            .or_else(|| {
+                let (b, bs) = big.zip(big_scale)?;
+                let idx = big_font_index(b, c)?;
+                draw_shx_char(&mut out, b, idx, x, bs, wf, shear)
+            })
             .unwrap_or_else(|| {
                 if c.is_whitespace() {
                     crate::char_advance(c) * h * wf
@@ -988,7 +1118,8 @@ pub fn shape(font: &ShxFont, big: Option<&ShxFont>, s: &str, height: f64, width_
 
 /// Width of one line set in an SHX font, from its own real advance widths
 /// ([`ShxFont::advance_width`]) without building its outlines. As [`shape`], a character the
-/// primary font doesn't define is measured from `big` when it has one.
+/// primary font doesn't define is measured from `big` when it has one, through the same
+/// [`big_font_index`] DBCS-aware lookup.
 pub fn width(font: &ShxFont, big: Option<&ShxFont>, s: &str, height: f64, width_factor: f64) -> f64 {
     let h = if height.is_finite() && height > 0.0 { height } else { 1.0 };
     let wf = if width_factor.is_finite() && width_factor.abs() > 1e-6 { width_factor } else { 1.0 };
@@ -1001,7 +1132,11 @@ pub fn width(font: &ShxFont, big: Option<&ShxFont>, s: &str, height: f64, width_
             let number = u32::from(*c);
             font.advance_width(number)
                 .map(|a| a * scale * wf)
-                .or_else(|| big.zip(big_scale).and_then(|(b, bs)| b.advance_width(number).map(|a| a * bs * wf)))
+                .or_else(|| {
+                    let (b, bs) = big.zip(big_scale)?;
+                    let idx = big_font_index(b, *c)?;
+                    b.advance_width(idx).map(|a| a * bs * wf)
+                })
                 .unwrap_or_else(|| crate::char_advance(*c) * h * wf)
         })
         .sum()
@@ -1094,6 +1229,93 @@ mod tests {
         let g = font.glyph_outline(0xA1A1).expect("has an outline");
         assert_eq!(g.strokes, vec![vec![(0.0, 0.0), (4.0, 0.0)]]);
         assert_eq!(font.advance_width(0xA1A1), Some(4.0));
+    }
+
+    #[test]
+    fn dbcs_index_translates_real_cjk_characters_to_their_documented_code_page_index() {
+        // Real, publicly documented GB2312/Big5/KSC5601/Shift-JIS byte values for one character
+        // in each code page (cross-checked independently of this module, not derived from it):
+        // simplified Chinese "中" is GB2312 0xD6D0, traditional Chinese "中" is Big5 0xA4A4,
+        // Korean "한" is KSC5601/EUC-KR 0xC7D1, Japanese katakana "ア" is Shift-JIS 0x8341.
+        assert_eq!(dbcs_index(CodePage::Gb2312, '中'), Some(0xD6D0));
+        assert_eq!(dbcs_index(CodePage::Big5, '中'), Some(0xA4A4));
+        assert_eq!(dbcs_index(CodePage::Ksc5601, '한'), Some(0xC7D1));
+        assert_eq!(dbcs_index(CodePage::ShiftJis, 'ア'), Some(0x8341));
+        // ASCII passes through unchanged (single-byte) in every DBCS code page.
+        assert_eq!(dbcs_index(CodePage::Gb2312, 'A'), Some(0x41));
+    }
+
+    #[test]
+    fn dbcs_index_is_none_for_a_character_with_no_mapping_in_the_code_page() {
+        // "한" (Korean) has no GB2312/GBK mapping: never guessed into some other index.
+        assert_eq!(dbcs_index(CodePage::Gb2312, '한'), None);
+    }
+
+    #[test]
+    fn gb2312_big_font_draws_a_real_cjk_character_through_its_true_dbcs_index() {
+        // The primary font only draws 'A'; the linked big font's one glyph sits at GB2312's
+        // real index for "中" (0xD6D0, not its Unicode code point 0x4E2D) and is configured as
+        // a GB2312 big font — proving the full code-page-aware lookup path, not a coincidence.
+        let primary = parse(&synth_old('A' as u16, &[0x40, 0])).expect("parses");
+        let mut big = parse(&synth_bigfont(0xD6D0, &[0x40, 0])).expect("parses");
+        big.code_page = Some(CodePage::Gb2312);
+        assert!(!big.has_shape(0x4E2D), "never indexed by the raw Unicode code point");
+        assert!(big.has_shape(0xD6D0));
+
+        let shaped = shape(&primary, Some(&big), "中", 1.0, 1.0, 0.0);
+        assert!(!shaped.strokes.is_empty(), "drew the real glyph, not the missing-glyph box");
+        assert!(shaped.width > 0.0);
+        assert_eq!(width(&primary, Some(&big), "中", 1.0, 1.0), shaped.width);
+    }
+
+    #[test]
+    fn unicode_keyed_big_font_without_a_configured_code_page_is_unaffected() {
+        // No code page configured (`code_page: None`, the default and every pre-existing test's
+        // convention): the previous raw-Unicode-code-point lookup still works unchanged.
+        let primary = parse(&synth_old('A' as u16, &[0x40, 0])).expect("parses");
+        let big = parse(&synth_bigfont(u32::from('中') as u16, &[0x40, 0])).expect("parses");
+        assert_eq!(big.code_page, None);
+        let shaped = shape(&primary, Some(&big), "中", 1.0, 1.0, 0.0);
+        assert!(!shaped.strokes.is_empty());
+    }
+
+    #[test]
+    fn a_character_unmapped_in_the_configured_code_page_never_panics_and_never_draws_the_wrong_glyph() {
+        // The big font happens to define a glyph at the raw Unicode code point of "한" (0xD55C)
+        // too, as a deliberately hostile fixture: with GB2312 configured, "한" has no GB2312
+        // mapping, so the raw-code-point glyph must NOT be drawn (that would be a silently
+        // wrong glyph) — the character instead falls back to the missing-glyph box.
+        let primary = parse(&synth_old('A' as u16, &[0x40, 0])).expect("parses");
+        let mut big = parse(&synth_bigfont(u32::from('한') as u16, &[0x60, 0])).expect("parses");
+        big.code_page = Some(CodePage::Gb2312);
+        assert_eq!(dbcs_index(CodePage::Gb2312, '한'), None);
+        assert_eq!(big_font_index(&big, '한'), None);
+
+        let shaped = shape(&primary, Some(&big), "한", 1.0, 1.0, 0.0);
+        // Drawn as the stroke font's own missing-glyph box, not the big font's coincidentally
+        // Unicode-numbered glyph (which uses a different, +6-unit vector, so would produce a
+        // different advance width than the stroke font's missing-glyph advance).
+        assert_eq!(width(&primary, Some(&big), "한", 1.0, 1.0), shaped.width);
+        assert_ne!(shaped.width, 6.0);
+    }
+
+    #[test]
+    fn register_big_font_and_env_configured_code_page_never_panic_on_a_hostile_name() {
+        // Public API surface: never panics on an empty/hostile name, same convention as
+        // `register`'s own hostile-input coverage.
+        assert!(register_big_font("", &synth_bigfont(0xD6D0, &[0x40, 0]), CodePage::Gb2312).is_ok());
+        assert_eq!(find(""), None);
+        assert_eq!(CodePage::from_name("not a real code page"), None);
+        assert_eq!(configured_code_page("cadcraft-dbcs-codepage-test-missing-env-var"), None);
+    }
+
+    #[test]
+    fn register_big_font_is_findable_and_dbcs_indexed_through_the_public_api() {
+        register_big_font("cadcraft-dbcs-public-api-big", &synth_bigfont(0xA4A4, &[0x50, 0]), CodePage::Big5).expect("registers");
+        let big = find("cadcraft-dbcs-public-api-big").expect("found");
+        assert_eq!(big.code_page, Some(CodePage::Big5));
+        assert!(!big.has_shape(0x4E2D));
+        assert!(big.has_shape(0xA4A4));
     }
 
     #[test]
