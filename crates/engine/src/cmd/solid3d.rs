@@ -60,7 +60,7 @@
 //!   input (many subtrahends can split exponentially); past the cap the command refuses cleanly
 //!   rather than allocating unbounded memory.
 
-use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Sphere3d, Wedge3d};
+use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Sphere3d, Torus3d, Wedge3d};
 use cadcraft_geom::Vec3;
 use serde_json::{Value, json};
 
@@ -94,6 +94,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{base: [x,y,z], baseRadius: r, height: h, topRadius?: r2} — upright, axis-aligned, \
                  circular only; `topRadius` defaults to 0 (a true point-apex cone); a nonzero \
                  `topRadius` (even greater than `baseRadius`) produces a frustum",
+        ),
+        CommandSpec::new("torus", "Torus", run_torus).menu(&["Draw", "Modeling", "Torus"]).params(
+            "{center: [x,y,z], radius1: r1, radius2: r2} — upright, axis-aligned, circular only; \
+                 `radius1` is the distance from the centre to the centre of the tube, `radius2` \
+                 is the tube's own cross-section radius; `radius2` greater than `radius1` \
+                 produces a self-intersecting torus with no centre hole (a valid real AutoCAD \
+                 TORUS, not rejected)",
         ),
     ]
 }
@@ -326,6 +333,29 @@ fn run_cone(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let handle = s.add_entity(EntityKind::Cone3d(c))?;
+    Ok(json!({ "handle": handle.hex() }))
+}
+
+// ---------------- TORUS ----------------
+
+/// Phase 3's sixth solid primitive: AutoCAD's own TORUS (centre, `radius1` — distance from
+/// centre to the tube's own centre — and `radius2` — the tube's cross-section radius). Same
+/// JSON-only, WCS-coordinates, no-prompt-sequence shape as `cylinder`/`sphere`/`wedge`/`cone`;
+/// it does not participate in `union`/`intersect`/`subtract`'s box-only CSG path either
+/// (disclosed, out of scope, same as the other non-box primitives).
+fn run_torus(s: &mut Session, p: &Value) -> Result<Value> {
+    let center = vec3_param(p, "center").ok_or_else(|| bad("torus", "`center` ([x, y, z]) is required"))?;
+    let radius1 = p.get("radius1").and_then(Value::as_f64).ok_or_else(|| bad("torus", "`radius1` (number) is required"))?;
+    let radius2 = p.get("radius2").and_then(Value::as_f64).ok_or_else(|| bad("torus", "`radius2` (number) is required"))?;
+    // `center` is given in the session's current UCS, same convention as `cylinder`/`sphere`/
+    // `cone`. A torus has no orientation of its own (always upright in this slice), so only its
+    // single point needs repositioning.
+    let center = ucs_aware_point(s, "torus", center)?;
+    let t = Torus3d { center, radius1, radius2 };
+    if !t.is_valid() {
+        return Err(bad("torus", "`radius1` and `radius2` must both be finite and strictly positive"));
+    }
+    let handle = s.add_entity(EntityKind::Torus3d(t))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 

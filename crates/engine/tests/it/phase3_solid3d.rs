@@ -3,7 +3,7 @@
 //! degenerate input never panicking.
 
 use cadcraft_engine::Session;
-use cadcraft_engine::doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Sphere3d, Wedge3d};
+use cadcraft_engine::doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Sphere3d, Torus3d, Wedge3d};
 use cadcraft_engine::ucs::Ucs;
 use cadcraft_geom::Vec3;
 use serde_json::json;
@@ -46,6 +46,13 @@ fn wedge3d(s: &Session) -> Option<(String, Wedge3d)> {
 fn cone3d(s: &Session) -> Option<(String, Cone3d)> {
     s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
         EntityKind::Cone3d(c) => Some((e.handle.hex(), c.clone())),
+        _ => None,
+    })
+}
+
+fn torus3d(s: &Session) -> Option<(String, Torus3d)> {
+    s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+        EntityKind::Torus3d(t) => Some((e.handle.hex(), t.clone())),
         _ => None,
     })
 }
@@ -818,6 +825,145 @@ fn cone_move_transform_shifts_base_center_and_scales_both_radii() {
     assert_eq!(c.base_radius, 2.0);
     assert_eq!(c.top_radius, 1.0);
     assert_eq!(c.height, 5.0);
+}
+
+// ---------------- TORUS ----------------
+
+#[test]
+fn torus_json_creates_an_upright_torus() {
+    let mut s = Session::new();
+    let r = s.execute("torus", &json!({ "center": [1, 2, 3], "radius1": 5.0, "radius2": 1.0 })).unwrap();
+    let (h, t) = torus3d(&s).expect("a Torus3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((t.center.x, t.center.y, t.center.z), (1.0, 2.0, 3.0));
+    assert_eq!(t.radius1, 5.0);
+    assert_eq!(t.radius2, 1.0);
+    assert!(t.is_valid());
+    assert!(!t.is_self_intersecting());
+    assert_eq!(t.inner_radius(), Some(4.0));
+    assert_eq!(t.footprint_radius(), 6.0);
+}
+
+#[test]
+fn torus_with_radius2_greater_than_radius1_is_self_intersecting_and_valid() {
+    // A self-intersecting torus (tube radius > path radius, no centre hole) is a legitimate
+    // real AutoCAD TORUS — confirmed from Autodesk's own public docs, not guessed — and must
+    // not be rejected.
+    let mut s = Session::new();
+    let r = s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 2.0, "radius2": 5.0 })).unwrap();
+    let (_, t) = torus3d(&s).expect("a Torus3d entity");
+    assert!(r["handle"].as_str().is_some());
+    assert!(t.is_valid());
+    assert!(t.is_self_intersecting());
+    assert_eq!(t.inner_radius(), None);
+    assert_eq!(t.footprint_radius(), 7.0);
+}
+
+#[test]
+fn torus_grips_and_prims_use_the_outer_edge_footprint_radius() {
+    let mut s = Session::new();
+    s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 3.0, "radius2": 2.0 })).unwrap();
+    let (h, _) = torus3d(&s).unwrap();
+    let e = s.doc().unwrap().entity(cadcraft_engine::doc::Handle::parse_hex(&h).unwrap()).unwrap().clone();
+    assert_eq!(e.kind.grips().len(), 5);
+    let prims = e.kind.prims();
+    assert_eq!(prims.len(), 1);
+    match &prims[0] {
+        cadcraft_engine::doc::Prim::Circle(c) => assert_eq!(c.radius, 5.0, "footprint must be radius1 + radius2"),
+        other => panic!("expected a circular footprint, got {other:?}"),
+    }
+}
+
+#[test]
+fn torus_rejects_degenerate_and_hostile_input_without_panicking() {
+    let mut s = Session::new();
+    for p in [
+        json!({ "center": [0, 0, 0], "radius1": 0.0, "radius2": 1.0 }),
+        json!({ "center": [0, 0, 0], "radius1": -1.0, "radius2": 1.0 }),
+        json!({ "center": [0, 0, 0], "radius1": 1.0, "radius2": 0.0 }),
+        json!({ "center": [0, 0, 0], "radius1": 1.0, "radius2": -1.0 }),
+        json!({ "center": [f64::NAN, 0, 0], "radius1": 1.0, "radius2": 1.0 }),
+        json!({ "center": [0, 0, 0], "radius1": f64::NAN, "radius2": 1.0 }),
+        json!({ "center": [0, 0, 0], "radius1": f64::INFINITY, "radius2": 1.0 }),
+        json!({ "center": [0, 0, 0], "radius1": 1.0, "radius2": f64::NAN }),
+        json!({ "center": [0, 0, 0], "radius1": 1.0, "radius2": f64::INFINITY }),
+        json!({ "center": [0, 0, 0], "radius2": 1.0 }),
+        json!({ "radius1": 1.0, "radius2": 1.0 }),
+        json!({}),
+    ] {
+        assert!(s.execute("torus", &p).is_err(), "{p}");
+    }
+    assert!(torus3d(&s).is_none(), "no torus should have been created by any hostile input");
+}
+
+#[test]
+fn torus_dxf_round_trips_through_save_and_reopen_normal_and_self_intersecting() {
+    let mut s = Session::new();
+    s.execute("torus", &json!({ "center": [1.5, -2.5, 0.25], "radius1": 5.0, "radius2": 1.0 })).unwrap();
+    s.execute("torus", &json!({ "center": [10, 10, 10], "radius1": 2.0, "radius2": 5.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let toruses: Vec<Torus3d> = reopened
+        .model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Torus3d(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(toruses.len(), 2, "both tori must round trip");
+    let normal = toruses.iter().find(|t| t.radius1 == 5.0).expect("the normal torus");
+    assert_eq!((normal.center.x, normal.center.y, normal.center.z), (1.5, -2.5, 0.25));
+    assert_eq!(normal.radius2, 1.0);
+    let self_x = toruses.iter().find(|t| t.radius1 == 2.0).expect("the self-intersecting torus");
+    assert_eq!((self_x.center.x, self_x.center.y, self_x.center.z), (10.0, 10.0, 10.0));
+    assert_eq!(self_x.radius2, 5.0);
+    assert!(self_x.is_self_intersecting());
+}
+
+#[test]
+fn torus_dxf_without_cadcraft_xdata_reads_as_a_plain_circle() {
+    // A foreign CIRCLE (no CADCRAFT marker) must stay an ordinary Circle, never be misread as
+    // a torus, and must not be confused with a cylinder/cone/sphere either.
+    let mut s = Session::new();
+    s.execute("circle", &json!({ "center": [0, 0, 0], "radius": 5.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert!(!reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Torus3d(_))));
+    assert!(reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Circle(_))));
+}
+
+#[test]
+fn torus_cone_cylinder_and_sphere_all_in_one_file_round_trip_independently() {
+    // The CIRCLE-based CADCRAFT xdata markers (TORUS3D vs CONE3D vs CYLINDER3D vs SPHERE3D)
+    // must not cross-read into the wrong entity kind.
+    let mut s = Session::new();
+    s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 3.0, "radius2": 1.0 })).unwrap();
+    s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("cylinder", &json!({ "base": [5, 5, 5], "radius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("sphere", &json!({ "center": [10, 10, 10], "radius": 3.0 })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let toruses = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Torus3d(_))).count();
+    let cones = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cone3d(_))).count();
+    let cylinders = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cylinder3d(_))).count();
+    let spheres = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Sphere3d(_))).count();
+    assert_eq!(toruses, 1);
+    assert_eq!(cones, 1);
+    assert_eq!(cylinders, 1);
+    assert_eq!(spheres, 1);
+}
+
+#[test]
+fn torus_move_transform_shifts_center_and_scales_both_radii() {
+    let mut s = Session::new();
+    s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 4.0, "radius2": 1.0 })).unwrap();
+    let (h, _) = torus3d(&s).unwrap();
+    s.execute("move", &json!({ "handles": [h], "from": [0, 0, 0], "to": [5, 5, 0] })).unwrap();
+    let (_, t) = torus3d(&s).unwrap();
+    assert_eq!((t.center.x, t.center.y, t.center.z), (5.0, 5.0, 0.0));
+    assert_eq!(t.radius1, 4.0);
+    assert_eq!(t.radius2, 1.0);
 }
 
 // ---------------- WEDGE under a non-World UCS ----------------

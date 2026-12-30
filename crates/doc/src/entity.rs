@@ -1411,6 +1411,63 @@ impl Cone3d {
     }
 }
 
+/// A clean-room, axis-aligned, upright circular torus solid primitive — AutoCAD's own TORUS
+/// prompt shape: a centre point, `radius1` (the distance from the centre to the centre of the
+/// tube — i.e. the radius of the circular path the tube sweeps) and `radius2` (the tube's own
+/// cross-section radius). Like [`Cylinder3d`]/[`Sphere3d`]/[`Cone3d`], this is deliberately
+/// **not** a real `3DSOLID`/ACIS BREP (see [`Box3d`]'s own doc comment for why); it is
+/// CADCraft's own simplified representation: always upright (its axis parallel to Z, the torus
+/// itself bisected by and parallel to the centre's XY plane — real AutoCAD's own documented
+/// TORUS convention), no 3P/2P/TTR construction, no tilted torus in this slice.
+///
+/// `radius2 > radius1` is a legitimate real AutoCAD torus — a *self-intersecting* torus (the
+/// tube is fatter than the path it sweeps, so it has no centre hole) — confirmed from
+/// Autodesk's own public TORUS documentation and from published AutoCAD reference material
+/// (not guessed): "You can draw a torus with no centre, a self-intersecting torus, by
+/// specifying that the radius of the tube is greater than the radius of the torus." It is
+/// accepted here as valid, not rejected. A *negative* `radius1` (AutoCAD's separately
+/// documented "football"-shaped torus, `radius1 < 0` and `|radius2| > |radius1|`) is explicitly
+/// out of this slice's scope, same disclosed-limitation shape `Cone3d`'s own doc comment uses
+/// for what it doesn't cover — `radius1` must be positive here.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Torus3d {
+    /// Centre of the torus.
+    pub center: Vec3,
+    /// Distance from the centre to the centre of the tube (the radius of the circular path the
+    /// tube sweeps around the centre).
+    pub radius1: f64,
+    /// The tube's own cross-section radius. May exceed `radius1` (a self-intersecting torus
+    /// with no centre hole) — a legitimate real AutoCAD TORUS, not rejected here.
+    pub radius2: f64,
+}
+
+impl Torus3d {
+    /// Finite centre; finite, strictly positive `radius1`; finite, strictly positive `radius2`.
+    /// `radius2` is allowed to exceed `radius1` — a self-intersecting torus is a valid real
+    /// AutoCAD TORUS, not a degenerate one.
+    pub fn is_valid(&self) -> bool {
+        self.center.is_finite() && self.radius1.is_finite() && self.radius1 > 1e-9 && self.radius2.is_finite() && self.radius2 > 1e-9
+    }
+
+    /// `true` when the tube radius exceeds the path radius: a self-intersecting torus with no
+    /// centre hole (real AutoCAD's own documented case, not a degenerate one).
+    pub fn is_self_intersecting(&self) -> bool {
+        self.radius2 > self.radius1
+    }
+
+    /// The torus's top-down plan-view footprint radius: the outer edge of the tube as seen from
+    /// above — the exact silhouette radius of the real solid, `radius1 + radius2`.
+    pub fn footprint_radius(&self) -> f64 {
+        self.radius1 + self.radius2
+    }
+
+    /// The inner-hole radius as seen from above, or `None` when the torus is self-intersecting
+    /// (no centre hole to speak of).
+    pub fn inner_radius(&self) -> Option<f64> {
+        (!self.is_self_intersecting()).then_some(self.radius1 - self.radius2)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum EntityKind {
@@ -1455,6 +1512,8 @@ pub enum EntityKind {
     Wedge3d(Wedge3d),
     /// Phase 3's fifth solid primitive: an upright cone/frustum (see [`Cone3d`]).
     Cone3d(Cone3d),
+    /// Phase 3's sixth solid primitive: an upright torus (see [`Torus3d`]).
+    Torus3d(Torus3d),
     Unknown(Unknown),
 }
 
@@ -1521,6 +1580,7 @@ impl EntityKind {
                     "3D Cone"
                 }
             }
+            EntityKind::Torus3d(_) => "3D Torus",
             EntityKind::Unknown(_) => "Proxy",
         }
     }
@@ -1568,6 +1628,9 @@ impl EntityKind {
             // Same simplification, one tier simpler: written/read via dxf_cone3d as a plain
             // CIRCLE (the exact base footprint) + CADCRAFT xdata, same as Cylinder3d/Sphere3d.
             EntityKind::Cone3d(_) => "3DSOLID",
+            // Same simplification, one tier simpler still: written/read via dxf_torus3d as a
+            // plain CIRCLE (the exact outer-edge footprint) + CADCRAFT xdata.
+            EntityKind::Torus3d(_) => "3DSOLID",
             EntityKind::Unknown(u) => u.dxf_type.as_str(),
         }
     }
@@ -1679,6 +1742,11 @@ impl EntityKind {
             // circular footprint, using the larger of base/top radius so a widening frustum's
             // true plan-view extent is shown, not just its base.
             EntityKind::Cone3d(cn) => vec![Prim::Circle(GCircle::new(cn.base_center.xy(), cn.footprint_radius()))],
+            // Top-down projection only (same disclosed scope as Box3d/Cylinder3d/Cone3d): the
+            // outer-edge footprint circle (the torus's true plan-view silhouette, `radius1 +
+            // radius2`); the inner hole (when not self-intersecting) isn't shown yet — same
+            // 2D top-down limitation Box3d/Wedge3d already disclose for their own Z detail.
+            EntityKind::Torus3d(tr) => vec![Prim::Circle(GCircle::new(tr.center.xy(), tr.footprint_radius()))],
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
@@ -1940,6 +2008,15 @@ impl EntityKind {
                 cn.base_radius *= s;
                 cn.top_radius *= s;
             }
+            // Same convention as Cylinder3d/Cone3d: 2D-affine move/rotate/scale only, both
+            // radii scale with the mean scale factor.
+            EntityKind::Torus3d(tr) => {
+                let q = m.apply(tr.center.xy());
+                tr.center.x = q.x;
+                tr.center.y = q.y;
+                tr.radius1 *= s;
+                tr.radius2 *= s;
+            }
             EntityKind::Unknown(_) => {}
         }
     }
@@ -2050,6 +2127,13 @@ impl EntityKind {
             EntityKind::Cone3d(cn) => {
                 let o = cn.base_center.xy();
                 let r = cn.footprint_radius();
+                vec![o, o + Vec2::X * r, o + Vec2::Y * r, o - Vec2::X * r, o - Vec2::Y * r]
+            }
+            // Move-only (same disclosed scope as Cylinder3d/Cone3d), same 4-quadrant-plus-centre
+            // shape, using the outer-edge footprint radius (`radius1 + radius2`).
+            EntityKind::Torus3d(tr) => {
+                let o = tr.center.xy();
+                let r = tr.footprint_radius();
                 vec![o, o + Vec2::X * r, o + Vec2::Y * r, o - Vec2::X * r, o - Vec2::Y * r]
             }
             EntityKind::Unknown(_) => Vec::new(),
