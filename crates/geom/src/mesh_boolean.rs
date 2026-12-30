@@ -443,9 +443,17 @@ pub fn mesh_intersect(a: &TriMesh, b: &TriMesh) -> Option<TriMesh> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::{tessellate_box, tessellate_cylinder};
+    use crate::mesh::{
+        tessellate_box, tessellate_cone, tessellate_cylinder, tessellate_pyramid, tessellate_quad_prism, tessellate_sphere, tessellate_torus,
+        tessellate_wedge,
+    };
 
     const VOL_TOL: f64 = 0.02; // 2%: generous vs. the ~0.5% cylinder tessellation error at 32 segments.
+    // Wider tolerances for the curved primitives whose own tessellation error is itself larger
+    // (see each `tessellate_*` function's own doc comment for the measured shortfall this
+    // budgets a margin above): sphere ~1.6%, cone ~0.5% (same as cylinder), torus ~3%.
+    const SPHERE_VOL_TOL: f64 = 0.05;
+    const TORUS_VOL_TOL: f64 = 0.06;
 
     fn approx(actual: f64, expected: f64, tol: f64) -> bool {
         expected.abs() < 1e-9 || ((actual - expected).abs() / expected.abs()) < tol
@@ -540,5 +548,198 @@ mod tests {
         let expected = std::f64::consts::PI * 1.0 * 1.0 * 1.0;
         let u = mesh_union(&a, &b).expect("union of two identical cylinders must succeed");
         assert!(approx(u.volume(), expected, VOL_TOL));
+    }
+
+    // ---------------- SPHERE ----------------
+
+    #[test]
+    fn sphere_fully_inside_box_union_is_close_to_box_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0));
+        let sph = tessellate_sphere(Vec3::ZERO, 0.3, 20, 12);
+        let u = mesh_union(&bx, &sph).expect("union of a sphere fully inside a box must succeed");
+        assert!(u.is_valid());
+        assert!(approx(u.volume(), 8.0, VOL_TOL), "union volume {} should be near the box's 8.0", u.volume());
+    }
+
+    #[test]
+    fn subtract_sphere_from_box_reduces_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0));
+        let sph = tessellate_sphere(Vec3::ZERO, 0.5, 20, 12);
+        let expected = 8.0 - 4.0 / 3.0 * std::f64::consts::PI * 0.5 * 0.5 * 0.5;
+        let d = mesh_subtract(&bx, &sph).expect("subtract of a sphere from a box must succeed");
+        assert!(d.is_valid());
+        assert!(approx(d.volume(), expected, SPHERE_VOL_TOL), "difference volume {} should be near {}", d.volume(), expected);
+    }
+
+    #[test]
+    fn intersect_sphere_fully_inside_box_equals_sphere_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0));
+        let sph = tessellate_sphere(Vec3::ZERO, 0.3, 20, 12);
+        let expected = 4.0 / 3.0 * std::f64::consts::PI * 0.3 * 0.3 * 0.3;
+        let i = mesh_intersect(&bx, &sph).expect("intersect of a sphere fully inside a box must succeed");
+        assert!(approx(i.volume(), expected, SPHERE_VOL_TOL), "intersection volume {} should be near {}", i.volume(), expected);
+    }
+
+    // ---------------- CONE ----------------
+
+    #[test]
+    fn cone_fully_inside_box_union_is_close_to_box_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0));
+        let cone = tessellate_cone(Vec3::new(0.0, 0.0, -0.5), 0.3, 0.9, 0.0, 32);
+        let u = mesh_union(&bx, &cone).expect("union of a cone fully inside a box must succeed");
+        assert!(u.is_valid());
+        assert!(approx(u.volume(), 8.0, VOL_TOL), "union volume {} should be near the box's 8.0", u.volume());
+    }
+
+    #[test]
+    fn subtract_cone_from_box_reduces_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0));
+        let cone = tessellate_cone(Vec3::new(0.0, 0.0, -1.0), 0.5, 2.0, 0.0, 32);
+        let expected = 8.0 - std::f64::consts::PI * 0.5 * 0.5 * 2.0 / 3.0;
+        let d = mesh_subtract(&bx, &cone).expect("subtract of a cone from a box must succeed");
+        assert!(d.is_valid());
+        assert!(approx(d.volume(), expected, VOL_TOL), "difference volume {} should be near {}", d.volume(), expected);
+    }
+
+    // ---------------- TORUS ----------------
+
+    #[test]
+    fn torus_fully_inside_box_union_is_close_to_box_volume() {
+        let bx = tessellate_box(Vec3::new(-2.0, -2.0, -2.0), Vec3::new(4.0, 4.0, 4.0));
+        let torus = tessellate_torus(Vec3::ZERO, 0.6, 0.2, 32, 16);
+        let u = mesh_union(&bx, &torus).expect("union of a torus fully inside a box must succeed");
+        assert!(u.is_valid());
+        assert!(approx(u.volume(), 64.0, VOL_TOL), "union volume {} should be near the box's 64.0", u.volume());
+    }
+
+    #[test]
+    fn intersect_torus_fully_inside_box_equals_torus_volume() {
+        let bx = tessellate_box(Vec3::new(-2.0, -2.0, -2.0), Vec3::new(4.0, 4.0, 4.0));
+        let torus = tessellate_torus(Vec3::ZERO, 0.6, 0.2, 32, 16);
+        let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 0.6 * 0.2 * 0.2;
+        let i = mesh_intersect(&bx, &torus).expect("intersect of a torus fully inside a box must succeed");
+        assert!(approx(i.volume(), expected, TORUS_VOL_TOL), "intersection volume {} should be near {}", i.volume(), expected);
+    }
+
+    // ---------------- PYRAMID ----------------
+
+    #[test]
+    fn pyramid_fully_inside_box_union_is_close_to_box_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0));
+        let pyr = tessellate_pyramid(Vec3::new(0.0, 0.0, -0.5), 6, 0.3, 0.0, 0.9);
+        let u = mesh_union(&bx, &pyr).expect("union of a pyramid fully inside a box must succeed");
+        assert!(u.is_valid());
+        assert!(approx(u.volume(), 8.0, VOL_TOL), "union volume {} should be near the box's 8.0", u.volume());
+    }
+
+    #[test]
+    fn intersect_pyramid_fully_inside_box_equals_pyramid_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0));
+        let (n, r, h) = (6u32, 0.3, 0.9);
+        let pyr = tessellate_pyramid(Vec3::new(0.0, 0.0, -0.5), n, r, 0.0, h);
+        let base_area = 0.5 * (n as f64) * r * r * (std::f64::consts::TAU / n as f64).sin();
+        let expected = base_area * h / 3.0;
+        let i = mesh_intersect(&bx, &pyr).expect("intersect of a pyramid fully inside a box must succeed");
+        assert!(approx(i.volume(), expected, VOL_TOL), "intersection volume {} should be near {}", i.volume(), expected);
+    }
+
+    // ---------------- WEDGE ----------------
+
+    #[test]
+    fn wedge_fully_inside_box_union_is_close_to_box_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(4.0, 4.0, 4.0));
+        let wedge = tessellate_wedge(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let u = mesh_union(&bx, &wedge).expect("union of a wedge fully inside a box must succeed");
+        assert!(u.is_valid());
+        assert!(approx(u.volume(), 64.0, VOL_TOL));
+    }
+
+    #[test]
+    fn subtract_wedge_from_box_matches_exact_remainder() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(4.0, 4.0, 4.0));
+        let wedge = tessellate_wedge(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let expected = 64.0 - 0.5; // wedge volume is exactly half its 1x1x1 bounding box.
+        let d = mesh_subtract(&bx, &wedge).expect("subtract of a wedge from a box must succeed");
+        assert!(d.is_valid());
+        assert!(approx(d.volume(), expected, VOL_TOL), "difference volume {} should be near {}", d.volume(), expected);
+    }
+
+    // ---------------- POLYSOLID building block (quad prism) ----------------
+
+    #[test]
+    fn quad_prism_fully_inside_box_union_is_close_to_box_volume() {
+        let bx = tessellate_box(Vec3::new(-1.0, -1.0, -1.0), Vec3::new(2.0, 2.0, 2.0));
+        let seg = tessellate_quad_prism(
+            Vec3::new(-0.3, -0.3, 0.0),
+            Vec3::new(0.3, -0.3, 0.0),
+            Vec3::new(0.3, 0.3, 0.0),
+            Vec3::new(-0.3, 0.3, 0.0),
+            -0.5,
+            0.5,
+        );
+        let u = mesh_union(&bx, &seg).expect("union of a quad prism fully inside a box must succeed");
+        assert!(u.is_valid());
+        assert!(approx(u.volume(), 8.0, VOL_TOL));
+    }
+
+    // ---------------- MIXED PRIMITIVES ----------------
+
+    #[test]
+    fn torus_and_cylinder_disjoint_union_sums_volumes() {
+        let torus = tessellate_torus(Vec3::ZERO, 1.0, 0.3, 32, 16);
+        let cyl = tessellate_cylinder(Vec3::new(10.0, 10.0, 0.0), 0.5, 1.0, 32);
+        let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 1.0 * 0.3 * 0.3 + std::f64::consts::PI * 0.25;
+        let u = mesh_union(&torus, &cyl).expect("union of a disjoint torus and cylinder must succeed");
+        assert!(approx(u.volume(), expected, TORUS_VOL_TOL));
+    }
+
+    #[test]
+    fn sphere_and_pyramid_disjoint_union_sums_volumes() {
+        let sph = tessellate_sphere(Vec3::ZERO, 0.5, 20, 12);
+        let pyr = tessellate_pyramid(Vec3::new(10.0, 10.0, 0.0), 5, 0.5, 0.0, 1.0);
+        let sphere_vol = 4.0 / 3.0 * std::f64::consts::PI * 0.5 * 0.5 * 0.5;
+        let base_area = 0.5 * 5.0 * 0.5 * 0.5 * (std::f64::consts::TAU / 5.0).sin();
+        let pyr_vol = base_area / 3.0;
+        let u = mesh_union(&sph, &pyr).expect("union of a disjoint sphere and pyramid must succeed");
+        assert!(approx(u.volume(), sphere_vol + pyr_vol, SPHERE_VOL_TOL));
+    }
+
+    #[test]
+    fn cone_subtracted_from_sphere_bounding_box_never_panics_on_overlap() {
+        // A cone poking partway through a sphere: an adversarial-ish overlap (coplanar-adjacent
+        // apex region) that must still resolve cleanly, never panic.
+        let sph = tessellate_sphere(Vec3::ZERO, 1.0, 20, 12);
+        let cone = tessellate_cone(Vec3::new(0.0, 0.0, -1.0), 0.5, 2.0, 0.0, 32);
+        let r = mesh_subtract(&sph, &cone);
+        if let Some(m) = r {
+            assert!(m.is_valid());
+            assert!(m.volume() <= 4.0 / 3.0 * std::f64::consts::PI + 1e-6);
+        }
+    }
+
+    // ---------------- HOSTILE/DEGENERATE NEW-PRIMITIVE INPUTS ----------------
+
+    #[test]
+    fn hostile_new_primitive_meshes_never_panic() {
+        let bx = tessellate_box(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let sph = tessellate_sphere(Vec3::new(bad, 0.0, 0.0), bad, 16, 8);
+            let _ = mesh_union(&bx, &sph);
+            let cone = tessellate_cone(Vec3::new(bad, 0.0, 0.0), bad, bad, bad, 16);
+            let _ = mesh_union(&bx, &cone);
+            let torus = tessellate_torus(Vec3::new(bad, 0.0, 0.0), bad, bad, 16, 8);
+            let _ = mesh_union(&bx, &torus);
+            let pyr = tessellate_pyramid(Vec3::new(bad, 0.0, 0.0), 5, bad, bad, bad);
+            let _ = mesh_union(&bx, &pyr);
+            let wedge = tessellate_wedge(Vec3::new(bad, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+            let _ = mesh_union(&bx, &wedge);
+            let prism = tessellate_quad_prism(Vec3::new(bad, 0.0, 0.0), Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, bad, 1.0);
+            let _ = mesh_union(&bx, &prism);
+        }
+        // Degenerate (zero-radius-clamped-up, but zero-height) solids must never panic either.
+        let zero_h_cone = tessellate_cone(Vec3::ZERO, 1.0, 0.0, 0.0, 16);
+        let _ = mesh_union(&bx, &zero_h_cone);
+        let zero_r_torus = tessellate_torus(Vec3::ZERO, 0.0, 0.0, 16, 8);
+        let _ = mesh_union(&bx, &zero_r_torus);
     }
 }

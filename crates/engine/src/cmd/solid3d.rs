@@ -64,7 +64,11 @@
 use cadcraft_doc::{
     Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Mesh3d, Polysolid3d, PolysolidJustify, Pyramid3d, Sphere3d, Torus3d, Wedge3d,
 };
-use cadcraft_geom::{Vec3, mesh_intersect, mesh_subtract, mesh_union, tessellate_box, tessellate_cylinder};
+use cadcraft_geom::{
+    CONE_SEGMENTS, CYLINDER_SEGMENTS, SPHERE_LAT_SEGMENTS, SPHERE_LON_SEGMENTS, TORUS_PATH_SEGMENTS, TORUS_TUBE_SEGMENTS, Vec3, mesh_intersect,
+    mesh_subtract, mesh_union, tessellate_box, tessellate_cone, tessellate_cylinder, tessellate_polygon_prism, tessellate_pyramid, tessellate_sphere,
+    tessellate_torus, tessellate_wedge,
+};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad};
@@ -723,15 +727,55 @@ pub(crate) fn run_box_subtract(s: &mut Session, from: &[Handle], remove: &[Handl
 /// selection refuses cleanly (named error) rather than doing unbounded BSP work.
 const MAX_MESH_OPERANDS: usize = 64;
 
+/// Most points a single [`Polysolid3d`] footprint will ever triangulate — bounding
+/// [`cadcraft_geom::tessellate_polygon_prism`]'s own `O(n^3)`-worst-case ear-clipping against a
+/// hostile/huge path (`Polysolid3d::is_valid` already allows up to `MAX_POLYSOLID_VERTICES` =
+/// 100,000 points; this slice's mesh boolean cannot triangulate a loop anywhere near that
+/// cheaply, so it is refused — named, not a panic or a multi-minute hang — well before that).
+/// Kept at exactly [`cadcraft_geom::MAX_POLYGON_PRISM_VERTICES`] (the outline for an open path
+/// doubles the point count — left edge out, right edge back — so this is the budget for the
+/// *path*, not the outline).
+const MAX_POLYSOLID_TESS_SEGMENTS: usize = cadcraft_geom::MAX_POLYGON_PRISM_VERTICES / 2;
+
+/// Tessellates a [`Polysolid3d`] as a single exact extruded polygon prism, reusing
+/// `Polysolid3d::footprint_polygon`'s own already-established plan-view outline — for an open
+/// path the full ribbon outline (left edge out, right edge back), for a closed path the single
+/// outer loop (the same disclosed "outer silhouette only, inner hole omitted" simplification
+/// that type's own doc comment already discloses, not a new one introduced here) — extruded via
+/// [`cadcraft_geom::tessellate_polygon_prism`]'s ear-clipping. This crate-layering split (the
+/// *outline* comes from `cadcraft_doc::Polysolid3d`, L1; the *triangulation/extrusion* lives in
+/// `cadcraft_geom`, L0, which cannot depend on `cadcraft_doc`) is the same reason
+/// [`cadcraft_geom::tessellate_quad_prism`]'s own doc comment gives for its own generic shape.
+///
+/// A single polygon-prism tessellation (rather than one quad-prism per straight segment,
+/// unioned together) was chosen deliberately: unioning adjacent per-segment quad-prisms
+/// through the BSP path makes every path joint a *fully coincident coplanar face* shared by two
+/// separate operand meshes — exactly the adversarial case `cadcraft_geom::mesh_boolean`'s own
+/// doc comment discloses BSP booleans can struggle with (confirmed empirically: it collapsed a
+/// simple two-segment L-shaped polysolid to an empty mesh). Triangulating the whole footprint
+/// once, as one mesh, never creates that cross-mesh-coplanar situation at all.
+fn tessellate_polysolid(ps: &Polysolid3d) -> Option<Mesh3d> {
+    if ps.points.len() > MAX_POLYSOLID_TESS_SEGMENTS {
+        return None;
+    }
+    let outline = ps.footprint_polygon();
+    tessellate_polygon_prism(&outline, ps.elevation, ps.elevation + ps.height)
+}
+
 /// This entity's boundary as a triangle mesh, or `None` when its kind has no mesh tessellation
-/// in this slice (sphere/cone/torus/pyramid/wedge/region/etc. — disclosed out of scope here,
-/// same as the box-only path's own `boxes_of` returning `None` for non-box kinds). `BoxUnion`
+/// at all (regions and every other non-solid kind — disclosed out of scope). `BoxUnion`
 /// tessellates as the union of its own member boxes' meshes (through the same BSP path), so a
 /// `BoxUnion` operand composes correctly rather than only using its first box.
 fn mesh_of(k: &EntityKind) -> Option<Mesh3d> {
     match k {
         EntityKind::Box3d(b) => Some(tessellate_box(b.corner, b.size)),
-        EntityKind::Cylinder3d(c) => Some(tessellate_cylinder(c.base_center, c.radius, c.height, cadcraft_geom::CYLINDER_SEGMENTS)),
+        EntityKind::Cylinder3d(c) => Some(tessellate_cylinder(c.base_center, c.radius, c.height, CYLINDER_SEGMENTS)),
+        EntityKind::Sphere3d(s) => Some(tessellate_sphere(s.center, s.radius, SPHERE_LON_SEGMENTS, SPHERE_LAT_SEGMENTS)),
+        EntityKind::Cone3d(c) => Some(tessellate_cone(c.base_center, c.base_radius, c.height, c.top_radius, CONE_SEGMENTS)),
+        EntityKind::Torus3d(t) => Some(tessellate_torus(t.center, t.radius1, t.radius2, TORUS_PATH_SEGMENTS, TORUS_TUBE_SEGMENTS)),
+        EntityKind::Pyramid3d(p) => Some(tessellate_pyramid(p.base_center, p.sides, p.base_vertex_radius(), p.top_vertex_radius(), p.height)),
+        EntityKind::Wedge3d(w) => Some(tessellate_wedge(w.corner, w.size)),
+        EntityKind::Polysolid3d(ps) => tessellate_polysolid(ps),
         EntityKind::Mesh3d(m) => Some(m.clone()),
         EntityKind::BoxUnion(u) => {
             let mut it = u.boxes.iter().map(|b| tessellate_box(b.corner, b.size));
@@ -742,14 +786,29 @@ fn mesh_of(k: &EntityKind) -> Option<Mesh3d> {
     }
 }
 
-/// True when `hs` contains at least one `Cylinder3d` or `Mesh3d` — the signal that distinguishes
-/// this mesh path from the box-only AABB path above. A selection of only `Box3d`/`BoxUnion`
-/// never satisfies this (so the exact box-only path stays completely untouched, byte-for-byte,
-/// for every selection it already handled); a selection mixing a `Box3d` with a `Cylinder3d` or
-/// containing a `Mesh3d` does, routing here instead.
+/// True when `hs` contains at least one entity whose boundary this mesh path knows how to
+/// tessellate (every solid kind except the exact-AABB-only `Box3d`/`BoxUnion`) — the signal
+/// that distinguishes this mesh path from the box-only AABB path above. A selection of only
+/// `Box3d`/`BoxUnion` never satisfies this (so the exact box-only path stays completely
+/// untouched, byte-for-byte, for every selection it already handled); a selection mixing a
+/// `Box3d` with any of these kinds, or containing any of them at all, routes here instead.
 pub(crate) fn any_mesh_op(s: &Session, hs: &[Handle]) -> bool {
     let Ok(d) = s.doc() else { return false };
-    hs.iter().any(|h| d.entity(*h).is_some_and(|e| matches!(e.kind, EntityKind::Cylinder3d(_) | EntityKind::Mesh3d(_))))
+    hs.iter().any(|h| {
+        d.entity(*h).is_some_and(|e| {
+            matches!(
+                e.kind,
+                EntityKind::Cylinder3d(_)
+                    | EntityKind::Mesh3d(_)
+                    | EntityKind::Sphere3d(_)
+                    | EntityKind::Cone3d(_)
+                    | EntityKind::Torus3d(_)
+                    | EntityKind::Pyramid3d(_)
+                    | EntityKind::Wedge3d(_)
+                    | EntityKind::Polysolid3d(_)
+            )
+        })
+    })
 }
 
 fn mesh_err(cmd: &str) -> EngineError {
@@ -767,7 +826,7 @@ fn meshes_of(cmd: &str, s: &Session, hs: &[Handle]) -> Result<Vec<Mesh3d>> {
         .map(|h| {
             let e = d.entity(*h).ok_or_else(|| bad(cmd, format!("no such object `{}`", h.hex())))?;
             mesh_of(&e.kind).ok_or_else(|| {
-                bad(cmd, "every object must be a Box3d, BoxUnion, Cylinder3d or Mesh3d for this mesh boolean (sphere/cone/torus/pyramid/wedge are out of this slice's scope)")
+                bad(cmd, "every object must be a Box3d, BoxUnion, Cylinder3d, Sphere3d, Cone3d, Torus3d, Pyramid3d, Wedge3d, Polysolid3d or Mesh3d for this mesh boolean")
             })
         })
         .collect()
