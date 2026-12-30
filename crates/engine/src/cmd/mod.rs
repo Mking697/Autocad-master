@@ -15,6 +15,7 @@ mod draw2;
 mod draworder;
 mod edit;
 mod exchange;
+mod extrude;
 pub mod file;
 mod gripcmds;
 mod griphot;
@@ -190,6 +191,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(hatch::specs());
         v.extend(overkill::specs());
         v.extend(solid3d::specs());
+        v.extend(extrude::specs());
         v.extend(blocks::specs());
         v.extend(modify::specs());
         v.extend(draworder::specs());
