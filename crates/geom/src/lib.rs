@@ -31,8 +31,11 @@ pub use fillet::{CornerFit, TanCurve, tangent_circles};
 pub use intersect::{circle_circle, intersect_ext, intersect_segments, line_circle, line_ellipse, line_line, line_line_infinite};
 pub use mat::{Mat3, Mat4};
 pub use mesh::{
-    CYLINDER_SEGMENTS, MAX_CYLINDER_SEGMENTS, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MIN_CYLINDER_SEGMENTS, TriMesh, tessellate_box,
-    tessellate_cylinder,
+    CONE_SEGMENTS, CYLINDER_SEGMENTS, MAX_CYLINDER_SEGMENTS, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, MAX_POLYGON_PRISM_VERTICES,
+    MAX_SPHERE_LAT_SEGMENTS, MAX_SPHERE_LON_SEGMENTS, MAX_TESS_PYRAMID_SIDES, MAX_TORUS_SEGMENTS, MIN_CYLINDER_SEGMENTS, MIN_SPHERE_LAT_SEGMENTS,
+    MIN_SPHERE_LON_SEGMENTS, MIN_TESS_PYRAMID_SIDES, MIN_TORUS_SEGMENTS, SPHERE_LAT_SEGMENTS, SPHERE_LON_SEGMENTS, TORUS_PATH_SEGMENTS,
+    TORUS_TUBE_SEGMENTS, TriMesh, tessellate_box, tessellate_cone, tessellate_cylinder, tessellate_polygon_prism, tessellate_pyramid,
+    tessellate_quad_prism, tessellate_sphere, tessellate_torus, tessellate_wedge,
 };
 pub use mesh_boolean::{mesh_intersect, mesh_subtract, mesh_union};
 pub use spline::{MAX_DEGREE as MAX_SPLINE_DEGREE, Spline};

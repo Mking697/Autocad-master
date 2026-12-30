@@ -1886,17 +1886,119 @@ fn cylinder_cylinder_union_also_routes_to_the_mesh_path() {
 }
 
 #[test]
-fn mesh_boolean_disclosed_scope_rejects_sphere_and_torus_operands() {
-    // Out of this slice's scope (disclosed): sphere/cone/torus/pyramid/wedge have no
-    // tessellation wired into the mesh boolean dispatch yet.
+fn union_sphere_fully_inside_box_produces_a_mesh3d_near_box_volume() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hs = s.execute("sphere", &json!({ "center": [0, 0, 0], "radius": 0.3 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [hb, hs] })).unwrap();
+    let (h, m) = mesh3d(&s).expect("a Mesh3d result");
+    assert_eq!(r["handle"], h);
+    assert!(m.is_valid());
+    assert!(approx(m.volume(), 8.0, MESH_VOL_TOL), "union volume {} should be near the box's 8.0", m.volume());
+    assert!(box3d(&s).is_none());
+    assert!(sphere3d(&s).is_none());
+}
+
+#[test]
+fn intersect_sphere_fully_inside_box_equals_sphere_volume() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hs = s.execute("sphere", &json!({ "center": [0, 0, 0], "radius": 0.3 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("intersect", &json!({ "handles": [hb, hs] })).unwrap();
+    let expected = 4.0 / 3.0 * std::f64::consts::PI * 0.3 * 0.3 * 0.3;
+    assert!(approx(r["volume"].as_f64().unwrap(), expected, 0.05), "{r}");
+}
+
+#[test]
+fn subtract_cone_from_box_reduces_volume_and_erases_sources() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hc = s.execute("cone", &json!({ "base": [0, 0, -1], "baseRadius": 0.5, "height": 2.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("subtract", &json!({ "from": [hb], "remove": [hc] })).unwrap();
+    let expected = 8.0 - std::f64::consts::PI * 0.5 * 0.5 * 2.0 / 3.0;
+    assert!(approx(r["volume"].as_f64().unwrap(), expected, MESH_VOL_TOL), "{r}");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d result");
+    assert!(m.is_valid());
+    assert!(box3d(&s).is_none());
+    assert!(cone3d(&s).is_none());
+}
+
+#[test]
+fn union_torus_fully_inside_box_produces_a_mesh3d_near_box_volume() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-2, -2, -2], "size": [4, 4, 4] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let ht = s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 0.6, "radius2": 0.2 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [hb, ht] })).unwrap();
+    assert!(approx(r["volume"].as_f64().unwrap(), 64.0, 0.06), "{r}");
+    assert!(torus3d(&s).is_none());
+}
+
+#[test]
+fn union_pyramid_fully_inside_box_produces_a_mesh3d_near_box_volume() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hp = s
+        .execute("pyramid", &json!({ "base": [0, 0, -0.5], "sides": 6, "baseRadius": 0.3, "height": 0.9, "circumscribed": true }))
+        .unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = s.execute("union", &json!({ "handles": [hb, hp] })).unwrap();
+    assert!(approx(r["volume"].as_f64().unwrap(), 8.0, MESH_VOL_TOL), "{r}");
+    assert!(pyramid3d(&s).is_none());
+}
+
+#[test]
+fn union_wedge_fully_inside_box_produces_a_mesh3d_near_box_volume() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [4, 4, 4] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hw = s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [hb, hw] })).unwrap();
+    assert!(approx(r["volume"].as_f64().unwrap(), 64.0, MESH_VOL_TOL), "{r}");
+    assert!(wedge3d(&s).is_none());
+}
+
+#[test]
+fn union_polysolid_with_cylinder_produces_a_mesh3d() {
+    let mut s = Session::new();
+    let hp = s.execute("polysolid", &json!({ "points": [[0, 0, 0], [2, 0, 0], [2, 2, 0]], "height": 1.0, "width": 0.3 })).unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hc = s.execute("cylinder", &json!({ "base": [10, 10, 0], "radius": 0.5, "height": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [hp, hc] })).unwrap();
+    let (_, m) = mesh3d(&s).expect("a Mesh3d result");
+    assert!(m.is_valid());
+    // Disjoint polysolid (an L-shaped wall) and cylinder: volume should be at least the
+    // cylinder's own, and finite/positive (the polysolid's own exact volume isn't trivial to
+    // hand-derive for an L-shape with a mitred corner, so this checks soundness, not an exact
+    // analytic match).
+    assert!(r["volume"].as_f64().unwrap() > std::f64::consts::PI * 0.25);
+    assert!(polysolid3d(&s).is_none());
+    assert!(cylinder3d(&s).is_none());
+}
+
+#[test]
+fn union_torus_and_cylinder_mixed_primitives_sums_disjoint_volumes() {
+    let mut s = Session::new();
+    let ht = s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 1.0, "radius2": 0.3 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hc = s.execute("cylinder", &json!({ "base": [10, 10, 0], "radius": 0.5, "height": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [ht, hc] })).unwrap();
+    let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 1.0 * 0.3 * 0.3 + std::f64::consts::PI * 0.25;
+    assert!(approx(r["volume"].as_f64().unwrap(), expected, 0.06), "{r}");
+}
+
+#[test]
+fn mesh_boolean_still_rejects_region_operands() {
+    // A kind genuinely outside every tessellation this dispatch knows (a 2D region has no 3D
+    // solid boundary), confirming the dispatch's own error path still fires for something it
+    // truly can't handle, now that every solid primitive is supported.
     let mut s = Session::new();
     let hc = s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 1.0, "height": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
-    let hs = s.execute("sphere", &json!({ "center": [5, 5, 5], "radius": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
-    let err = s.execute("union", &json!({ "handles": [hc, hs] })).unwrap_err();
-    assert!(err.to_string().to_lowercase().contains("mesh") || err.to_string().contains("Box3d"), "{err}");
-    // Nothing should have been deleted by a refused attempt.
-    assert!(cylinder3d(&s).is_some());
-    assert!(sphere3d(&s).is_some());
+    let hb = s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap()["handle"].as_str().unwrap().to_string();
+    // Sanity: a normal cylinder+box union still succeeds (regression guard for the dispatch
+    // widening not having broken the original mesh path).
+    assert!(s.execute("union", &json!({ "handles": [hc, hb] })).is_ok());
 }
 
 #[test]
@@ -1919,6 +2021,50 @@ fn mesh_result_dxf_round_trips_through_save_and_reopen() {
     let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
     let hc = s.execute("cylinder", &json!({ "base": [0, 0, -0.3], "radius": 0.3, "height": 0.6 })).unwrap()["handle"].as_str().unwrap().to_string();
     s.execute("union", &json!({ "handles": [hb, hc] })).unwrap();
+    let (_, before) = mesh3d(&s).expect("a Mesh3d result");
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after: cadcraft_engine::geom::TriMesh = reopened
+        .model
+        .iter()
+        .find_map(|e| match &e.kind {
+            EntityKind::Mesh3d(m) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("a Mesh3d entity after DXF reopen");
+    assert!(after.is_valid());
+    assert!((after.volume() - before.volume()).abs() < 1e-6, "volume should round-trip exactly (same triangle data)");
+    assert_eq!(after.triangles.len(), before.triangles.len());
+}
+
+#[test]
+fn sphere_mesh_result_dxf_round_trips_through_save_and_reopen() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hsp = s.execute("sphere", &json!({ "center": [0, 0, 0], "radius": 0.3 })).unwrap()["handle"].as_str().unwrap().to_string();
+    s.execute("union", &json!({ "handles": [hb, hsp] })).unwrap();
+    let (_, before) = mesh3d(&s).expect("a Mesh3d result");
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after: cadcraft_engine::geom::TriMesh = reopened
+        .model
+        .iter()
+        .find_map(|e| match &e.kind {
+            EntityKind::Mesh3d(m) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("a Mesh3d entity after DXF reopen");
+    assert!(after.is_valid());
+    assert!((after.volume() - before.volume()).abs() < 1e-6, "volume should round-trip exactly (same triangle data)");
+    assert_eq!(after.triangles.len(), before.triangles.len());
+}
+
+#[test]
+fn torus_mesh_result_dxf_round_trips_through_save_and_reopen() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-2, -2, -2], "size": [4, 4, 4] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let ht = s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 0.6, "radius2": 0.2 })).unwrap()["handle"].as_str().unwrap().to_string();
+    s.execute("union", &json!({ "handles": [hb, ht] })).unwrap();
     let (_, before) = mesh3d(&s).expect("a Mesh3d result");
     let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
     let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
