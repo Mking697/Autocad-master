@@ -223,7 +223,6 @@ fn lock() -> MutexGuard<'static, Db> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn scan() -> HashMap<String, PathBuf> {
-    let mut out = HashMap::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "macos") {
         dirs.extend(["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"].map(Into::into));
@@ -242,26 +241,43 @@ fn scan() -> HashMap<String, PathBuf> {
             dirs.push(PathBuf::from(h).join(".local/share/fonts"));
         }
     }
-    let mut stack = dirs;
+    scan_dirs(&dirs)
+}
+
+/// Index font files under `roots` by lower-case file stem, earlier roots winning stem
+/// collisions. Each root (and everything nested under it) is scanned to completion before the
+/// next root starts, so the caller's root order is the real priority order: a per-user font
+/// directory listed after the system one can never shadow a same-named system font with a
+/// different (and possibly differently-encoded) file.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_dirs(roots: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
     let mut seen = 0usize;
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            seen += 1;
-            if seen > 20_000 {
-                return out;
-            }
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
-                continue;
-            }
-            if let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) {
-                out.entry(stem).or_insert(p);
+    for root in roots {
+        // A fresh per-root stack: this root's whole subtree drains before the next root is
+        // even opened, so `stack.pop()`'s LIFO order can't interleave two roots and invert the
+        // caller's priority (which the old single shared stack did: the last-pushed top-level
+        // directory was popped, and therefore fully scanned, first).
+        let mut stack = vec![root.clone()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                seen += 1;
+                if seen > 20_000 {
+                    return out;
+                }
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
+                    continue;
+                }
+                if let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) {
+                    out.entry(stem).or_insert_with(|| p.clone());
+                }
             }
         }
     }
@@ -977,7 +993,7 @@ mod geometry_budget_tests {
         assert!(shaped.glyphs[shaped.text[0].outline].is_empty());
     }
 
-    /// An empty glyph with no text mapping leaves the shaped result empty.
+    /// An unmapped glyph with no text mapping leaves the shaped result empty.
     #[test]
     fn unmapped_empty_glyph_does_not_make_the_shape_nonempty() {
         let glyph = GlyphOutline { cap: 1.0, ..Default::default() };
@@ -987,6 +1003,56 @@ mod geometry_budget_tests {
         assert!(shaped.is_empty());
         assert!(shaped.text.is_empty());
     }
+}
+
+/// Regression for a directory-scan-order bug: on a real machine with a second, per-user font
+/// directory (Windows' `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, where many apps and PDF/print
+/// drivers install substitute fonts without admin rights), a same-stem file there could shadow
+/// the canonical system font of the same name, so "Arial" silently resolved to a different,
+/// possibly differently-encoded file depending on what else happened to be installed — even
+/// though the exact same DWG/DXF bytes were read. `scan_dirs` is `scan`'s root-order-respecting
+/// core, extracted so this is testable without touching real OS font directories.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(test)]
+mod scan_priority_tests {
+    use super::*;
+
+    fn mkfile(dir: &std::path::Path, name: &str, content: &[u8]) {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("create_dir_all {dir:?}: {e}"));
+        std::fs::write(dir.join(name), content).unwrap_or_else(|e| panic!("write {name}: {e}"));
+    }
+
+    /// A root listed first wins a file-stem collision against a root listed later, matching the
+    /// declared priority order of `scan`'s `dirs` (system fonts first, per-user fonts after).
+    #[test]
+    fn earlier_root_wins_a_stem_collision_over_a_later_one() {
+        let base = std::env::temp_dir().join(format!("cadcraft_fonts_scan_test_{}", std::process::id()));
+        let system = base.join("system");
+        let per_user = base.join("per_user");
+        mkfile(&system, "arial.ttf", b"system-arial-bytes");
+        mkfile(&per_user, "arial.ttf", b"per-user-arial-bytes-DIFFERENT-ENCODING");
+        mkfile(&system, "isocpeur.ttf", b"only-in-system");
+
+        // System directory listed first, exactly like `scan`'s Windows branch.
+        let found = scan_dirs(&[system.clone(), per_user.clone()]);
+        let p = found.get("arial").unwrap_or_else(|| panic!("arial not found: {found:?}"));
+        assert_eq!(std::fs::read(p).unwrap_or_default(), b"system-arial-bytes", "the system font must win, not the per-user one");
+        assert!(found.contains_key("isocpeur"));
+
+        // Listing the per-user directory first (the bug this guards against: a shared stack
+        // popped the *last*-pushed top-level directory first, silently reordering priority)
+        // correctly flips the winner, proving order — not content — decides the outcome.
+        let flipped = scan_dirs(&[per_user, system]);
+        let p = flipped.get("arial").unwrap_or_else(|| panic!("arial not found: {flipped:?}"));
+        assert_eq!(std::fs::read(p).unwrap_or_default(), b"per-user-arial-bytes-DIFFERENT-ENCODING");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod geometry_budget_tests_tail {
+    use super::*;
 
     /// Missing text metadata does not discard a glyph that has drawable contours.
     #[test]
