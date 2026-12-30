@@ -245,6 +245,9 @@ mod dxf_box3d;
 mod dxf_cone3d;
 /// Cylinder3d solids, written as a base-circle CIRCLE + CADCRAFT xdata.
 mod dxf_cylinder3d;
+/// Pyramid3d solids, written as a closed base-polygon LWPOLYLINE + CADCRAFT xdata (the real N-
+/// sided footprint, unlike the circular primitives above).
+mod dxf_pyramid3d;
 /// Sphere3d solids, written as an equator-circle CIRCLE + CADCRAFT xdata.
 mod dxf_sphere3d;
 /// Torus3d solids, written as an outer-edge-circle CIRCLE + CADCRAFT xdata (same shape as Cone3d).

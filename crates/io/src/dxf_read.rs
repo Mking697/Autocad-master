@@ -324,8 +324,12 @@ fn lwpolyline(tags: &[Tag], c: &Common, t: &T) -> Option<EntityKind> {
         }
     }
     let pl = LwPolyline { vertices: verts, closed: flags & 1 != 0, const_width: t.fd(43, 0.0), elevation: t.fd(38, 0.0), plinegen: flags & 128 != 0 };
-    // A region CADCraft wrote as polylines (`dxf_region`).
-    crate::dxf_region::from_polyline(tags, pl)
+    // A pyramid's own base polygon (`dxf_pyramid3d`), tried first; otherwise a region CADCraft
+    // wrote as polylines (`dxf_region`); otherwise the plain polyline itself.
+    match crate::dxf_pyramid3d::from_polyline(tags, pl) {
+        EntityKind::LwPolyline(pl) => crate::dxf_region::from_polyline(tags, pl),
+        other => Some(other),
+    }
 }
 
 fn spline(t: &T) -> Spline {

@@ -3,7 +3,7 @@
 //! degenerate input never panicking.
 
 use cadcraft_engine::Session;
-use cadcraft_engine::doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Sphere3d, Torus3d, Wedge3d};
+use cadcraft_engine::doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Pyramid3d, Sphere3d, Torus3d, Wedge3d};
 use cadcraft_engine::ucs::Ucs;
 use cadcraft_geom::Vec3;
 use serde_json::json;
@@ -53,6 +53,13 @@ fn cone3d(s: &Session) -> Option<(String, Cone3d)> {
 fn torus3d(s: &Session) -> Option<(String, Torus3d)> {
     s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
         EntityKind::Torus3d(t) => Some((e.handle.hex(), t.clone())),
+        _ => None,
+    })
+}
+
+fn pyramid3d(s: &Session) -> Option<(String, Pyramid3d)> {
+    s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+        EntityKind::Pyramid3d(p) => Some((e.handle.hex(), p.clone())),
         _ => None,
     })
 }
@@ -1583,4 +1590,216 @@ fn ucs_persistence_does_not_affect_a_drawing_that_never_touched_ucs() {
     let after = cadcraft_engine::ucs::UcsState::from_drawing(&reopened);
     assert_eq!(after.current, Ucs::WORLD);
     assert!(after.named.is_empty());
+}
+
+// ---------------- PYRAMID ----------------
+
+#[test]
+fn pyramid_json_creates_an_upright_pyramid_with_inscribed_default() {
+    let mut s = Session::new();
+    let r = s.execute("pyramid", &json!({ "base": [1, 2, 3], "sides": 6, "baseRadius": 4.0, "height": 10.0 })).unwrap();
+    let (h, p) = pyramid3d(&s).expect("a Pyramid3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((p.base_center.x, p.base_center.y, p.base_center.z), (1.0, 2.0, 3.0));
+    assert_eq!(p.sides, 6);
+    assert_eq!(p.base_radius, 4.0);
+    assert!(!p.circumscribed, "AutoCAD's own PYRAMID default is inscribed");
+    assert_eq!(p.height, 10.0);
+    assert_eq!(p.top_radius, 0.0);
+    assert!(p.is_valid());
+    assert!(!p.is_frustum());
+    // Inscribed (apothem) radius 4 for a hexagon: vertex radius = 4 / cos(pi/6).
+    let expect_vertex = 4.0 / (std::f64::consts::PI / 6.0).cos();
+    assert!((p.base_vertex_radius() - expect_vertex).abs() < 1e-9);
+    assert!((p.footprint_radius() - expect_vertex).abs() < 1e-9);
+}
+
+#[test]
+fn pyramid_circumscribed_flag_uses_the_radius_directly_as_the_vertex_radius() {
+    let mut s = Session::new();
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 6, "baseRadius": 4.0, "height": 10.0, "circumscribed": true })).unwrap();
+    let (_, p) = pyramid3d(&s).unwrap();
+    assert!(p.circumscribed);
+    assert_eq!(p.base_vertex_radius(), 4.0, "a circumscribed radius IS the vertex radius, no conversion");
+    assert_eq!(p.footprint_radius(), 4.0);
+}
+
+#[test]
+fn pyramid_with_top_radius_is_a_valid_frustum_and_footprint_uses_the_wider_end() {
+    let mut s = Session::new();
+    // A widening frustum (top wider than base) is a legitimate real AutoCAD PYRAMID, same as
+    // Cone3d already allows for CONE — not rejected here either.
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": 2.0, "height": 5.0, "topRadius": 8.0, "circumscribed": true }))
+        .unwrap();
+    let (_, p) = pyramid3d(&s).unwrap();
+    assert!(p.is_valid());
+    assert!(p.is_frustum());
+    assert_eq!(p.top_vertex_radius(), 8.0);
+    assert_eq!(p.footprint_radius(), 8.0, "the wider top must drive the footprint, not the base");
+}
+
+#[test]
+fn pyramid_grips_and_prims_match_the_actual_base_polygon_vertex_count() {
+    let mut s = Session::new();
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 5, "baseRadius": 3.0, "height": 6.0, "circumscribed": true })).unwrap();
+    let (h, p) = pyramid3d(&s).unwrap();
+    let e = s.doc().unwrap().entity(cadcraft_engine::doc::Handle::parse_hex(&h).unwrap()).unwrap().clone();
+    let grips = e.kind.grips();
+    assert_eq!(grips.len(), 5, "one grip per base-polygon vertex (real AutoCAD's own sides count)");
+    for g in &grips {
+        assert!((g.dist(p.base_center.xy()) - 3.0).abs() < 1e-9, "every vertex must sit on the circumscribed radius");
+    }
+    let prims = e.kind.prims();
+    assert_eq!(prims.len(), 1);
+    match &prims[0] {
+        cadcraft_engine::doc::Prim::Fill(poly) => assert_eq!(poly.len(), 5, "the fallback footprint must be the real N-sided polygon, not a circle"),
+        other => panic!("expected a filled polygon footprint, got {other:?}"),
+    }
+}
+
+#[test]
+fn pyramid_rejects_degenerate_and_hostile_input_without_panicking() {
+    let mut s = Session::new();
+    for p in [
+        json!({ "base": [0, 0, 0], "sides": 2, "baseRadius": 1.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 33, "baseRadius": 1.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 0, "baseRadius": 1.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": 0.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": -1.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 0.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": 1.0, "height": -1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 1.0, "topRadius": -1.0 }),
+        json!({ "base": [f64::NAN, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": f64::NAN, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": f64::INFINITY, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": 1.0, "height": f64::NAN }),
+        json!({ "base": [0, 0, 0], "sides": -1, "baseRadius": 1.0, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "sides": 4, "height": 1.0 }),
+        json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 1.0 }),
+        json!({ "sides": 4, "baseRadius": 1.0, "height": 1.0 }),
+        json!({}),
+    ] {
+        assert!(s.execute("pyramid", &p).is_err(), "{p}");
+    }
+    assert!(pyramid3d(&s).is_none(), "no pyramid should have been created by any hostile input");
+}
+
+#[test]
+fn pyramid_dxf_round_trips_through_save_and_reopen_normal_frustum_and_circumscribed() {
+    let mut s = Session::new();
+    s.execute("pyramid", &json!({ "base": [1.5, -2.5, 0.25], "sides": 6, "baseRadius": 4.0, "height": 12.0 })).unwrap();
+    s.execute("pyramid", &json!({ "base": [10, 10, 10], "sides": 8, "baseRadius": 5.0, "height": 3.0, "topRadius": 2.0, "circumscribed": true }))
+        .unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let pyramids: Vec<Pyramid3d> = reopened
+        .model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Pyramid3d(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pyramids.len(), 2, "both pyramids must round trip");
+    let normal = pyramids.iter().find(|p| p.sides == 6).expect("the inscribed hexagonal pyramid");
+    assert_eq!((normal.base_center.x, normal.base_center.y, normal.base_center.z), (1.5, -2.5, 0.25));
+    assert_eq!(normal.base_radius, 4.0);
+    assert!(!normal.circumscribed);
+    assert_eq!(normal.height, 12.0);
+    assert_eq!(normal.top_radius, 0.0);
+    let frustum = pyramids.iter().find(|p| p.sides == 8).expect("the circumscribed octagonal frustum");
+    assert_eq!((frustum.base_center.x, frustum.base_center.y, frustum.base_center.z), (10.0, 10.0, 10.0));
+    assert_eq!(frustum.base_radius, 5.0);
+    assert!(frustum.circumscribed);
+    assert_eq!(frustum.top_radius, 2.0);
+    assert!(frustum.is_frustum());
+}
+
+#[test]
+fn pyramid_dxf_without_cadcraft_xdata_reads_as_a_plain_closed_polyline() {
+    // A foreign closed LWPOLYLINE (no CADCRAFT marker) must stay an ordinary LwPolyline, never
+    // be misread as a pyramid, and must not be confused with a region either.
+    let mut s = Session::new();
+    s.execute("pline", &json!({ "vertices": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    assert!(!reopened.model.iter().any(|e| matches!(e.kind, EntityKind::Pyramid3d(_))));
+    assert!(reopened.model.iter().any(|e| matches!(e.kind, EntityKind::LwPolyline(_))));
+}
+
+#[test]
+fn pyramid_torus_cone_cylinder_and_sphere_all_in_one_file_round_trip_independently() {
+    // The xdata markers (PYRAMID3D vs TORUS3D vs CONE3D vs CYLINDER3D vs SPHERE3D) must not
+    // cross-read into the wrong entity kind, and the pyramid's LWPOLYLINE-based marker must not
+    // be confused with a REGION's own LWPOLYLINE-based marker either.
+    let mut s = Session::new();
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 5, "baseRadius": 2.0, "height": 4.0 })).unwrap();
+    s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 3.0, "radius2": 1.0 })).unwrap();
+    s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("cylinder", &json!({ "base": [5, 5, 5], "radius": 1.0, "height": 2.0 })).unwrap();
+    s.execute("sphere", &json!({ "center": [10, 10, 10], "radius": 3.0 })).unwrap();
+    s.execute("pline", &json!({ "vertices": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true })).unwrap();
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let pyramids = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Pyramid3d(_))).count();
+    let toruses = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Torus3d(_))).count();
+    let cones = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cone3d(_))).count();
+    let cylinders = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Cylinder3d(_))).count();
+    let spheres = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::Sphere3d(_))).count();
+    let polylines = reopened.model.iter().filter(|e| matches!(e.kind, EntityKind::LwPolyline(_))).count();
+    assert_eq!(pyramids, 1);
+    assert_eq!(toruses, 1);
+    assert_eq!(cones, 1);
+    assert_eq!(cylinders, 1);
+    assert_eq!(spheres, 1);
+    assert_eq!(polylines, 1, "the plain foreign closed polyline must stay a plain polyline");
+}
+
+#[test]
+fn pyramid_move_transform_shifts_base_center_and_scales_both_radii() {
+    let mut s = Session::new();
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": 4.0, "height": 10.0, "topRadius": 1.0, "circumscribed": true }))
+        .unwrap();
+    let (h, _) = pyramid3d(&s).unwrap();
+    s.execute("move", &json!({ "handles": [h], "from": [0, 0, 0], "to": [5, 5, 0] })).unwrap();
+    let (_, p) = pyramid3d(&s).unwrap();
+    assert_eq!((p.base_center.x, p.base_center.y, p.base_center.z), (5.0, 5.0, 0.0));
+    assert_eq!(p.sides, 4);
+    assert_eq!(p.base_radius, 4.0);
+    assert_eq!(p.top_radius, 1.0);
+    assert_eq!(p.height, 10.0);
+}
+
+// ---------------- PYRAMID under a non-World UCS ----------------
+
+#[test]
+fn pyramid_under_world_ucs_is_unchanged_from_before() {
+    // Non-regression: with no `ucs` command ever run, behaviour is the identity-transform fast
+    // path, same convention `cone`/`torus` already confirm for themselves.
+    let mut s = Session::new();
+    let r = s.execute("pyramid", &json!({ "base": [1, 2, 3], "sides": 4, "baseRadius": 4.0, "height": 6.0 })).unwrap();
+    let (h, p) = pyramid3d(&s).expect("a Pyramid3d entity");
+    assert_eq!(r["handle"], h);
+    assert_eq!((p.base_center.x, p.base_center.y, p.base_center.z), (1.0, 2.0, 3.0));
+}
+
+#[test]
+fn pyramid_under_a_90_degree_rotated_ucs_repositions_the_base_point_into_wcs() {
+    let mut s = Session::new();
+    // A 90-degree UCS rotation about Z at the world origin: local +X maps to world +Y.
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [0, 1, 0] })).unwrap();
+    s.execute("pyramid", &json!({ "base": [3, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 2.0 })).unwrap();
+    let (_, p) = pyramid3d(&s).expect("a Pyramid3d entity");
+    // The local point (3,0,0) under this UCS must land at world (0,3,0).
+    assert!((p.base_center.x - 0.0).abs() < 1e-9);
+    assert!((p.base_center.y - 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn pyramid_under_a_tilted_ucs_is_cleanly_refused() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 1] })).unwrap();
+    let err = s.execute("pyramid", &json!({ "base": [1, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 2.0 })).unwrap_err();
+    assert!(err.to_string().contains("pyramid"), "{err}");
+    assert!(pyramid3d(&s).is_none());
 }

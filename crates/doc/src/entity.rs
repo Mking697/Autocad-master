@@ -1468,6 +1468,152 @@ impl Torus3d {
     }
 }
 
+/// A clean-room, axis-aligned, upright regular-polygon pyramid solid primitive — AutoCAD's own
+/// PYRAMID prompt shape: a base-centre point, a number of `sides` (3-32, confirmed from
+/// Autodesk's own public PYRAMID documentation, not guessed), a `base_radius`, a `height` along
+/// +Z, and an optional `top_radius` producing a frustum — the exact same frustum convention
+/// [`Cone3d`]'s own `top_radius` already uses (a true point-apex pyramid when `top_radius` is
+/// `0.0`, a truncated pyramid otherwise).
+///
+/// `base_radius`/`top_radius` are interpreted per `circumscribed`: when `false` (the default)
+/// the radius is *inscribed* — the distance from the centre to the midpoint of a base edge (the
+/// apothem) — matching real AutoCAD's own default for PYRAMID's radius prompt (confirmed from
+/// Autodesk's own published PYRAMID walkthroughs showing the prompt's un-toggled state is
+/// Inscribed, the same default as AutoCAD's long-standing POLYGON command shares this radius
+/// convention with); when `true` the radius is *circumscribed* — the distance from the centre to
+/// a base vertex. Both conventions are kept exactly as given (not pre-converted) so a value
+/// read back out is bit-identical to the one put in; [`Pyramid3d::vertex_radius`] does the
+/// inscribed-to-circumscribed conversion on demand wherever the true outer vertex radius is
+/// needed (footprint, grips, DXF base polygon).
+///
+/// Deliberately out of scope this slice, disclosed rather than silently assumed, the same shape
+/// [`Cone3d`]'s own doc comment uses for what it doesn't cover: AutoCAD's real PYRAMID also
+/// supports an **Edge** option (defining the base by one polygon edge's length/two endpoints
+/// instead of a centre + radius) and an explicit **base rotation** (the first base vertex's
+/// bearing) — neither is represented here; the base polygon's first vertex is always placed
+/// along local `+X` from `base_center` (zero rotation), matching [`Wedge3d`]'s own "no tilt, no
+/// extra orientation parameter in this slice" convention. Like [`Box3d`]/[`Cone3d`]/[`Torus3d`],
+/// this is deliberately **not** a real `3DSOLID`/ACIS BREP (see [`Box3d`]'s own doc comment for
+/// why); it is CADCraft's own simplified representation: always upright (axis parallel to Z),
+/// no 3D tilt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pyramid3d {
+    /// Centre of the base (bottom) polygon.
+    pub base_center: Vec3,
+    /// Number of sides of the base polygon. Real AutoCAD PYRAMID accepts 3-32; validated by
+    /// [`Pyramid3d::is_valid`], but geometry generation ([`Pyramid3d::base_polygon`]) also
+    /// clamps defensively so a corrupted/hostile value never drives an unbounded allocation.
+    pub sides: u32,
+    /// Base radius, interpreted per `circumscribed` (see the struct's own doc comment).
+    pub base_radius: f64,
+    /// `false` (the default, matching real AutoCAD's own default for this prompt): `base_radius`/
+    /// `top_radius` are inscribed (apothem) radii. `true`: they are circumscribed (vertex) radii.
+    #[serde(default)]
+    pub circumscribed: bool,
+    /// Height along +Z from `base_center`.
+    pub height: f64,
+    /// Top (apex) radius, same `circumscribed` convention as `base_radius`: `0.0` for a true
+    /// point-apex pyramid, positive for a frustum. Serde-defaulted so older/foreign JSON omitting
+    /// it still deserialises as a true pyramid.
+    #[serde(default)]
+    pub top_radius: f64,
+}
+
+/// Most sides a [`Pyramid3d`] geometry generator will ever build, defensively clamping even
+/// already-validated-looking input before any per-vertex allocation — real AutoCAD's own
+/// documented PYRAMID maximum (see [`Pyramid3d`]'s own doc comment), never exceeded even for a
+/// hostile/corrupted `sides` value that slipped past [`Pyramid3d::is_valid`].
+pub const MAX_PYRAMID_SIDES: u32 = 32;
+/// Fewest sides a [`Pyramid3d`] geometry generator will ever build (a degenerate polygon below
+/// this has no real AutoCAD PYRAMID equivalent).
+pub const MIN_PYRAMID_SIDES: u32 = 3;
+
+impl Pyramid3d {
+    /// Finite centre; `sides` within AutoCAD's own documented 3-32 range; finite, strictly
+    /// positive `base_radius` and `height`; finite, non-negative `top_radius` (`0.0` = point
+    /// apex). `top_radius` is allowed to exceed `base_radius` — a widening frustum — same as
+    /// [`Cone3d::is_valid`] already allows for cones.
+    pub fn is_valid(&self) -> bool {
+        self.base_center.is_finite()
+            && (MIN_PYRAMID_SIDES..=MAX_PYRAMID_SIDES).contains(&self.sides)
+            && self.base_radius.is_finite()
+            && self.base_radius > 1e-9
+            && self.height.is_finite()
+            && self.height > 1e-9
+            && self.top_radius.is_finite()
+            && self.top_radius >= 0.0
+    }
+
+    /// `true` when this is a truncated pyramid (frustum) rather than a true point-apex pyramid.
+    pub fn is_frustum(&self) -> bool {
+        self.top_radius > 1e-9
+    }
+
+    /// Converts an inscribed (apothem) or circumscribed (vertex) radius, per this pyramid's own
+    /// `circumscribed` flag, to the true vertex (circumscribed) radius — the distance from the
+    /// centre to a base/top corner, which is what the polygon's actual plan-view extent needs.
+    /// `sides` is clamped to the same `[MIN_PYRAMID_SIDES, MAX_PYRAMID_SIDES]` range
+    /// [`Pyramid3d::base_polygon`] uses, so this never divides by a degenerate `cos` for a
+    /// corrupted `sides` value.
+    fn vertex_radius(&self, radius: f64) -> f64 {
+        if self.circumscribed || !radius.is_finite() || radius <= 0.0 {
+            return radius;
+        }
+        let n = self.sides.clamp(MIN_PYRAMID_SIDES, MAX_PYRAMID_SIDES);
+        let half_angle = std::f64::consts::PI / f64::from(n);
+        let c = half_angle.cos();
+        if c > 1e-9 { radius / c } else { radius }
+    }
+
+    /// The base polygon's true vertex radius (see [`Pyramid3d::vertex_radius`]).
+    pub fn base_vertex_radius(&self) -> f64 {
+        self.vertex_radius(self.base_radius)
+    }
+
+    /// The top polygon's true vertex radius (see [`Pyramid3d::vertex_radius`]); `0.0` for a true
+    /// point-apex pyramid.
+    pub fn top_vertex_radius(&self) -> f64 {
+        self.vertex_radius(self.top_radius)
+    }
+
+    /// The pyramid/frustum's top-down plan-view footprint radius — the larger of the base/top
+    /// vertex radius, matching [`Cone3d::footprint_radius`]'s own "larger of base/top" rule so a
+    /// widening frustum's true plan-view extent is captured, not just its base.
+    pub fn footprint_radius(&self) -> f64 {
+        self.base_vertex_radius().max(self.top_vertex_radius())
+    }
+
+    /// `sides` regular-polygon vertices of radius `r` in WCS-XY around `base_center`, first
+    /// vertex along local `+X` (zero rotation — see the struct's own doc comment for why), going
+    /// counter-clockwise. `sides` is clamped to `[MIN_PYRAMID_SIDES, MAX_PYRAMID_SIDES]` so a
+    /// corrupted/hostile value never drives an unbounded allocation even outside `is_valid`.
+    fn polygon_at(&self, r: f64) -> Vec<Vec2> {
+        let n = self.sides.clamp(MIN_PYRAMID_SIDES, MAX_PYRAMID_SIDES);
+        let c = self.base_center.xy();
+        (0..n)
+            .map(|i| {
+                let theta = 2.0 * std::f64::consts::PI * f64::from(i) / f64::from(n);
+                c + Vec2::new(r * theta.cos(), r * theta.sin())
+            })
+            .collect()
+    }
+
+    /// The *base* polygon's exact vertices — its own true base radius, not the footprint (which
+    /// may be wider for a widening frustum). This is what DXF writes as the honest round-trip
+    /// representation (see `dxf_pyramid3d`'s own doc comment).
+    pub fn base_polygon(&self) -> Vec<Vec2> {
+        self.polygon_at(self.base_vertex_radius())
+    }
+
+    /// The pyramid/frustum's true top-down plan-view footprint polygon — same vertex count and
+    /// orientation as [`Pyramid3d::base_polygon`], but at [`Pyramid3d::footprint_radius`] so a
+    /// widening frustum's true, wider top-down extent is captured (same "larger of base/top"
+    /// rule `footprint_radius` itself already applies).
+    pub fn footprint_polygon(&self) -> Vec<Vec2> {
+        self.polygon_at(self.footprint_radius())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum EntityKind {
@@ -1514,6 +1660,9 @@ pub enum EntityKind {
     Cone3d(Cone3d),
     /// Phase 3's sixth solid primitive: an upright torus (see [`Torus3d`]).
     Torus3d(Torus3d),
+    /// Phase 3's seventh solid primitive: an upright regular-polygon pyramid/frustum (see
+    /// [`Pyramid3d`]).
+    Pyramid3d(Pyramid3d),
     Unknown(Unknown),
 }
 
@@ -1581,6 +1730,13 @@ impl EntityKind {
                 }
             }
             EntityKind::Torus3d(_) => "3D Torus",
+            EntityKind::Pyramid3d(p) => {
+                if p.is_frustum() {
+                    "3D Pyramid Frustum"
+                } else {
+                    "3D Pyramid"
+                }
+            }
             EntityKind::Unknown(_) => "Proxy",
         }
     }
@@ -1631,6 +1787,10 @@ impl EntityKind {
             // Same simplification, one tier simpler still: written/read via dxf_torus3d as a
             // plain CIRCLE (the exact outer-edge footprint) + CADCRAFT xdata.
             EntityKind::Torus3d(_) => "3DSOLID",
+            // Unlike the circular primitives above, a pyramid's true plan-view footprint is its
+            // own N-sided base polygon (not a circle), so written/read via dxf_pyramid3d as a
+            // closed LWPOLYLINE tracing the exact base polygon + CADCRAFT xdata.
+            EntityKind::Pyramid3d(_) => "3DSOLID",
             EntityKind::Unknown(u) => u.dxf_type.as_str(),
         }
     }
@@ -1747,6 +1907,10 @@ impl EntityKind {
             // radius2`); the inner hole (when not self-intersecting) isn't shown yet — same
             // 2D top-down limitation Box3d/Wedge3d already disclose for their own Z detail.
             EntityKind::Torus3d(tr) => vec![Prim::Circle(GCircle::new(tr.center.xy(), tr.footprint_radius()))],
+            // The true top-down plan-view footprint (same disclosed 2D-only Z scope as
+            // Box3d/Wedge3d/Cone3d/Torus3d above): the exact N-sided base polygon outline, using
+            // the larger of base/top vertex radius so a widening frustum's true extent shows.
+            EntityKind::Pyramid3d(py) => vec![Prim::Fill(py.footprint_polygon())],
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
@@ -2017,6 +2181,16 @@ impl EntityKind {
                 tr.radius1 *= s;
                 tr.radius2 *= s;
             }
+            // Same convention as Cylinder3d/Cone3d/Torus3d: 2D-affine move/rotate/scale only,
+            // both radii scale with the mean scale factor, height is left alone. `sides`/
+            // `circumscribed` are untouched by a 2D-affine transform.
+            EntityKind::Pyramid3d(py) => {
+                let q = m.apply(py.base_center.xy());
+                py.base_center.x = q.x;
+                py.base_center.y = q.y;
+                py.base_radius *= s;
+                py.top_radius *= s;
+            }
             EntityKind::Unknown(_) => {}
         }
     }
@@ -2136,6 +2310,12 @@ impl EntityKind {
                 let r = tr.footprint_radius();
                 vec![o, o + Vec2::X * r, o + Vec2::Y * r, o - Vec2::X * r, o - Vec2::Y * r]
             }
+            // Move-only (same disclosed scope as the other circular primitives), but the actual
+            // base polygon's own `sides` vertices (at the footprint radius, same widening-
+            // frustum handling as `prims()`), matching Wedge3d's own "actual corners, not a
+            // synthetic cardinal-points shape" convention — a pyramid's natural grip points are
+            // its real base corners.
+            EntityKind::Pyramid3d(py) => py.footprint_polygon(),
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
