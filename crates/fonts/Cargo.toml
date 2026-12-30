@@ -13,3 +13,6 @@ cadcraft-geom = { workspace = true }
 skrifa = { workspace = true }
 harfrust = { workspace = true }
 unicode-bidi = { workspace = true }
+# DBCS (GB2312/Big5/KSC5601/Shift-JIS) <-> Unicode conversion for CJK SHX big-font glyph lookup
+# (see shx::CodePage); already a workspace dependency used the same way by cadcraft-dxf.
+encoding_rs = { workspace = true }
