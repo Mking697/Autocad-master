@@ -1626,6 +1626,207 @@ impl Pyramid3d {
 /// convention via a bounded 3DFACE-per-triangle write (see `cadcraft_io::dxf_mesh3d`).
 pub type Mesh3d = TriMesh;
 
+/// Where a [`Polysolid3d`]'s `width` sits relative to its own path vertices — real AutoCAD's own
+/// documented POLYSOLID `Justify` option (confirmed from Autodesk's own public POLYSOLID command
+/// reference: "Specifies where the width of the polysolid to be placed: at the center, left, or
+/// right of the polysolid profile"). `Left`/`Right` are from the perspective of someone walking
+/// along the path in vertex order: `Left` places the path itself on the solid's own left edge (the
+/// solid extends entirely to the right of the path), `Right` the mirror of that, `Center` (real
+/// AutoCAD's own default) splits `width` evenly on both sides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PolysolidJustify {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// Most vertices a [`Polysolid3d`] path will ever hold — same defensive-cap shape
+/// [`MAX_MLINE_VERTICES`] already uses for another open/closed vertex-chain entity, chosen
+/// generously high (no real AutoCAD POLYSOLID path is anywhere near this long) so a
+/// hostile/corrupted vertex count read from a file never drives an unbounded allocation.
+pub const MAX_POLYSOLID_VERTICES: usize = 100_000;
+/// Fewest vertices a [`Polysolid3d`] path can have (one segment needs two endpoints).
+pub const MIN_POLYSOLID_VERTICES: usize = 2;
+
+/// A clean-room, upright 3D polysolid — AutoCAD's own 8th solid-primitive-panel command,
+/// POLYSOLID (confirmed from Autodesk's own public POLYSOLID command reference and from the
+/// "Primitives" panel of the Solid ribbon tab in Autodesk's own published AutoCAD 3D tutorials,
+/// which list it alongside Box/Cylinder/Cone/Sphere/Pyramid/Wedge/Torus — not guessed): a 3D
+/// solid in the shape of a wall or series of walls, drawn like a 2D polyline but with constant
+/// `height` and `width`. Like [`Box3d`]/[`Cylinder3d`]/[`Sphere3d`]/[`Wedge3d`]/[`Cone3d`]/
+/// [`Torus3d`]/[`Pyramid3d`], this is deliberately **not** a real `3DSOLID`/ACIS BREP (see
+/// [`Box3d`]'s own doc comment for why); it is CADCraft's own simplified representation: always
+/// upright (extruded along +Z from a single flat `elevation` plane, no 3D tilt), and — disclosed
+/// rather than silently assumed — **straight segments only**. Real AutoCAD's POLYSOLID also
+/// supports curved (`Arc`) segments and converting an existing line/2D-polyline/arc/circle into a
+/// polysolid (its `Object` option); neither is represented here, the same "disclosed, deferred"
+/// shape [`Pyramid3d`]'s own doc comment uses for PYRAMID's Edge/rotation options it doesn't
+/// cover. A genuinely non-planar path (varying Z per vertex) is likewise out of scope — every
+/// vertex shares the one `elevation`, matching how a real DXF `LWPOLYLINE` (which this is written
+/// as, see `dxf_polysolid3d`'s own doc comment) is itself always planar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Polysolid3d {
+    /// The path's own vertices, in WCS XY, at least [`MIN_POLYSOLID_VERTICES`] of them. Real
+    /// AutoCAD POLYSOLID calls these simply the profile's "points".
+    pub points: Vec<Vec2>,
+    /// The single Z plane every vertex lives on (see the struct's own doc comment).
+    #[serde(default)]
+    pub elevation: f64,
+    /// Height along +Z from `elevation`. Real AutoCAD's own `PSOLHEIGHT` system variable.
+    pub height: f64,
+    /// Width of the solid, split across the path per `justify`. Real AutoCAD's own `PSOLWIDTH`
+    /// system variable.
+    pub width: f64,
+    /// Where `width` sits relative to the path (see [`PolysolidJustify`]).
+    #[serde(default)]
+    pub justify: PolysolidJustify,
+    /// `true` when the last vertex closes back to the first (real AutoCAD's own POLYSOLID
+    /// `Close` option).
+    #[serde(default)]
+    pub closed: bool,
+}
+
+impl Polysolid3d {
+    /// At least [`MIN_POLYSOLID_VERTICES`] finite points, no more than
+    /// [`MAX_POLYSOLID_VERTICES`]; finite `elevation`; finite, strictly positive `height` and
+    /// `width`; no two consecutive vertices coincide (a zero-length segment has no direction to
+    /// offset by width, so it is rejected rather than silently producing a degenerate ribbon) —
+    /// including the closing segment back to the first vertex when `closed`.
+    pub fn is_valid(&self) -> bool {
+        let n = self.points.len();
+        if !(MIN_POLYSOLID_VERTICES..=MAX_POLYSOLID_VERTICES).contains(&n) {
+            return false;
+        }
+        if !self.points.iter().all(|p| p.is_finite()) {
+            return false;
+        }
+        if !self.elevation.is_finite() || !self.height.is_finite() || self.height <= 1e-9 || !self.width.is_finite() || self.width <= 1e-9 {
+            return false;
+        }
+        let mut consecutive = self.points.windows(2).all(|w| w[0].dist(w[1]) > 1e-9);
+        if consecutive && self.closed {
+            consecutive = self.points[n - 1].dist(self.points[0]) > 1e-9;
+        }
+        consecutive
+    }
+
+    /// Each segment's own unit direction vector, path-vertex-order: `points.len() - 1` of them
+    /// for an open path, or `points.len()` (the closing segment included last) for a closed one.
+    /// A zero-length segment (never valid input, but defensively handled here too so a corrupted
+    /// value slipping past [`Polysolid3d::is_valid`] never divides by zero) normalizes to
+    /// [`Vec2::ZERO`], which [`Polysolid3d::vertex_left_normal`] already falls back around.
+    fn segment_dirs(&self) -> Vec<Vec2> {
+        let n = self.points.len();
+        if n < 2 {
+            return Vec::new();
+        }
+        let mut dirs: Vec<Vec2> = self.points.windows(2).map(|w| (w[1] - w[0]).normalized()).collect();
+        if self.closed {
+            dirs.push((self.points[0] - self.points[n - 1]).normalized());
+        }
+        dirs
+    }
+
+    /// The left-hand (counter-clockwise-perpendicular) unit normal this vertex's own offset
+    /// ribbon edge should use: the average of its incoming and outgoing segment normals (a
+    /// simple per-vertex miter, not length-compensated for sharp angles — disclosed rather than
+    /// silently assumed; a very sharp turn can make the offset ribbon self-overlap near that
+    /// vertex, the same category of simplification [`Torus3d::is_self_intersecting`]'s own
+    /// "valid but self-intersecting" case already accepts for another primitive). An open
+    /// path's two endpoints have only one adjacent segment, so they use that segment's own
+    /// normal directly with no averaging.
+    fn vertex_left_normal(&self, seg_normals: &[Vec2], i: usize) -> Vec2 {
+        let n = self.points.len();
+        if seg_normals.is_empty() {
+            return Vec2::ZERO;
+        }
+        let m = seg_normals.len();
+        let (prev, next) = if self.closed {
+            (seg_normals[(i + m - 1) % m], seg_normals[i % m])
+        } else if i == 0 {
+            return seg_normals[0];
+        } else if i == n - 1 {
+            return seg_normals[m - 1];
+        } else {
+            (seg_normals[i - 1], seg_normals[i])
+        };
+        let avg = (prev + next).normalized();
+        if avg.len2() > 1e-18 { avg } else { next }
+    }
+
+    /// `(left_dist, right_dist)`: how far the ribbon's left/right edge sits from the path,
+    /// per [`PolysolidJustify`] (see that type's own doc comment for the exact convention).
+    fn edge_offsets(&self) -> (f64, f64) {
+        match self.justify {
+            PolysolidJustify::Center => (self.width / 2.0, self.width / 2.0),
+            PolysolidJustify::Left => (0.0, self.width),
+            PolysolidJustify::Right => (self.width, 0.0),
+        }
+    }
+
+    /// Every vertex's own left-hand unit normal, in path order (see
+    /// [`Polysolid3d::vertex_left_normal`]).
+    fn vertex_normals(&self) -> Vec<Vec2> {
+        let seg_normals: Vec<Vec2> = self.segment_dirs().iter().map(|d| d.perp()).collect();
+        (0..self.points.len()).map(|i| self.vertex_left_normal(&seg_normals, i)).collect()
+    }
+
+    /// The ribbon's left edge: each path vertex offset by `left_dist` along its own left normal.
+    pub fn left_edge(&self) -> Vec<Vec2> {
+        let (left, _) = self.edge_offsets();
+        let normals = self.vertex_normals();
+        self.points.iter().zip(normals).map(|(p, n)| *p + n * left).collect()
+    }
+
+    /// The ribbon's right edge: each path vertex offset by `right_dist` along the *opposite* of
+    /// its own left normal.
+    pub fn right_edge(&self) -> Vec<Vec2> {
+        let (_, right) = self.edge_offsets();
+        let normals = self.vertex_normals();
+        self.points.iter().zip(normals).map(|(p, n)| *p - n * right).collect()
+    }
+
+    /// The polysolid's top-down plan-view footprint: for an open path, the full ribbon outline
+    /// (left edge out, right edge back) tracing the real swept width exactly, vertex-for-vertex,
+    /// at every join (no arc tessellation needed — every segment here is already straight). For
+    /// a **closed** path the true footprint is an annulus (an outer loop and a separate, disjoint
+    /// inner loop) that a single polygon can't represent; disclosed rather than silently
+    /// approximated, this returns only the outer loop (the wider of the left/right edges,
+    /// compared by enclosed area) — the same "outer silhouette shown, inner hole omitted"
+    /// simplification [`Torus3d`]'s own top-down `prims()` arm already discloses for its inner
+    /// hole.
+    pub fn footprint_polygon(&self) -> Vec<Vec2> {
+        if !self.closed {
+            let mut poly = self.left_edge();
+            let mut right = self.right_edge();
+            right.reverse();
+            poly.extend(right);
+            return poly;
+        }
+        let left = self.left_edge();
+        let right = self.right_edge();
+        if signed_area(&left).abs() >= signed_area(&right).abs() { left } else { right }
+    }
+}
+
+/// Twice the signed area of a polygon (the shoelace formula, without the final ÷2 — only the
+/// relative magnitude matters to callers like [`Polysolid3d::footprint_polygon`]), `0.0` for
+/// fewer than 3 points.
+fn signed_area(pts: &[Vec2]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum EntityKind {
@@ -1679,6 +1880,8 @@ pub enum EntityKind {
     /// BSP-tree boolean produces (see [`Mesh3d`]'s own doc comment), and the only Phase 3 solid
     /// kind not restricted to an axis-aligned/upright footprint.
     Mesh3d(Mesh3d),
+    /// Phase 3's eighth solid primitive: an upright wall-like polysolid (see [`Polysolid3d`]).
+    Polysolid3d(Polysolid3d),
     Unknown(Unknown),
 }
 
@@ -1754,6 +1957,7 @@ impl EntityKind {
                 }
             }
             EntityKind::Mesh3d(_) => "3D Mesh",
+            EntityKind::Polysolid3d(_) => "3D Polysolid",
             EntityKind::Unknown(_) => "Proxy",
         }
     }
@@ -1811,6 +2015,11 @@ impl EntityKind {
             // Same simplification: bounded 3DFACE-per-triangle + CADCRAFT xdata carrying the
             // exact mesh (`cadcraft_io::dxf_mesh3d`), never fabricated ACIS data.
             EntityKind::Mesh3d(_) => "3DSOLID",
+            // Same simplification as Pyramid3d: a polysolid's true plan-view footprint is its
+            // own swept-width ribbon polygon (not a circle), so written/read via
+            // dxf_polysolid3d as a closed LWPOLYLINE tracing the path's own centreline (with
+            // PSOLWIDTH carried as the native LWPOLYLINE const-width field) + CADCRAFT xdata.
+            EntityKind::Polysolid3d(_) => "3DSOLID",
             EntityKind::Unknown(u) => u.dxf_type.as_str(),
         }
     }
@@ -1955,6 +2164,10 @@ impl EntityKind {
                     })
                     .collect()
             }
+            // The true top-down plan-view footprint (same disclosed scope as Pyramid3d above):
+            // the real swept-width ribbon outline, straight segments only (no arc
+            // tessellation needed in this slice — see `Polysolid3d`'s own doc comment).
+            EntityKind::Polysolid3d(ps) => vec![Prim::Fill(ps.footprint_polygon())],
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
@@ -2240,6 +2453,17 @@ impl EntityKind {
             // here uses) — no AABB re-fit needed since Mesh3d carries no axis-aligned invariant
             // to preserve.
             EntityKind::Mesh3d(mesh) => mesh.vertices.iter_mut().for_each(t3),
+            // 2D-affine move/rotate/scale: every path vertex is transformed in full (same
+            // convention LwPolyline's own vertices already use), `width` scales with the mean
+            // scale factor (same convention Cylinder3d's radius already uses), `height`/
+            // `elevation` are left alone (height has no 2D-plane orientation; elevation is this
+            // single flat primitive's own Z, outside this 2D-affine transform's scope).
+            EntityKind::Polysolid3d(ps) => {
+                for p in &mut ps.points {
+                    *p = m.apply(*p);
+                }
+                ps.width *= s;
+            }
             EntityKind::Unknown(_) => {}
         }
     }
@@ -2375,6 +2599,9 @@ impl EntityKind {
                 }
                 None => Vec::new(),
             },
+            // Move-only (same disclosed scope as the other circular/polygon primitives), the
+            // path's own vertices, matching Polyline3d's own "actual vertices" grip convention.
+            EntityKind::Polysolid3d(ps) => ps.points.clone(),
             EntityKind::Unknown(_) => Vec::new(),
         }
     }

@@ -324,10 +324,14 @@ fn lwpolyline(tags: &[Tag], c: &Common, t: &T) -> Option<EntityKind> {
         }
     }
     let pl = LwPolyline { vertices: verts, closed: flags & 1 != 0, const_width: t.fd(43, 0.0), elevation: t.fd(38, 0.0), plinegen: flags & 128 != 0 };
-    // A pyramid's own base polygon (`dxf_pyramid3d`), tried first; otherwise a region CADCraft
-    // wrote as polylines (`dxf_region`); otherwise the plain polyline itself.
+    // A pyramid's own base polygon (`dxf_pyramid3d`), tried first; otherwise a polysolid's own
+    // path centreline (`dxf_polysolid3d`); otherwise a region CADCraft wrote as polylines
+    // (`dxf_region`); otherwise the plain polyline itself.
     match crate::dxf_pyramid3d::from_polyline(tags, pl) {
-        EntityKind::LwPolyline(pl) => crate::dxf_region::from_polyline(tags, pl),
+        EntityKind::LwPolyline(pl) => match crate::dxf_polysolid3d::from_polyline(tags, pl) {
+            EntityKind::LwPolyline(pl) => crate::dxf_region::from_polyline(tags, pl),
+            other => Some(other),
+        },
         other => Some(other),
     }
 }

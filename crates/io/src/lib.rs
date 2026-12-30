@@ -248,6 +248,9 @@ mod dxf_cylinder3d;
 /// Mesh3d solids (the CSG boolean's own result kind), written as 3DFACE-per-triangle +
 /// chunked-JSON CADCRAFT xdata carrying the exact mesh.
 mod dxf_mesh3d;
+/// Polysolid3d solids, written as a path-centreline LWPOLYLINE (PSOLWIDTH carried natively via
+/// the LWPOLYLINE const-width field) + CADCRAFT xdata.
+mod dxf_polysolid3d;
 /// Pyramid3d solids, written as a closed base-polygon LWPOLYLINE + CADCRAFT xdata (the real N-
 /// sided footprint, unlike the circular primitives above).
 mod dxf_pyramid3d;

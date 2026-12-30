@@ -952,6 +952,15 @@ fn entity(w: &mut W, d: &Drawing, e: &Entity, owner: &str, paper: bool, cx: &Ctx
                 w.t.extend(tags);
             }
         }
+        // Same simplification as Pyramid3d, one tier simpler: the path's own centreline
+        // vertices need no re-derivation (they already are the primitive's real data), so this
+        // writes them directly as a plain LWPOLYLINE (PSOLWIDTH carried via the native
+        // const-width field) + CADCRAFT xdata, never fabricated ACIS data.
+        EntityKind::Polysolid3d(ps) => {
+            w.s(0, "LWPOLYLINE");
+            common(w, e, owner, paper, "AcDbPolyline");
+            w.t.extend(crate::dxf_polysolid3d::tags(ps));
+        }
         EntityKind::AttDef(a) => {
             w.s(0, "ATTDEF");
             common(w, e, owner, paper, "AcDbText");
