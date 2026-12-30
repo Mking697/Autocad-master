@@ -364,7 +364,7 @@ fn saved_rotate_action_base_connection_combo_edits_reopened_graph_and_survives_a
     };
     let pivot_label = format!("{rotation_element} (node {rotation_node})");
 
-    let combo = h.get_by_role(Role::ComboBox);
+    let combo = h.get_by_role_and_label(Role::ComboBox, "Base point connection");
     assert_eq!(combo.accesskit_node().value().as_deref(), Some("Fixed"), "no connection authored yet");
     combo.click();
     h.run_steps(2);
@@ -381,7 +381,7 @@ fn saved_rotate_action_base_connection_combo_edits_reopened_graph_and_survives_a
             rotate.kind
         );
     }
-    assert_eq!(h.get_by_role(Role::ComboBox).accesskit_node().value().as_deref(), Some(pivot_label.as_str()));
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Base point connection").accesskit_node().value().as_deref(), Some(pivot_label.as_str()));
 
     // Round trip through a real BCLOSE/BEDIT reopen: the edit is a saved document change (it
     // went through `edited_action_fields`'s own `ForeignObject` write, the same path the saved
@@ -398,7 +398,7 @@ fn saved_rotate_action_base_connection_combo_edits_reopened_graph_and_survives_a
     h.run_steps(3);
 
     // Clearing it back to "Fixed" through the combo removes the connection again.
-    h.get_by_role(Role::ComboBox).click();
+    h.get_by_role_and_label(Role::ComboBox, "Base point connection").click();
     h.run_steps(2);
     h.get_by_label("Fixed").click();
     h.run_steps(3);

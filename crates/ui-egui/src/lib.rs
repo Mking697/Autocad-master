@@ -323,6 +323,11 @@ pub struct CadApp {
     /// own graph node id; cleared whenever the Block Editor's block changes or it closes (see
     /// `authoring_palette::show`).
     pub value_set_forms: std::collections::BTreeMap<i32, authoring_palette::ValueSetForm>,
+    /// The Block Authoring Palette's "remove this parameter?" confirmation while it waits for
+    /// an answer ([`authoring_palette::remove_param_confirm_prompt`]); `None` when no
+    /// confirmation is open. Only shown when the parameter has dependent actions — a
+    /// dependent-free removal commits at once, with no dialog at all.
+    pub remove_param_confirm: Option<authoring_palette::RemoveParamConfirm>,
     /// The Hatch and Gradient dialog while open or picking ([`hatchdlg`]).
     pub hatch_dlg: Option<hatchdlg::HatchDlgState>,
     /// The Edit Block Definition dialog ([`bedit`]).
@@ -395,6 +400,7 @@ impl CadApp {
             group_dlg: None,
             lookup_table: None,
             value_set_forms: std::collections::BTreeMap::new(),
+            remove_param_confirm: None,
             hatch_dlg: None,
             bedit: bedit::State::default(),
             workspaces: workspaces::Registry::default(),
@@ -956,6 +962,7 @@ impl CadApp {
         dialogs::show(self, ui.ctx());
         palettes::patterns::prompt_picker(self, ui.ctx());
         closing::prompt(self, ui.ctx());
+        authoring_palette::remove_param_confirm_prompt(self, ui.ctx());
         autosave::show(self, ui.ctx());
         autosave::gpu_notice(self, ui.ctx());
         self.frame_ms = now_ms() - t0;

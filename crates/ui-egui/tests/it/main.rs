@@ -5,6 +5,7 @@ mod bedit_canvas_place_parameter;
 mod bedit_canvas_place_xy_parameter;
 mod bedit_grip_drag;
 mod bedit_pivot_connection_grip;
+mod bedit_remove_rewire;
 mod bedit_value_set_editor;
 mod block_authoring_palette;
 mod chrome_geometry;

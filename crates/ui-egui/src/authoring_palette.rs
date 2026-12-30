@@ -19,7 +19,7 @@
 //! engine itself rejects.
 
 use cadcraft_doc::Handle;
-use cadcraft_doc::dynblock::{ActionKind, LookupAction, MAX_LOOKUP_ROWS, ParameterKind, ValueSet, dynamic_block};
+use cadcraft_doc::dynblock::{Action, ActionKind, LookupAction, MAX_LOOKUP_ROWS, Parameter, ParameterKind, ValueSet, dynamic_block};
 use cadcraft_engine::blockedit::{PendingAction, PendingParam};
 use egui::{RichText, vec2};
 use serde::{Deserialize, Serialize};
@@ -411,6 +411,126 @@ fn visibility_states_editor(app: &mut CadApp, ui: &mut egui::Ui, controlled: &[H
     }
 }
 
+/// The Block Authoring Palette's "remove this parameter?" confirmation ([`show`]'s Parameters
+/// tab): opened only when the parameter has dependent actions (a dependent-free removal commits
+/// at once with no dialog). Lists every dependent so the user sees exactly what else will be
+/// deleted before choosing "Remove with dependents" (cascade) or Cancel (changes nothing) —
+/// never cascades silently. Stored in [`CadApp::remove_param_confirm`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoveParamConfirm {
+    pub node: i32,
+    /// `(node, name)` of every action still connected to the parameter — the same set the
+    /// engine's own `bparameter.remove` error would name, computed here first so the dialog can
+    /// show it before ever calling the engine (see [`dependents_of_node`]).
+    pub dependents: Vec<(i32, String)>,
+}
+
+/// Every action in `actions` still connected to parameter node `node`: its own driving
+/// connection(s) (`Action::connections`), a Rotate/Scale action's optional base-point
+/// connection, or a Lookup action's table columns. Mirrors
+/// `cadcraft_doc::dynblock::edit::dependents_of` exactly (that function is private to the doc
+/// crate; duplicated here, the same "too small to share across the crate boundary" call this
+/// module's own `radians_value_set_to_degrees` already makes) so the confirmation dialog can
+/// show the real dependent list *before* calling `bparameter.remove`, rather than parsing it out
+/// of that command's own human-readable error text.
+fn dependents_of_node(actions: &[Action], node: i32) -> Vec<(i32, String)> {
+    actions
+        .iter()
+        .filter(|a| {
+            a.connections.iter().any(|(n, _)| *n == node)
+                || matches!(&a.kind, ActionKind::Rotate { base_connection: Some(n), .. } if *n == node)
+                || matches!(&a.kind, ActionKind::Scale { base_connection: Some(n), .. } if *n == node)
+                || matches!(&a.kind, ActionKind::Lookup { columns, .. } if columns.iter().any(|c| c.node == node))
+        })
+        .map(|a| (a.node, a.name.clone()))
+        .collect()
+}
+
+/// Whether action kind `action` has its own main data-connection rewiring exposed in this
+/// palette at all (the "Connected parameter" combo) — every kind BACTIONTOOL.rewire supports
+/// (Stretch/Move/Array/PolarStretch/Rotate/Scale/Flip), never Lookup (its table has its own
+/// separate input columns, edited by the Lookup row editor instead) or an unmodelled `Other`.
+fn supports_rewire(action: &ActionKind) -> bool {
+    !matches!(action, ActionKind::Lookup { .. } | ActionKind::Other { .. })
+}
+
+/// Whether parameter kind `target` may drive action kind `action` through its own main data
+/// connection(s) — mirrors `cadcraft_doc::dynblock::edit::connection_compatible` exactly (also
+/// private to the doc crate; duplicated for the same reason as [`dependents_of_node`]), so the
+/// "Connected parameter" combo only ever lists candidates the engine's own `bactiontool.rewire`
+/// would actually accept.
+fn connection_compatible(action: &ActionKind, target: &ParameterKind) -> bool {
+    let is_point = matches!(target, ParameterKind::Point { .. } | ParameterKind::BasePoint { .. });
+    let is_points = matches!(
+        target,
+        ParameterKind::Linear { .. }
+            | ParameterKind::Rotation { .. }
+            | ParameterKind::Polar { .. }
+            | ParameterKind::Xy { .. }
+            | ParameterKind::Alignment { .. }
+    );
+    match action {
+        ActionKind::Flip => matches!(target, ParameterKind::Flip { .. }),
+        ActionKind::Rotate { .. } | ActionKind::Scale { .. } => is_points,
+        ActionKind::Stretch { .. } | ActionKind::Move { .. } | ActionKind::Array { .. } | ActionKind::PolarStretch { .. } => is_point || is_points,
+        _ => false,
+    }
+}
+
+/// The single parameter node `action`'s own main data connection(s) all name right now, when
+/// they all agree on one (the shape every action this build's own `author` module ever writes
+/// has) — `None` for no connection at all, or a mixed/multi-parameter shape this palette's combo
+/// doesn't attempt to show a single pre-selected target for (BACTIONTOOL.rewire would refuse a
+/// rewire on it too, "connections don't already all name one single parameter").
+fn current_connection_target(action: &Action) -> Option<i32> {
+    let first = action.connections.first()?.0;
+    action.connections.iter().all(|(n, _)| *n == first).then_some(first)
+}
+
+/// The "Remove parameter?" modal while [`CadApp::remove_param_confirm`] holds one open: lists
+/// every dependent action by name and node, then "Remove with dependents" (retries
+/// `bparameter.remove` with `cascade: true`) or "Cancel" (closes the dialog, changing nothing).
+pub fn remove_param_confirm_prompt(app: &mut CadApp, ctx: &egui::Context) {
+    let Some(confirm) = app.remove_param_confirm.clone() else { return };
+    let t = Tokens::get();
+    let mut choice: Option<bool> = None;
+    crate::modal::instant(ctx, egui::Id::unique("cc_remove_param_confirm")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.label(RichText::new(crate::tl!("Remove parameter?")).color(t.text).strong());
+        ui.add_space(4.0);
+        ui.label(crate::tf!(
+            "Parameter node {node} is still connected to {count} {noun}:",
+            node = confirm.node,
+            count = confirm.dependents.len(),
+            noun = if confirm.dependents.len() == 1 { crate::tl!("action") } else { crate::tl!("actions") }
+        ));
+        for (node, name) in &confirm.dependents {
+            ui.label(format!("• {name} (node {node})"));
+        }
+        ui.label(RichText::new(crate::tl!("Removing with dependents deletes the parameter and all of them together.")).color(t.text_dim));
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let size = vec2(160.0, 22.0);
+            if ui.add(egui::Button::new(RichText::new(crate::tl!("Remove with dependents")).color(t.text)).fill(t.accent).min_size(size)).clicked() {
+                choice = Some(true);
+            }
+            if ui.add(egui::Button::new(crate::tl!("Cancel")).min_size(vec2(84.0, 22.0))).clicked() {
+                choice = Some(false);
+            }
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            choice = Some(false);
+        }
+    });
+    if let Some(cascade) = choice {
+        app.remove_param_confirm = None;
+        if cascade && let Err(e) = app.run("bparameter.remove", json!({"node": confirm.node, "cascade": true})) {
+            app.set_status(e);
+        }
+        ctx.request_repaint();
+    }
+}
+
 pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let Some(be) = app.session.state().ok().and_then(|state| state.block_edit.as_ref()) else {
@@ -529,6 +649,17 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     } else {
         (Vec::new(), Vec::new())
     };
+    // Every saved parameter and action node in the reopened block, for the Remove buttons
+    // ([`run_bparameter_remove`]/[`run_bactiontool_remove`]) and the Actions tab's "Connected
+    // parameter" rewire combo ([`run_bactiontool_rewire`]) below — general graph editing, not
+    // append-only authoring, so (unlike `saved_value_sets`/`saved_pivots` above) every kind is
+    // listed, not only the ones with their own dedicated editor.
+    let (all_params, all_actions): (Vec<Parameter>, Vec<Action>) = if !has_pending && !has_action {
+        let block = if be.current { "*Model_Space" } else { &be.name };
+        app.session.state().ok().and_then(|s| dynamic_block(&s.doc, block)).map(|graph| (graph.parameters, graph.actions)).unwrap_or_default()
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     ui.add_space(6.0);
     ui.label(RichText::new(name.clone()).color(t.text).strong());
@@ -544,6 +675,9 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     let mut run_table_edit: Option<serde_json::Value> = None;
     let mut pivot_edit: Option<(i32, Option<i32>)> = None;
     let mut value_set_apply: Option<(i32, serde_json::Value)> = None;
+    let mut remove_param_clicked: Option<i32> = None;
+    let mut remove_action_clicked: Option<i32> = None;
+    let mut rewire_edit: Option<(i32, i32)> = None;
     match app.ui.authoring_tab {
         Tab::Parameters => {
             ui.label(RichText::new(crate::tl!("Place a parameter on the drawing")).color(t.text_dim));
@@ -569,6 +703,24 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
                             value_set_apply = Some((*node, fields));
                         }
                         ui.add_space(4.0);
+                    });
+                }
+            }
+            if !all_params.is_empty() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new(crate::tl!("Saved parameters (reopened block)")).color(t.text).strong());
+                for p in &all_params {
+                    ui.push_id(("remove-param", p.node), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::tf!("{element} (node {node})", element = p.element, node = p.node));
+                            // Named by its own node id, the same "every row names itself"
+                            // discipline `lookup_table_editor`'s own "Remove row N" already
+                            // follows, so a query for one specific Remove button is unambiguous.
+                            if ui.button(crate::tf!("Remove node {node}", node = p.node)).clicked() {
+                                remove_param_clicked = Some(p.node);
+                            }
+                        });
                     });
                 }
             }
@@ -624,17 +776,62 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
                             .and_then(|n| graph_params.iter().find(|(pn, _)| *pn == n))
                             .map(|(pn, element)| format!("{element} (node {pn})"))
                             .unwrap_or_else(|| crate::tl!("Fixed").to_string());
-                        egui::ComboBox::from_id_salt(("pivot-connection", *node)).selected_text(current_text).show_ui(ui, |ui| {
-                            if ui.selectable_label(connection.is_none(), crate::tl!("Fixed")).clicked() && connection.is_some() {
-                                pivot_edit = Some((*node, None));
-                            }
-                            for (pnode, element) in &graph_params {
-                                let label = format!("{element} (node {pnode})");
-                                if ui.selectable_label(*connection == Some(*pnode), label).clicked() && *connection != Some(*pnode) {
-                                    pivot_edit = Some((*node, Some(*pnode)));
+                        egui::ComboBox::from_id_salt(("pivot-connection", *node))
+                            .selected_text(current_text)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(connection.is_none(), crate::tl!("Fixed")).clicked() && connection.is_some() {
+                                    pivot_edit = Some((*node, None));
                                 }
+                                for (pnode, element) in &graph_params {
+                                    let label = format!("{element} (node {pnode})");
+                                    if ui.selectable_label(*connection == Some(*pnode), label).clicked() && *connection != Some(*pnode) {
+                                        pivot_edit = Some((*node, Some(*pnode)));
+                                    }
+                                }
+                            })
+                            .response
+                            .accessible_name(crate::tl!("Base point connection"));
+                    });
+                }
+            }
+            if !all_actions.is_empty() {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new(crate::tl!("Saved actions (reopened block)")).color(t.text).strong());
+                for a in &all_actions {
+                    ui.push_id(("saved-action", a.node), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(crate::tf!("{name} (node {node})", name = a.name, node = a.node));
+                            if ui.button(crate::tf!("Remove node {node}", node = a.node)).clicked() {
+                                remove_action_clicked = Some(a.node);
                             }
                         });
+                        if supports_rewire(&a.kind) {
+                            let current = current_connection_target(a);
+                            let candidates: Vec<&Parameter> = all_params.iter().filter(|p| connection_compatible(&a.kind, &p.kind)).collect();
+                            if !candidates.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.label(crate::tl!("Connected parameter:"));
+                                    let current_text = current
+                                        .and_then(|n| candidates.iter().find(|p| p.node == n))
+                                        .map(|p| format!("{} (node {})", p.element, p.node))
+                                        .unwrap_or_else(|| crate::tl!("(none)").to_string());
+                                    egui::ComboBox::from_id_salt(("connected-parameter", a.node))
+                                        .selected_text(current_text)
+                                        .show_ui(ui, |ui| {
+                                            for p in &candidates {
+                                                let label = format!("{} (node {})", p.element, p.node);
+                                                if ui.selectable_label(current == Some(p.node), label).clicked() && current != Some(p.node) {
+                                                    rewire_edit = Some((a.node, p.node));
+                                                }
+                                            }
+                                        })
+                                        .response
+                                        .accessible_name(crate::tl!("Connected parameter"));
+                                });
+                            }
+                        }
+                        ui.add_space(4.0);
                     });
                 }
             }
@@ -646,6 +843,26 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     }
     if let Some((node, connection)) = pivot_edit
         && let Err(e) = app.run("bactiontool", json!({"node": node, "baseConnection": connection}))
+    {
+        app.set_status(e);
+    }
+    if let Some(node) = remove_param_clicked {
+        let dependents = dependents_of_node(&all_actions, node);
+        if dependents.is_empty() {
+            if let Err(e) = app.run("bparameter.remove", json!({"node": node})) {
+                app.set_status(e);
+            }
+        } else {
+            app.remove_param_confirm = Some(RemoveParamConfirm { node, dependents });
+        }
+    }
+    if let Some(node) = remove_action_clicked
+        && let Err(e) = app.run("bactiontool.remove", json!({"node": node}))
+    {
+        app.set_status(e);
+    }
+    if let Some((node, target)) = rewire_edit
+        && let Err(e) = app.run("bactiontool.rewire", json!({"node": node, "target": target}))
     {
         app.set_status(e);
     }
