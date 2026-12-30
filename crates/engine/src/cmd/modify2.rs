@@ -1379,6 +1379,7 @@ pub(crate) fn flatten_kind(k: &mut EntityKind) {
         EntityKind::Cone3d(_) => {}
         EntityKind::Torus3d(_) => {}
         EntityKind::Pyramid3d(_) => {}
+        EntityKind::Mesh3d(m) => m.vertices.iter_mut().for_each(z),
     }
 }
 

@@ -61,8 +61,8 @@
 //!   input (many subtrahends can split exponentially); past the cap the command refuses cleanly
 //!   rather than allocating unbounded memory.
 
-use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Pyramid3d, Sphere3d, Torus3d, Wedge3d};
-use cadcraft_geom::Vec3;
+use cadcraft_doc::{Box3d, BoxUnion, Cone3d, Cylinder3d, EntityKind, Handle, Mesh3d, Pyramid3d, Sphere3d, Torus3d, Wedge3d};
+use cadcraft_geom::{Vec3, mesh_intersect, mesh_subtract, mesh_union, tessellate_box, tessellate_cylinder};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad};
@@ -632,4 +632,125 @@ pub(crate) fn run_box_subtract(s: &mut Session, from: &[Handle], remove: &[Handl
     Ok(
         json!({ "handle": handle.hex(), "boundsCorner": [bounds.corner.x, bounds.corner.y, bounds.corner.z], "boundsSize": [bounds.size.x, bounds.size.y, bounds.size.z], "volume": volume }),
     )
+}
+
+// ---------------- MESH BOOLEAN (cylinder/box/mesh path; dispatched from `cmd::inquiry::regions`) ----------------
+//
+// A new, additive dispatch path: `union`/`intersect`/`subtract` route here instead of the
+// box-only AABB path above whenever at least one selected operand is a `Cylinder3d`/`Mesh3d`
+// (see `any_mesh_op`'s own doc comment for the exact trigger and why it can never fire for a
+// selection the box-only path already handles). This tessellates every operand into a
+// `cadcraft_geom::TriMesh` (box: exact; cylinder: an approximate N-gon, see
+// `cadcraft_geom::tessellate_cylinder`'s own doc comment) and runs the in-house BSP-tree mesh
+// boolean (`cadcraft_geom::mesh_boolean`, Naylor/Thibault/Doran 1990), producing a single
+// `EntityKind::Mesh3d` result. See `docs/phase3-boolean-ops-research.md` for the research this
+// implements and its disclosed scope/limitations (approximate volumes, no exact curved BREP).
+
+/// Most operands a single mesh boolean call will tessellate/combine at once — a hostile/huge
+/// selection refuses cleanly (named error) rather than doing unbounded BSP work.
+const MAX_MESH_OPERANDS: usize = 64;
+
+/// This entity's boundary as a triangle mesh, or `None` when its kind has no mesh tessellation
+/// in this slice (sphere/cone/torus/pyramid/wedge/region/etc. — disclosed out of scope here,
+/// same as the box-only path's own `boxes_of` returning `None` for non-box kinds). `BoxUnion`
+/// tessellates as the union of its own member boxes' meshes (through the same BSP path), so a
+/// `BoxUnion` operand composes correctly rather than only using its first box.
+fn mesh_of(k: &EntityKind) -> Option<Mesh3d> {
+    match k {
+        EntityKind::Box3d(b) => Some(tessellate_box(b.corner, b.size)),
+        EntityKind::Cylinder3d(c) => Some(tessellate_cylinder(c.base_center, c.radius, c.height, cadcraft_geom::CYLINDER_SEGMENTS)),
+        EntityKind::Mesh3d(m) => Some(m.clone()),
+        EntityKind::BoxUnion(u) => {
+            let mut it = u.boxes.iter().map(|b| tessellate_box(b.corner, b.size));
+            let first = it.next()?;
+            it.try_fold(first, |acc, next| mesh_union(&acc, &next))
+        }
+        _ => None,
+    }
+}
+
+/// True when `hs` contains at least one `Cylinder3d` or `Mesh3d` — the signal that distinguishes
+/// this mesh path from the box-only AABB path above. A selection of only `Box3d`/`BoxUnion`
+/// never satisfies this (so the exact box-only path stays completely untouched, byte-for-byte,
+/// for every selection it already handled); a selection mixing a `Box3d` with a `Cylinder3d` or
+/// containing a `Mesh3d` does, routing here instead.
+pub(crate) fn any_mesh_op(s: &Session, hs: &[Handle]) -> bool {
+    let Ok(d) = s.doc() else { return false };
+    hs.iter().any(|h| d.entity(*h).is_some_and(|e| matches!(e.kind, EntityKind::Cylinder3d(_) | EntityKind::Mesh3d(_))))
+}
+
+fn mesh_err(cmd: &str) -> EngineError {
+    bad(cmd, "the boolean result could not be computed reliably from this input (unsupported operand, or a degenerate/adversarial mesh)")
+}
+
+/// Every handle's mesh, erroring (named, not a panic) on an unsupported kind or an oversized
+/// selection.
+fn meshes_of(cmd: &str, s: &Session, hs: &[Handle]) -> Result<Vec<Mesh3d>> {
+    if hs.len() > MAX_MESH_OPERANDS {
+        return Err(bad(cmd, format!("too many objects for a mesh boolean ({} > {MAX_MESH_OPERANDS})", hs.len())));
+    }
+    let d = s.doc()?;
+    hs.iter()
+        .map(|h| {
+            let e = d.entity(*h).ok_or_else(|| bad(cmd, format!("no such object `{}`", h.hex())))?;
+            mesh_of(&e.kind).ok_or_else(|| {
+                bad(cmd, "every object must be a Box3d, BoxUnion, Cylinder3d or Mesh3d for this mesh boolean (sphere/cone/torus/pyramid/wedge are out of this slice's scope)")
+            })
+        })
+        .collect()
+}
+
+fn mesh_result(s: &mut Session, erase: &[Handle], mesh: Mesh3d) -> Result<Value> {
+    if !mesh.is_valid() {
+        return Err(EngineError::Other("the mesh boolean produced an invalid result".into()));
+    }
+    let bounds = mesh.bounds();
+    let volume = mesh.volume();
+    let dm = s.doc_mut()?;
+    for h in erase {
+        dm.remove_entity(*h);
+    }
+    let handle = s.add_entity(EntityKind::Mesh3d(mesh))?;
+    let (corner, size) = match bounds {
+        Some((lo, hi)) => (json!([lo.x, lo.y, lo.z]), json!([hi.x - lo.x, hi.y - lo.y, hi.z - lo.z])),
+        None => (Value::Null, Value::Null),
+    };
+    Ok(json!({ "handle": handle.hex(), "boundsCorner": corner, "boundsSize": size, "volume": volume }))
+}
+
+pub(crate) fn run_mesh_union(s: &mut Session, hs: &[Handle]) -> Result<Value> {
+    if hs.len() < 2 {
+        return Err(bad("union", "`union` needs at least 2 objects"));
+    }
+    let meshes = meshes_of("union", s, hs)?;
+    let mut it = meshes.into_iter();
+    // `hs.len() >= 2` guarantees at least 2 entries.
+    let Some(first) = it.next() else { return Err(bad("union", "`union` needs at least 2 objects")) };
+    let merged = it.try_fold(first, |acc, next| mesh_union(&acc, &next)).ok_or_else(|| mesh_err("union"))?;
+    mesh_result(s, hs, merged)
+}
+
+pub(crate) fn run_mesh_intersect(s: &mut Session, hs: &[Handle]) -> Result<Value> {
+    if hs.len() < 2 {
+        return Err(bad("intersect", "`intersect` needs at least 2 objects"));
+    }
+    let meshes = meshes_of("intersect", s, hs)?;
+    let mut it = meshes.into_iter();
+    let Some(first) = it.next() else { return Err(bad("intersect", "`intersect` needs at least 2 objects")) };
+    let merged = it.try_fold(first, |acc, next| mesh_intersect(&acc, &next)).ok_or_else(|| mesh_err("intersect"))?;
+    mesh_result(s, hs, merged)
+}
+
+pub(crate) fn run_mesh_subtract(s: &mut Session, from: &[Handle], remove: &[Handle]) -> Result<Value> {
+    if from.is_empty() {
+        return Err(bad("subtract", "`subtract` needs at least one object to subtract from"));
+    }
+    let all: Vec<Handle> = from.iter().chain(remove).copied().collect();
+    let minuends = meshes_of("subtract", s, from)?;
+    let subtrahends = meshes_of("subtract", s, remove)?;
+    let mut it = minuends.into_iter();
+    let Some(first) = it.next() else { return Err(bad("subtract", "`subtract` needs at least one object to subtract from")) };
+    let base = it.try_fold(first, |acc, next| mesh_union(&acc, &next)).ok_or_else(|| mesh_err("subtract"))?;
+    let result = subtrahends.into_iter().try_fold(base, |acc, next| mesh_subtract(&acc, &next)).ok_or_else(|| mesh_err("subtract"))?;
+    mesh_result(s, &all, result)
 }

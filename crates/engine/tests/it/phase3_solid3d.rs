@@ -1803,3 +1803,150 @@ fn pyramid_under_a_tilted_ucs_is_cleanly_refused() {
     assert!(err.to_string().contains("pyramid"), "{err}");
     assert!(pyramid3d(&s).is_none());
 }
+
+// ---------------- MESH3D / cylinder-box BSP boolean ----------------
+
+fn mesh3d(s: &Session) -> Option<(String, cadcraft_engine::geom::TriMesh)> {
+    s.doc().unwrap().model.iter().find_map(|e| match &e.kind {
+        EntityKind::Mesh3d(m) => Some((e.handle.hex(), m.clone())),
+        _ => None,
+    })
+}
+
+const MESH_VOL_TOL: f64 = 0.02;
+fn approx(actual: f64, expected: f64, tol: f64) -> bool {
+    expected.abs() < 1e-9 || ((actual - expected).abs() / expected.abs()) < tol
+}
+
+#[test]
+fn union_cylinder_fully_inside_box_produces_a_mesh3d_near_box_volume() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hc = s.execute("cylinder", &json!({ "base": [0, 0, -0.3], "radius": 0.3, "height": 0.6 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [hb, hc] })).unwrap();
+    let (h, m) = mesh3d(&s).expect("a Mesh3d result");
+    assert_eq!(r["handle"], h);
+    assert!(m.is_valid());
+    assert!(approx(m.volume(), 8.0, MESH_VOL_TOL), "union volume {} should be near the box's 8.0", m.volume());
+    // The two sources must be gone, exactly one Mesh3d remains.
+    assert!(box3d(&s).is_none());
+    assert!(cylinder3d(&s).is_none());
+}
+
+#[test]
+fn union_cylinder_and_box_disjoint_sums_volumes() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hc = s.execute("cylinder", &json!({ "base": [10, 10, 0], "radius": 0.5, "height": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [hb, hc] })).unwrap();
+    let expected = 1.0 + std::f64::consts::PI * 0.25;
+    assert!(approx(r["volume"].as_f64().unwrap(), expected, MESH_VOL_TOL));
+}
+
+#[test]
+fn subtract_cylinder_from_box_reduces_volume_and_erases_sources() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hc = s.execute("cylinder", &json!({ "base": [0, 0, -1], "radius": 0.3, "height": 2.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("subtract", &json!({ "from": [hb], "remove": [hc] })).unwrap();
+    let expected = 8.0 - std::f64::consts::PI * 0.3 * 0.3 * 2.0;
+    assert!(approx(r["volume"].as_f64().unwrap(), expected, MESH_VOL_TOL), "{r}");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d result");
+    assert!(m.is_valid());
+    assert!(box3d(&s).is_none());
+    assert!(cylinder3d(&s).is_none());
+}
+
+#[test]
+fn intersect_cylinder_fully_inside_box_equals_cylinder_volume() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hc = s.execute("cylinder", &json!({ "base": [0, 0, -0.3], "radius": 0.3, "height": 0.6 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("intersect", &json!({ "handles": [hb, hc] })).unwrap();
+    let expected = std::f64::consts::PI * 0.3 * 0.3 * 0.6;
+    assert!(approx(r["volume"].as_f64().unwrap(), expected, MESH_VOL_TOL), "{r}");
+}
+
+#[test]
+fn cylinder_cylinder_union_also_routes_to_the_mesh_path() {
+    let mut s = Session::new();
+    let h1 = s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 1.0, "height": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let h2 = s.execute("cylinder", &json!({ "base": [10, 10, 0], "radius": 1.0, "height": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [h1, h2] })).unwrap();
+    let expected = 2.0 * std::f64::consts::PI;
+    assert!(approx(r["volume"].as_f64().unwrap(), expected, MESH_VOL_TOL), "{r}");
+    assert!(mesh3d(&s).is_some());
+}
+
+#[test]
+fn mesh_boolean_disclosed_scope_rejects_sphere_and_torus_operands() {
+    // Out of this slice's scope (disclosed): sphere/cone/torus/pyramid/wedge have no
+    // tessellation wired into the mesh boolean dispatch yet.
+    let mut s = Session::new();
+    let hc = s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 1.0, "height": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hs = s.execute("sphere", &json!({ "center": [5, 5, 5], "radius": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let err = s.execute("union", &json!({ "handles": [hc, hs] })).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("mesh") || err.to_string().contains("Box3d"), "{err}");
+    // Nothing should have been deleted by a refused attempt.
+    assert!(cylinder3d(&s).is_some());
+    assert!(sphere3d(&s).is_some());
+}
+
+#[test]
+fn box_only_union_path_is_completely_unaffected_by_the_mesh_dispatch() {
+    // Regression guard: a pure Box3d/BoxUnion selection must still produce the exact,
+    // untouched BoxUnion result, never a Mesh3d, even with the new mesh-aware dispatch wired
+    // in ahead of it.
+    let mut s = Session::new();
+    let h1 = s.execute("box", &json!({ "corner": [0, 0, 0], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let h2 = s.execute("box", &json!({ "corner": [1, 1, 1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let r = s.execute("union", &json!({ "handles": [h1, h2] })).unwrap();
+    let (_, u) = box_union(&s).expect("still a BoxUnion, not a Mesh3d");
+    assert!(mesh3d(&s).is_none());
+    assert!((r["volume"].as_f64().unwrap() - u.volume()).abs() < 1e-9);
+}
+
+#[test]
+fn mesh_result_dxf_round_trips_through_save_and_reopen() {
+    let mut s = Session::new();
+    let hb = s.execute("box", &json!({ "corner": [-1, -1, -1], "size": [2, 2, 2] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hc = s.execute("cylinder", &json!({ "base": [0, 0, -0.3], "radius": 0.3, "height": 0.6 })).unwrap()["handle"].as_str().unwrap().to_string();
+    s.execute("union", &json!({ "handles": [hb, hc] })).unwrap();
+    let (_, before) = mesh3d(&s).expect("a Mesh3d result");
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after: cadcraft_engine::geom::TriMesh = reopened
+        .model
+        .iter()
+        .find_map(|e| match &e.kind {
+            EntityKind::Mesh3d(m) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("a Mesh3d entity after DXF reopen");
+    assert!(after.is_valid());
+    assert!((after.volume() - before.volume()).abs() < 1e-6, "volume should round-trip exactly (same triangle data)");
+    assert_eq!(after.triangles.len(), before.triangles.len());
+}
+
+#[test]
+fn mesh_boolean_ops_never_panic_through_the_crash_guard_under_hostile_params() {
+    let mut s = Session::new();
+    let hc = s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 1.0, "height": 1.0 })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hb = s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap()["handle"].as_str().unwrap().to_string();
+    let hostile = [
+        json!(null),
+        json!([1, 2, 3]),
+        json!("union"),
+        json!({ "handles": "not an array" }),
+        json!({ "handles": [1, 2, 3, "zz", null, {}] }),
+        json!({ "handles": [hc.clone()] }),
+        json!({ "handles": [hc.clone(), hb.clone(), "DEADBEEF"] }),
+        json!({ "from": [hc.clone()], "remove": [hb.clone()] }),
+        json!({ "from": [], "remove": [] }),
+    ];
+    for p in hostile {
+        let _ = s.execute("union", &p);
+        let _ = s.execute("intersect", &p);
+        let _ = s.execute("subtract", &p);
+    }
+}

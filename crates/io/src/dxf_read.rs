@@ -495,12 +495,19 @@ fn entity_with_table_budget(kind: &str, tags: &[Tag], table_cells_left: &mut usi
         "MLINE" => EntityKind::MLine(crate::dxf_mline::read_entity(tags)),
         "3DFACE" => {
             let fallback = Face3d { corners: [t.p(10), t.p(11), t.p(12), t.p(13)], hidden_edges: t.i(70).unwrap_or(0) as u8 };
-            // Tried in turn: a Wedge3d's rectangular base, then a Box3d/BoxUnion (or dropped as
-            // a non-first union/wedge part), then an ordinary foreign face (same cascading-
-            // fallback shape the CIRCLE arm above uses for Cylinder3d/Sphere3d).
-            match crate::dxf_wedge3d::from_face(tags) {
-                Some(k) => k,
-                None => crate::dxf_box3d::from_face(tags, fallback)?,
+            // Tried in turn: a Mesh3d triangle (or dropped as a non-first mesh part), a
+            // Wedge3d's rectangular base, then a Box3d/BoxUnion (or dropped as a non-first
+            // union/wedge part), then an ordinary foreign face (same cascading-fallback shape
+            // the CIRCLE arm above uses for Cylinder3d/Sphere3d).
+            if let Some(k) = crate::dxf_mesh3d::from_face(tags) {
+                k
+            } else if crate::dxf_mesh3d::is_mesh_part(tags) {
+                return None;
+            } else {
+                match crate::dxf_wedge3d::from_face(tags) {
+                    Some(k) => k,
+                    None => crate::dxf_box3d::from_face(tags, fallback)?,
+                }
             }
         }
         // MPOLYGON shares HATCH's boundary-path encoding (the DXF Reference documents both
