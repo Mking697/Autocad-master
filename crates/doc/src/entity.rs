@@ -2,7 +2,8 @@
 
 use cadcraft_color::Color;
 use cadcraft_geom::{
-    Arc as GArc, Bounds2, Circle as GCircle, Ellipse as GEllipse, Line as GLine, Mat3, PolyVertex, Polyline, Segment, Spline as GSpline, Vec2, Vec3,
+    Arc as GArc, Bounds2, Circle as GCircle, Ellipse as GEllipse, Line as GLine, Mat3, PolyVertex, Polyline, Segment, Spline as GSpline, TriMesh,
+    Vec2, Vec3,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1614,6 +1615,17 @@ impl Pyramid3d {
     }
 }
 
+/// Phase 3's first general-purpose 3D boundary representation: an indexed triangle mesh (see
+/// `cadcraft_geom::TriMesh`'s own doc comment for the vertex/triangle shape and its
+/// `is_valid`/`bounds`/`volume` helpers, reused here rather than duplicated). Unlike every other
+/// Phase 3 solid above, a `Mesh3d` is **not** restricted to an axis-aligned/upright footprint —
+/// it is the result kind the cylinder/box BSP-tree boolean (`docs/phase3-boolean-ops-research.md`)
+/// produces, and could equally hold a hand-authored or imported mesh in future. Like every other
+/// Phase 3 solid, this is deliberately **not** a real `3DSOLID`/ACIS BREP (see [`Box3d`]'s own
+/// doc comment for why); DXF/DWG round-trip follows the same disclosed-simplification
+/// convention via a bounded 3DFACE-per-triangle write (see `cadcraft_io::dxf_mesh3d`).
+pub type Mesh3d = TriMesh;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum EntityKind {
@@ -1663,6 +1675,10 @@ pub enum EntityKind {
     /// Phase 3's seventh solid primitive: an upright regular-polygon pyramid/frustum (see
     /// [`Pyramid3d`]).
     Pyramid3d(Pyramid3d),
+    /// A general-purpose indexed triangle mesh — the boundary representation the cylinder/box
+    /// BSP-tree boolean produces (see [`Mesh3d`]'s own doc comment), and the only Phase 3 solid
+    /// kind not restricted to an axis-aligned/upright footprint.
+    Mesh3d(Mesh3d),
     Unknown(Unknown),
 }
 
@@ -1737,6 +1753,7 @@ impl EntityKind {
                     "3D Pyramid"
                 }
             }
+            EntityKind::Mesh3d(_) => "3D Mesh",
             EntityKind::Unknown(_) => "Proxy",
         }
     }
@@ -1791,6 +1808,9 @@ impl EntityKind {
             // own N-sided base polygon (not a circle), so written/read via dxf_pyramid3d as a
             // closed LWPOLYLINE tracing the exact base polygon + CADCRAFT xdata.
             EntityKind::Pyramid3d(_) => "3DSOLID",
+            // Same simplification: bounded 3DFACE-per-triangle + CADCRAFT xdata carrying the
+            // exact mesh (`cadcraft_io::dxf_mesh3d`), never fabricated ACIS data.
+            EntityKind::Mesh3d(_) => "3DSOLID",
             EntityKind::Unknown(u) => u.dxf_type.as_str(),
         }
     }
@@ -1911,6 +1931,30 @@ impl EntityKind {
             // Box3d/Wedge3d/Cone3d/Torus3d above): the exact N-sided base polygon outline, using
             // the larger of base/top vertex radius so a widening frustum's true extent shows.
             EntityKind::Pyramid3d(py) => vec![Prim::Fill(py.footprint_polygon())],
+            // Top-down wireframe outline (same disclosed 2D-only scope every other Phase 3
+            // solid already uses): every triangle edge projected to WCS-XY, capped at
+            // MAX_MESH_PRIM_TRIANGLES so a hostile/huge mesh never drives unbounded per-frame
+            // rendering work. Edges are not deduplicated between adjacent triangles (a disclosed
+            // "slightly denser wireframe than strictly necessary" tradeoff, not a correctness
+            // issue — every real edge is still drawn).
+            EntityKind::Mesh3d(m) => {
+                const MAX_MESH_PRIM_TRIANGLES: usize = 20_000;
+                m.triangles
+                    .iter()
+                    .take(MAX_MESH_PRIM_TRIANGLES)
+                    .filter_map(|t| {
+                        let (a, b, c) = (*m.vertices.get(t[0] as usize)?, *m.vertices.get(t[1] as usize)?, *m.vertices.get(t[2] as usize)?);
+                        (a.is_finite() && b.is_finite() && c.is_finite()).then_some([a.xy(), b.xy(), c.xy()])
+                    })
+                    .flat_map(|[a, b, c]| {
+                        [
+                            Prim::Seg(Segment::Line(GLine::new(a, b))),
+                            Prim::Seg(Segment::Line(GLine::new(b, c))),
+                            Prim::Seg(Segment::Line(GLine::new(c, a))),
+                        ]
+                    })
+                    .collect()
+            }
             EntityKind::Unknown(_) => Vec::new(),
         }
     }
@@ -2191,6 +2235,11 @@ impl EntityKind {
                 py.base_radius *= s;
                 py.top_radius *= s;
             }
+            // Arbitrary mesh, not axis-aligned to begin with: every vertex's XY is transformed
+            // in place (Z untouched, matching Mat3's own 2D-affine-only scope every other arm
+            // here uses) — no AABB re-fit needed since Mesh3d carries no axis-aligned invariant
+            // to preserve.
+            EntityKind::Mesh3d(mesh) => mesh.vertices.iter_mut().for_each(t3),
             EntityKind::Unknown(_) => {}
         }
     }
@@ -2316,6 +2365,16 @@ impl EntityKind {
             // synthetic cardinal-points shape" convention — a pyramid's natural grip points are
             // its real base corners.
             EntityKind::Pyramid3d(py) => py.footprint_polygon(),
+            // Move-only (same disclosed scope as Box3d/Wedge3d): the mesh's own XY bounding-box
+            // corners rather than every vertex, avoiding an unbounded grip count for a
+            // hostile/huge mesh.
+            EntityKind::Mesh3d(mesh) => match mesh.bounds() {
+                Some((lo, hi)) => {
+                    let (c, m) = (lo.xy(), hi.xy());
+                    vec![c, Vec2::new(m.x, c.y), m, Vec2::new(c.x, m.y)]
+                }
+                None => Vec::new(),
+            },
             EntityKind::Unknown(_) => Vec::new(),
         }
     }

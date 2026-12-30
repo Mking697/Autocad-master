@@ -245,6 +245,9 @@ mod dxf_box3d;
 mod dxf_cone3d;
 /// Cylinder3d solids, written as a base-circle CIRCLE + CADCRAFT xdata.
 mod dxf_cylinder3d;
+/// Mesh3d solids (the CSG boolean's own result kind), written as 3DFACE-per-triangle +
+/// chunked-JSON CADCRAFT xdata carrying the exact mesh.
+mod dxf_mesh3d;
 /// Pyramid3d solids, written as a closed base-polygon LWPOLYLINE + CADCRAFT xdata (the real N-
 /// sided footprint, unlike the circular primitives above).
 mod dxf_pyramid3d;

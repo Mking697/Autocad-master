@@ -192,8 +192,13 @@ fn fold(s: &mut Session, hs: &[Handle], op: Op) -> Result<Value> {
 fn run_union(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
     // Real AutoCAD's UNION works on regions and 3D solids alike by looking at the selection; a
-    // selection containing a Box3d/BoxUnion (CADCraft's only solid kinds so far) dispatches to
-    // the AABB-based solid path instead of this file's region-only merge.
+    // selection containing a Cylinder3d/Mesh3d dispatches to the new BSP-tree mesh path first
+    // (so a mixed Cylinder3d+Box3d selection goes there, not the box-only path below); failing
+    // that, a selection containing a Box3d/BoxUnion (and no cylinder/mesh) dispatches to the
+    // untouched, exact AABB-based solid path.
+    if super::super::solid3d::any_mesh_op(s, &hs) {
+        return super::super::solid3d::run_mesh_union(s, &hs);
+    }
     if super::super::solid3d::any_box(s, &hs) {
         return super::super::solid3d::run_box_union(s, &hs);
     }
@@ -202,8 +207,10 @@ fn run_union(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn run_intersect(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
-    // Same box-aware dispatch as UNION: a selection containing a Box3d/BoxUnion goes through the
-    // AABB-based solid path instead of this file's region-only merge.
+    // Same mesh-aware-then-box-aware dispatch as UNION.
+    if super::super::solid3d::any_mesh_op(s, &hs) {
+        return super::super::solid3d::run_mesh_intersect(s, &hs);
+    }
     if super::super::solid3d::any_box(s, &hs) {
         return super::super::solid3d::run_box_intersect(s, &hs);
     }
@@ -216,9 +223,12 @@ fn handles(p: &Value, key: &str) -> Result<Vec<Handle>> {
 }
 
 fn subtract(s: &mut Session, from: &[Handle], remove: &[Handle]) -> Result<Value> {
-    // Same box-aware dispatch as UNION/INTERSECT: a selection containing a Box3d/BoxUnion goes
-    // through the AABB-based box-difference path instead of this function's region-only merge.
-    if super::super::solid3d::any_box(s, &from.iter().chain(remove).copied().collect::<Vec<_>>()) {
+    // Same mesh-aware-then-box-aware dispatch as UNION/INTERSECT.
+    let all: Vec<Handle> = from.iter().chain(remove).copied().collect();
+    if super::super::solid3d::any_mesh_op(s, &all) {
+        return super::super::solid3d::run_mesh_subtract(s, from, remove);
+    }
+    if super::super::solid3d::any_box(s, &all) {
         return super::super::solid3d::run_box_subtract(s, from, remove);
     }
     let (a, b) = (regions(s, from)?, regions(s, remove)?);
