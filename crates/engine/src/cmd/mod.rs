@@ -35,6 +35,7 @@ mod pline_opts;
 pub mod plotters;
 mod props;
 mod revolve;
+mod sweep;
 pub use draw2::breakline::BreaklineOptions;
 pub use props::MatchProps;
 pub(crate) use props::{current_color_value, set_current_color_value};
@@ -194,6 +195,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(solid3d::specs());
         v.extend(extrude::specs());
         v.extend(revolve::specs());
+        v.extend(sweep::specs());
         v.extend(blocks::specs());
         v.extend(modify::specs());
         v.extend(draworder::specs());
