@@ -121,6 +121,13 @@ struct FormState {
     /// unset and blank before `FloorSpec` even had the field (see RoomLabels.floor's own history).
     floor_skin: SkinField,
     doors: Vec<DoorRow>,
+    /// One per [`WALLS`] slot: this side of the room is a partition shared with the neighbouring
+    /// room, which already owns a panel there — so this room gets no wall/corner panel for it
+    /// (mirrors the engine's own `EdgeOverride.shared`, see `crates/engine/src/boq/types.rs`).
+    /// A room next to others on 1-3 sides (not a standalone 4-wall box) needs this, or its own
+    /// wall count silently comes out too high — e.g. a middle room in a row of cold rooms really
+    /// has only 3 walls of its own, the 4th being whichever neighbour's wall it's built against.
+    shared_walls: [bool; 4],
     /// Rooms sharing a non-empty group combine into one printed BOQ block (one title, one
     /// totals row) instead of each getting its own — see `build_job`'s doc comment. Blank means
     /// "its own block", the default for every room until the user opts in.
@@ -147,6 +154,7 @@ impl Default for FormState {
             ceil_skin: SkinField::default(),
             floor_skin: SkinField::default(),
             doors: Vec::new(),
+            shared_walls: [false; 4],
             boq_group: String::new(),
         }
     }
@@ -245,6 +253,19 @@ fn build_room(st: &FormState) -> Result<Value, String> {
             d.wall.to_string(),
             json!({"door": {"label": label, "clearW": clear_w, "clearH": clear_h, "moduleW": module_w, "skin": door_skin, "standalone": d.standalone}}),
         );
+    }
+    for (wi, shared) in st.shared_walls.iter().enumerate() {
+        if !*shared {
+            continue;
+        }
+        match edges.get_mut(&wi.to_string()) {
+            Some(Value::Object(obj)) => {
+                obj.insert("shared".to_string(), json!(true));
+            }
+            _ => {
+                edges.insert(wi.to_string(), json!({"shared": true}));
+            }
+        }
     }
 
     let name = if st.name.trim().is_empty() { "Room".to_string() } else { st.name.trim().to_string() };
@@ -547,6 +568,17 @@ fn room_form(ui: &mut egui::Ui, app: &CadApp, st: &mut FormState, msg: &mut Opti
     if ui.button("+ Add door").clicked() {
         st.doors.push(DoorRow::default());
     }
+    ui.separator();
+    ui.label(RichText::new("Shared walls").strong()).on_hover_text(
+        "Tick the sides this room shares with a neighbouring room — that side already has a panel \
+         (the neighbour's own), so it gets no wall/corner panel here. Leave every side unticked \
+         for a standalone room with all 4 of its own walls.",
+    );
+    ui.horizontal_wrapped(|ui| {
+        for (wi, name) in WALLS.iter().enumerate() {
+            ui.checkbox(&mut st.shared_walls[wi], *name);
+        }
+    });
 }
 
 /// Show the Quick Room BOQ dialog. Returns `None` always, same reasoning as `boq`/`boqpuf`:
@@ -734,6 +766,40 @@ mod tests {
         let mut st = valid_form();
         st.w = 0.0;
         assert!(build_room(&st).is_err());
+    }
+
+    /// A room next to others on 3 of its 4 sides (e.g. a middle room in a row of cold rooms)
+    /// must come out with only 3 of its own wall panels, matching a real production drawing --
+    /// not 4, which is what every room got before this field existed.
+    #[test]
+    fn a_shared_wall_drops_that_sides_panels_from_the_room_count() {
+        let mut h = harness();
+        let standalone = valid_form();
+        let mut three_walled = valid_form();
+        three_walled.shared_walls[3] = true; // West wall shared with the neighbour
+
+        let standalone_room = build_room(&standalone).unwrap();
+        let three_walled_room = build_room(&three_walled).unwrap();
+
+        let edges = three_walled_room["outline"]["edges"].as_object().unwrap();
+        assert_eq!(edges["3"]["shared"], json!(true));
+
+        let mut total_wall_qty = |room: &Value| -> i64 {
+            let r = h.app.run("boqpuf", json!({"room": room})).unwrap();
+            r["blocks"][0]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row.get("category").map(|c| c == &json!("wall")).unwrap_or(true))
+                .filter_map(|row| row.get("panelQty").and_then(Value::as_i64))
+                .sum()
+        };
+        let standalone_qty = total_wall_qty(&standalone_room);
+        let three_walled_qty = total_wall_qty(&three_walled_room);
+        assert!(
+            three_walled_qty < standalone_qty,
+            "sharing a wall should print fewer total wall/corner panels: standalone={standalone_qty} three_walled={three_walled_qty}"
+        );
     }
 
     #[test]
