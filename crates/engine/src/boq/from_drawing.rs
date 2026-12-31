@@ -13,7 +13,14 @@
 //!   drawing — the same mechanism real drafters already use to tag equipment, not a new drawing
 //!   feature. One ATTRIB per field, tag names case-insensitive: `NAME`, `H`, `WALLTH`, `CEILTH`,
 //!   `MODULE`, `CORNERLEG`, `MINPANELWIDTH`, `MAXSPLITPIECES`; `BALANCEPIECES`,
-//!   `LCUT` (`"true"`/`"false"`), `BOQGROUP`, `FLOORTH`, `FLOORDESC` are optional.
+//!   `LCUT` (`"true"`/`"false"`), `BOQGROUP`, `FLOORTH`, `FLOORDESC`, `SHAREDSIDES` are optional.
+//!   `SHAREDSIDES` marks a wall this room doesn't own (an adjoining room already counted its
+//!   panels) without redrawing anything: a comma/space-separated list of `N`/`S`/`E`/`W`
+//!   (case-insensitive) — each edge is classified by which cardinal direction its own outward
+//!   normal (from the boundary's own centroid to the edge's midpoint) points closest to, so this
+//!   works for the common axis-aligned room without needing to know `boundary`'s own vertex
+//!   order; an edge whose own side isn't listed stays normally owned. A letter that isn't one of
+//!   N/S/E/W is a hard [`FromDrawingError::BadSharedSide`], never silently ignored.
 //! - `meta` itself is optional: a room drawn as just a dimensioned boundary (no attributed block
 //!   at all — the common case for a quick right-click BOQ off a plain outline) falls back to
 //!   [`DEFAULT_META`]'s own shop defaults (2590mm height, 120mm wall/ceiling, 1180mm module, 300mm
@@ -46,11 +53,15 @@
 //!
 //! Not read from the drawing (state these as `edgeOverrides`/`vertexOverrides` in `fromDrawing`
 //! itself — see [`DrawingRoomParams`] — rather than redrawing anything, since no drawing
-//! convention is agreed for them yet): shared walls, butt joints, cut (non-90°) corners, the
+//! convention is agreed for them yet): butt joints, cut (non-90°) corners, the
 //! through-wall choice at a re-entrant corner, per-edge panel splits. These merge onto whatever
-//! the boundary/doors already produced (a stated `shared`/`buttJoint` sets that flag; a stated
+//! the boundary/doors already produced (a stated `buttJoint` sets that flag; a stated
 //! `door` on an edge overrides what auto-detection found there; edges/vertices are addressed by
-//! their index in `boundary`'s own vertex order, same as a hand-written `RoomOutline`).
+//! their index in `boundary`'s own vertex order, same as a hand-written `RoomOutline`). Shared
+//! walls are the one exception that CAN be read straight from the drawing now, via the `meta`
+//! block's own `SHAREDSIDES` attribute (above) — `edgeOverrides.shared` still exists for a caller
+//! that wants to state it by exact edge index instead, and still wins where both are given (merged
+//! on top of whatever `SHAREDSIDES` already set).
 
 use std::collections::BTreeMap;
 
@@ -86,13 +97,15 @@ struct DefaultMeta {
 const DEFAULT_META: DefaultMeta =
     DefaultMeta { h: 2590.0, wall_th: 120.0, ceil_th: 120.0, module: 1180.0, corner_leg: 300.0, min_panel_width: 150.0, max_split_pieces: 2 };
 
-/// The 8 required `meta` ATTRIB tags (this module's own doc comment, same order), each paired
-/// with the value `room_from_drawing` would use anyway if that tag were simply absent — i.e.
-/// [`DEFAULT_META`]'s own shop default, formatted as the plain decimal string an ATTRIB value
-/// holds. `NAME` has no shop default (it is the room's own name), so it defaults to the empty
-/// string. Used by `boqpuf.inserttemplate` so a newly authored meta block is never out of step
-/// with what an absent block already means to this module — one source of truth for both.
-pub fn default_meta_attribs() -> [(&'static str, String); 8] {
+/// The 9 `meta` ATTRIB tags `boqpuf.inserttemplate` pre-fills (this module's own doc comment,
+/// same order), each paired with the value `room_from_drawing` would use anyway if that tag were
+/// simply absent — i.e. [`DEFAULT_META`]'s own shop default, formatted as the plain decimal
+/// string an ATTRIB value holds. `NAME` has no shop default (it is the room's own name) and
+/// `SHAREDSIDES` has no default at all (a room's walls are all owned unless the drafter states
+/// otherwise) — both default to the empty string. Used by `boqpuf.inserttemplate` so a newly
+/// authored meta block is never out of step with what an absent block already means to this
+/// module — one source of truth for both.
+pub fn default_meta_attribs() -> [(&'static str, String); 9] {
     [
         ("NAME", String::new()),
         ("H", format!("{:.0}", DEFAULT_META.h)),
@@ -102,6 +115,7 @@ pub fn default_meta_attribs() -> [(&'static str, String); 8] {
         ("CORNERLEG", format!("{:.0}", DEFAULT_META.corner_leg)),
         ("MINPANELWIDTH", format!("{:.0}", DEFAULT_META.min_panel_width)),
         ("MAXSPLITPIECES", DEFAULT_META.max_split_pieces.to_string()),
+        ("SHAREDSIDES", String::new()),
     ]
 }
 
@@ -240,6 +254,8 @@ pub enum FromDrawingError {
     NotLine(Handle, &'static str),
     #[error("couldn't trace a closed room boundary from `boundaryLines`: {0}")]
     LineTrace(#[from] super::line_trace::LineTraceError),
+    #[error("{0:?}'s `SHAREDSIDES` attribute {1:?} has an unrecognised side {2:?} (use N, S, E, W, comma or space separated)")]
+    BadSharedSide(Handle, String, String),
     #[error(transparent)]
     Plan(#[from] PlanError),
 }
@@ -318,6 +334,50 @@ fn opt_num_attrib(e: &Entity, tag: &str) -> Option<f64> {
 /// `room_from_drawing`'s own door-building branch for a `CLEARW`-less candidate).
 fn is_named_door_block(block_name: &str) -> bool {
     block_name.trim().to_ascii_uppercase().starts_with("DOOR")
+}
+
+/// Classifies edge `i` (running `points[i]` to `points[(i+1) % n]`) by which cardinal direction
+/// its own outward normal points closest to: the vector from the polygon's own centroid to the
+/// edge's midpoint, which points roughly outward for either winding direction, so this doesn't
+/// need `points`' own vertex order/winding to agree with any particular convention. `N`/`S` match
+/// a mostly-horizontal edge (its outward vector is mostly in Y); `E`/`W` a mostly-vertical one.
+fn edge_cardinal(points: &[(f64, f64)], i: usize) -> char {
+    let n = points.len().max(1);
+    let (ax, ay) = points[i];
+    let (bx, by) = points[(i + 1) % n];
+    let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+    let (cx, cy) = points.iter().fold((0.0, 0.0), |(sx, sy), &(x, y)| (sx + x, sy + y));
+    let (cx, cy) = (cx / n as f64, cy / n as f64);
+    let (dx, dy) = (mx - cx, my - cy);
+    if dx.abs() >= dy.abs() {
+        if dx >= 0.0 { 'E' } else { 'W' }
+    } else if dy >= 0.0 {
+        'N'
+    } else {
+        'S'
+    }
+}
+
+/// Parses a `SHAREDSIDES` attribute value (e.g. `"E, N"`) into the set of edge indices it marks
+/// shared, by matching each requested letter against every edge's own [`edge_cardinal`]. A letter
+/// outside N/S/E/W is a hard [`FromDrawingError::BadSharedSide`] — never silently ignored, since a
+/// typo here would otherwise silently leave a shared wall double-counted in the real BOQ.
+fn shared_side_edges(meta_h: Handle, raw: &str, points: &[(f64, f64)]) -> FResult<Vec<usize>> {
+    let n = points.len();
+    let mut out = Vec::new();
+    for tok in raw.split([',', ' ', ';']).map(str::trim).filter(|t| !t.is_empty()) {
+        let side = tok.to_ascii_uppercase();
+        if !matches!(side.as_str(), "N" | "S" | "E" | "W") {
+            return Err(FromDrawingError::BadSharedSide(meta_h, raw.to_string(), tok.to_string()));
+        }
+        let want = side.chars().next().unwrap_or('N');
+        for i in 0..n {
+            if edge_cardinal(points, i) == want {
+                out.push(i);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn boundary_points(doc: &Drawing, h: Handle, scale: f64) -> FResult<Vec<(f64, f64)>> {
@@ -517,6 +577,14 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
     // Edge/vertex overrides merge field-by-field onto what the boundary/doors already produced
     // (a stated flag only ever turns on; a stated `door` replaces what auto-detection found for
     // that edge; everything else not given is left as the auto-detected/default value).
+    if let Some((meta_h, e)) = meta_e
+        && let Some(raw) = attrib(e, "SHAREDSIDES")
+        && !raw.trim().is_empty()
+    {
+        for i in shared_side_edges(meta_h, raw, &points)? {
+            edges.entry(i).or_default().shared = true;
+        }
+    }
     if let Some(overrides) = &p.edge_overrides {
         for (&i, ov) in overrides {
             let entry = edges.entry(i).or_default();
@@ -884,6 +952,60 @@ mod tests {
         assert!(outline.edges.get(&0).unwrap().door.is_some(), "auto-detected door must survive the edge override merge");
         // A shared edge drops a wall from compile_walls's output (4 -> 3).
         assert_eq!(room.walls.len(), 3);
+    }
+
+    /// `SHAREDSIDES` on the `meta` block is the drawing-native way to mark a shared wall (no
+    /// `edgeOverrides` JSON needed at all) -- confirms it reaches exactly the same edge
+    /// `edgeOverrides.shared` would have, for this fixture's own west wall.
+    #[test]
+    fn sharedsides_meta_attribute_marks_the_same_edge_edge_overrides_would() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(meta, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.attribs.push(attrib("SHAREDSIDES", "W"));
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        let outline = room.outline.as_ref().unwrap();
+        assert!(outline.edges.get(&3).unwrap().shared, "W must mark the west edge (edge 3) shared, same as edgeOverrides did");
+        assert_eq!(room.walls.len(), 3);
+    }
+
+    /// Several sides at once, comma-separated, case-insensitive, with stray whitespace -- real
+    /// drafter input, not a clean machine-generated string.
+    #[test]
+    fn sharedsides_accepts_multiple_sides_comma_or_space_separated_case_insensitive() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(meta, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.attribs.push(attrib("SHAREDSIDES", " w, n "));
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        let outline = room.outline.as_ref().unwrap();
+        assert!(outline.edges.get(&3).unwrap().shared, "west");
+        assert!(outline.edges.get(&2).unwrap().shared, "north");
+        assert!(!outline.edges.get(&1).map(|e| e.shared).unwrap_or(false), "east stays owned");
+        assert_eq!(room.walls.len(), 2);
+    }
+
+    /// A typo/garbage side letter is a hard, specific error -- never silently ignored (that would
+    /// quietly leave a wall double-counted in the real BOQ).
+    #[test]
+    fn sharedsides_with_an_unrecognised_letter_is_a_clear_error_not_silently_ignored() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(meta, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.attribs.push(attrib("SHAREDSIDES", "X"));
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::BadSharedSide(_, _, _))));
     }
 
     #[test]
