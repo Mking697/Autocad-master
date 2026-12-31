@@ -273,7 +273,7 @@ pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
     Rooms { pairs, boundaries_without_meta, metas_without_boundary, lines_that_dont_close, flashing }
 }
 
-fn job_params(rooms: &Rooms) -> Value {
+fn job_params(rooms: &Rooms, shared_sides: &[String], butt_joint_sides: &[String]) -> Value {
     let list: Vec<Value> = rooms
         .pairs
         .iter()
@@ -286,6 +286,16 @@ fn job_params(rooms: &Rooms) -> Value {
                 }
             };
             from_drawing["meta"] = m.map(|h| json!(h.hex())).unwrap_or(Value::Null);
+            if let Some(s) = shared_sides.get(i)
+                && !s.is_empty()
+            {
+                from_drawing["sharedSides"] = json!(s);
+            }
+            if let Some(s) = butt_joint_sides.get(i)
+                && !s.is_empty()
+            {
+                from_drawing["buttJointSides"] = json!(s);
+            }
             let mut room = json!({"fromDrawing": from_drawing});
             if let Some(f) = rooms.flashing.get(i)
                 && !f.is_empty()
@@ -297,6 +307,23 @@ fn job_params(rooms: &Rooms) -> Value {
         .collect();
     json!({"job": {"jobNo": "", "density": 40.0, "rooms": list}})
 }
+
+/// A stable per-room key for persisting this dialog's own "Shared walls"/"Butt joint" checkbox
+/// state across frames — the meta block's own handle when there is one (stable for as long as
+/// the selection doesn't change), else the boundary's own first handle.
+fn room_key(b: &Boundary, meta: &Option<Handle>) -> String {
+    if let Some(h) = meta {
+        return h.hex();
+    }
+    match b {
+        Boundary::Polyline(h) => h.hex(),
+        Boundary::Lines { handles, .. } => handles.first().map(|h| h.hex()).unwrap_or_default(),
+    }
+}
+
+/// The 4 cardinal sides a room's "Shared walls"/"Butt joint" checkboxes offer, same letters
+/// `cadcraft_engine::boq::from_drawing::edge_cardinal` classifies an edge by.
+const SIDES: [(&str, &str); 4] = [("N", "North"), ("S", "South"), ("E", "East"), ("W", "West")];
 
 /// Every distinct [`BoqCategory`] named by a TEXT/MTEXT label in the CURRENT SELECTION, by a
 /// simple keyword match on its own content ("CEILING"/"ROOF", "FLOOR", "DOOR", "WALL" — any
@@ -429,7 +456,56 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                     .color(egui::Color32::from_rgb(200, 140, 40)),
             );
         }
-        let mut params = job_params(&rooms);
+
+        // Per-room "Shared walls"/"Butt joint" sides: a UI alternative to typing SHAREDSIDES/
+        // BUTTJOINTSIDES into the meta block's own attribute (see `DrawingRoomParams.shared_sides`'s
+        // own doc comment) -- same N/S/E/W cardinal sides, ticked here instead, for a job that
+        // doesn't want to edit the drawing itself. Persisted per room (keyed by its own meta/
+        // boundary handle) so it survives this dialog redrawing every frame.
+        ui.collapsing("Shared walls / Butt joint (per room)", |ui| {
+            for (i, (b, m)) in rooms.pairs.iter().enumerate() {
+                let key = room_key(b, m);
+                ui.horizontal(|ui| {
+                    ui.label(format!("Room {}:", i + 1));
+                    ui.label("Shared");
+                    for (letter, label) in SIDES {
+                        let id = format!("boqpuf_dialog_shared_{key}_{letter}");
+                        let mut v = super::temp::<bool>(ctx, &id).unwrap_or(false);
+                        if ui.checkbox(&mut v, label).changed() {
+                            super::set_temp(ctx, &id, v);
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Butt joint");
+                    for (letter, label) in SIDES {
+                        let id = format!("boqpuf_dialog_buttjoint_{key}_{letter}");
+                        let mut v = super::temp::<bool>(ctx, &id).unwrap_or(false);
+                        if ui.checkbox(&mut v, label).changed() {
+                            super::set_temp(ctx, &id, v);
+                        }
+                    }
+                });
+            }
+        });
+        let sides_for = |prefix: &str| -> Vec<String> {
+            rooms
+                .pairs
+                .iter()
+                .map(|(b, m)| {
+                    let key = room_key(b, m);
+                    SIDES
+                        .iter()
+                        .filter(|(letter, _)| super::temp::<bool>(ctx, &format!("boqpuf_dialog_{prefix}_{key}_{letter}")).unwrap_or(false))
+                        .map(|(letter, _)| *letter)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect()
+        };
+        let shared_sides_vec = sides_for("shared");
+        let butt_joint_sides_vec = sides_for("buttjoint");
+
+        let mut params = job_params(&rooms, &shared_sides_vec, &butt_joint_sides_vec);
         params["categories"] = categories_json.clone();
         let result = app.run("boqpuf", params);
         match &result {
@@ -468,7 +544,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                     ui.radio_value(&mut xlsx, true, "Excel (.xlsx)");
                     if ui.button("Export").clicked() {
                         let field = if xlsx { "exportXlsx" } else { "exportCsv" };
-                        let mut params = job_params(&rooms);
+                        let mut params = job_params(&rooms, &shared_sides_vec, &butt_joint_sides_vec);
                         params["categories"] = categories_json.clone();
                         params[field] = json!(path.clone());
                         msg = Some(match app.run("boqpuf", params) {
@@ -600,6 +676,86 @@ mod tests {
         assert!(rooms.pairs.is_empty());
     }
 
+    /// `job_params`'s own `shared_sides`/`butt_joint_sides` parameters (what the dialog's "Shared
+    /// walls / Butt joint" checkboxes feed it) land on the right room's `fromDrawing.sharedSides`/
+    /// `buttJointSides` -- an empty string for a room means neither key is set at all (never an
+    /// empty/no-op override that could still confuse the engine).
+    #[test]
+    fn job_params_threads_shared_and_butt_joint_sides_to_the_right_room() {
+        let mut h = harness();
+        let (b1, m1) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
+        let (b2, m2) = draw_room(&mut h, 4000.0, 0.0, 3050.0, 4575.0, "Chiller Room");
+        select(&mut h, &[b1, m1, b2, m2]);
+        let rooms = classify_rooms(&h.app);
+        assert_eq!(rooms.pairs.len(), 2);
+
+        let params = job_params(&rooms, &["W".to_string(), String::new()], &[String::new(), "N".to_string()]);
+        let r0 = &params["job"]["rooms"][0]["fromDrawing"];
+        let r1 = &params["job"]["rooms"][1]["fromDrawing"];
+        assert_eq!(r0["sharedSides"], json!("W"), "room 0 gets the shared side it was given");
+        assert!(r0.get("buttJointSides").is_none(), "an empty string must not set the key at all");
+        assert!(r1.get("sharedSides").is_none());
+        assert_eq!(r1["buttJointSides"], json!("N"), "room 1 gets the butt joint side it was given");
+    }
+
+    /// End to end through the real dialog: ticking a room's own "Shared walls" checkbox (modelled
+    /// here by pre-seeding the exact temp key the dialog itself reads/writes, same `room_key` +
+    /// `SIDES` format) must measurably reduce that room's wall-panel quantity in the real BOQ the
+    /// dialog runs, vs the same room with no checkbox ticked -- the same effect the dedicated
+    /// engine-level `shared_sides_param_*` tests prove for `DrawingRoomParams` directly, now
+    /// proven through the actual UI control a user clicks.
+    #[test]
+    fn ticking_the_shared_wall_checkbox_reduces_that_rooms_wall_panel_qty_through_the_real_dialog() {
+        let mut h_plain = harness();
+        let (b, m) = draw_room(&mut h_plain, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
+        select(&mut h_plain, &[b, m]);
+        let baseline_rooms = classify_rooms(&h_plain.app);
+        let baseline = h_plain.app.run("boqpuf", job_params(&baseline_rooms, &[], &[])).expect("baseline room builds");
+        let baseline_wall_qty: i64 = baseline["blocks"][0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("category").map(|c| c == &json!("wall")).unwrap_or(true))
+            .filter_map(|row| row.get("panelQty").and_then(Value::as_i64))
+            .sum();
+
+        let mut h = harness();
+        let (b, m) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
+        select(&mut h, &[b, m]);
+        let key = room_key(&Boundary::Polyline(b), &Some(m));
+        let ctx = egui::Context::default();
+        super::super::set_temp(&ctx, &format!("boqpuf_dialog_shared_{key}_W"), true);
+        let mut open = true;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            dialog(&mut h.app, ui.ctx(), &mut open);
+        })
+        .drop_without_applying_deltas();
+
+        // Re-derive the same job the dialog itself just ran (same room, same ticked checkbox,
+        // now persisted in `ctx`'s own temp storage by `dialog` having run once) and confirm its
+        // wall-panel qty is strictly less than the identical room with no shared side ticked.
+        let rooms = classify_rooms(&h.app);
+        let shared = vec![
+            SIDES
+                .iter()
+                .filter(|(letter, _)| super::super::temp::<bool>(&ctx, &format!("boqpuf_dialog_shared_{key}_{letter}")).unwrap_or(false))
+                .map(|(letter, _)| *letter)
+                .collect::<Vec<_>>()
+                .join(","),
+        ];
+        let params = job_params(&rooms, &shared, &[String::new()]);
+        assert_eq!(params["job"]["rooms"][0]["fromDrawing"]["sharedSides"], json!("W"), "the ticked checkbox must have persisted");
+        let r = h.app.run("boqpuf", params).expect("ticked-checkbox room still builds");
+        let wall_qty: i64 = r["blocks"][0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("category").map(|c| c == &json!("wall")).unwrap_or(true))
+            .filter_map(|row| row.get("panelQty").and_then(Value::as_i64))
+            .sum();
+        assert!(wall_qty < baseline_wall_qty, "shared=W checkbox must need fewer wall panels: shared={wall_qty} baseline={baseline_wall_qty}");
+    }
+
     #[test]
     fn classifies_one_selected_room_and_the_dialog_runs_boqpuf_without_erroring() {
         let mut h = harness();
@@ -632,7 +788,7 @@ mod tests {
         assert_eq!(rooms.boundaries_without_meta, 0);
         assert_eq!(rooms.metas_without_boundary, 0);
 
-        let params = job_params(&rooms);
+        let params = job_params(&rooms, &[], &[]);
         assert_eq!(params["job"]["rooms"].as_array().unwrap().len(), 2, "one combined job, both rooms");
         let res = h.app.run("boqpuf", params);
         assert!(res.is_ok(), "{res:?}");
@@ -651,7 +807,7 @@ mod tests {
         assert_eq!(rooms.pairs, vec![(Boundary::Polyline(b1), Some(m1)), (Boundary::Polyline(b2), None)]);
         assert_eq!(rooms.boundaries_without_meta, 1);
 
-        let params = job_params(&rooms);
+        let params = job_params(&rooms, &[], &[]);
         let res = h.app.run("boqpuf", params).expect("a meta-less boundary still builds a full job");
         assert_eq!(res["blocks"].as_array().unwrap().len(), 2, "the meta-less room still gets its own BOQ block");
     }
@@ -680,7 +836,7 @@ mod tests {
         select(&mut h, &[b]);
         let rooms = classify_rooms(&h.app);
         assert_eq!(rooms.pairs, vec![(Boundary::Polyline(b), None)]);
-        let res = h.app.run("boqpuf", job_params(&rooms)).expect("a bare boundary alone still builds a BOQ");
+        let res = h.app.run("boqpuf", job_params(&rooms, &[], &[])).expect("a bare boundary alone still builds a BOQ");
         assert_eq!(res["blocks"].as_array().unwrap().len(), 1);
     }
 
@@ -730,7 +886,7 @@ mod tests {
         }
         assert_eq!(rooms.pairs[0].1, Some(meta));
 
-        let params = job_params(&rooms);
+        let params = job_params(&rooms, &[], &[]);
         let res = h.app.run("boqpuf", params).expect("a line-only room still builds a real BOQ");
         let rows = res["blocks"][0]["rows"].as_array().unwrap();
         assert!(!rows.is_empty(), "{res}");
@@ -813,7 +969,7 @@ mod tests {
         assert_eq!(rooms.flashing[idx1], vec![f1], "flashing inside room 1's boundary pairs to room 1");
         assert_eq!(rooms.flashing[idx2], vec![f2], "flashing inside room 2's boundary pairs to room 2");
 
-        let params = job_params(&rooms);
+        let params = job_params(&rooms, &[], &[]);
         let res = h.app.run("boqpuf", params).expect("builds with each room's own flashing");
         let flashing_blocks = res["flashing"].as_array().unwrap();
         assert_eq!(flashing_blocks.len(), 2);

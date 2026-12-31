@@ -302,6 +302,13 @@ pub struct DrawingRoomParams {
     pub door_tol: Option<f64>,
     /// Drawing-units-to-mm multiplier (default 1 — draw in mm).
     pub scale: Option<f64>,
+    /// Same syntax and effect as the `meta` block's own `SHAREDSIDES` attribute (comma/space
+    /// separated N/S/E/W, case-insensitive), stated directly in the call instead of read off the
+    /// drawing — e.g. a UI checkbox the estimator ticks for one job without editing the meta
+    /// block itself. Merges on top of (does not replace) whatever `SHAREDSIDES` already set.
+    pub shared_sides: Option<String>,
+    /// Same as `shared_sides`, for `BUTTJOINTSIDES`.
+    pub butt_joint_sides: Option<String>,
     /// Per-edge overrides merged onto what the boundary/doors produced, keyed by edge index
     /// (edge `i` runs `boundary`'s vertex `i` to vertex `i+1`): shared walls, butt joints,
     /// per-edge panel splits, or an explicit door that overrides auto-detection for that edge.
@@ -612,11 +619,25 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
             edges.entry(i).or_default().shared = true;
         }
     }
+    if let Some(raw) = &p.shared_sides
+        && !raw.trim().is_empty()
+    {
+        for i in shared_side_edges(p.boundary, raw, &points)? {
+            edges.entry(i).or_default().shared = true;
+        }
+    }
     if let Some((meta_h, e)) = meta_e
         && let Some(raw) = attrib(e, "BUTTJOINTSIDES")
         && !raw.trim().is_empty()
     {
         for i in butt_joint_side_edges(meta_h, raw, &points)? {
+            edges.entry(i).or_default().butt_joint = true;
+        }
+    }
+    if let Some(raw) = &p.butt_joint_sides
+        && !raw.trim().is_empty()
+    {
+        for i in butt_joint_side_edges(p.boundary, raw, &points)? {
             edges.entry(i).or_default().butt_joint = true;
         }
     }
@@ -1006,6 +1027,38 @@ mod tests {
         let outline = room.outline.as_ref().unwrap();
         assert!(outline.edges.get(&3).unwrap().shared, "W must mark the west edge (edge 3) shared, same as edgeOverrides did");
         assert_eq!(room.walls.len(), 3);
+    }
+
+    /// `DrawingRoomParams.shared_sides` is the JSON-level equivalent of the `meta` block's own
+    /// `SHAREDSIDES` attribute (a UI checkbox can state it for one job without editing the
+    /// drawing) -- same result as the attribute-based test above, with no attribute at all.
+    #[test]
+    fn shared_sides_param_has_the_same_effect_as_the_sharedsides_attribute() {
+        let (doc, boundary, meta, _door) = fixture();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), shared_sides: Some("W".to_string()), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        let outline = room.outline.as_ref().unwrap();
+        assert!(outline.edges.get(&3).unwrap().shared, "W must mark the west edge (edge 3) shared");
+        assert_eq!(room.walls.len(), 3);
+    }
+
+    /// The two sources merge, they don't replace each other: the attribute marks one side, the
+    /// JSON param marks another, both end up shared.
+    #[test]
+    fn shared_sides_param_merges_with_the_sharedsides_attribute_not_replaces_it() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(meta, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.attribs.push(attrib("SHAREDSIDES", "W"));
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), shared_sides: Some("N".to_string()), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        let outline = room.outline.as_ref().unwrap();
+        assert!(outline.edges.get(&3).unwrap().shared, "west from the attribute");
+        assert!(outline.edges.get(&2).unwrap().shared, "north from the JSON param");
+        assert_eq!(room.walls.len(), 2);
     }
 
     /// Several sides at once, comma-separated, case-insensitive, with stray whitespace -- real

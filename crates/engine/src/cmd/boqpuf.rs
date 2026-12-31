@@ -31,8 +31,12 @@ use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 pub(super) const PARAMS: &str = "{job?: JobSpec, room?: RoomSpec (either one; `room` is wrapped as a \
     1-room job; a room or any room inside `job.rooms` may replace its own JSON with \
     `fromDrawing: {boundary: handle, meta?: handle, doors?: [handle], flashing?: [handle], doorTol?: number, scale?: number, \
+    sharedSides?: string, buttJointSides?: string, \
     edgeOverrides?: {idx: EdgeOverride}, vertexOverrides?: {idx: VertexOverride}}` \
-    to read its plan geometry/doors/extra-flashing from the drawing instead of hand-typed JSON (edgeOverrides/ \
+    to read its plan geometry/doors/extra-flashing from the drawing instead of hand-typed JSON (sharedSides/buttJointSides \
+    are the JSON-level equivalent of the `meta` block's own SHAREDSIDES/BUTTJOINTSIDES attribute — same \
+    comma/space-separated N/S/E/W syntax, merges on top of whatever the attribute already set, for a caller \
+    (e.g. a UI checkbox) that wants to state it for one job without editing the drawing; edgeOverrides/ \
     vertexOverrides state what the drawing can't yet: shared walls, butt joints, cut corners, \
     through-wall choice, per-edge splits — merged onto what the boundary/doors produced, keyed by \
     edge/vertex index in the boundary polyline's own vertex order) — see \
@@ -368,7 +372,22 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
         None | Some(Value::Null) => None,
         Some(ov) => Some(serde_json::from_value(ov.clone()).map_err(|e| bad(cmd, format!("`fromDrawing.vertexOverrides`: {e}")))?),
     };
-    Ok(DrawingRoomParams { boundary, boundary_lines, line_tolerance, meta, doors, flashing, door_tol, scale, edge_overrides, vertex_overrides })
+    let shared_sides = v.get("sharedSides").and_then(Value::as_str).map(str::to_string);
+    let butt_joint_sides = v.get("buttJointSides").and_then(Value::as_str).map(str::to_string);
+    Ok(DrawingRoomParams {
+        boundary,
+        boundary_lines,
+        line_tolerance,
+        meta,
+        doors,
+        flashing,
+        door_tol,
+        scale,
+        shared_sides,
+        butt_joint_sides,
+        edge_overrides,
+        vertex_overrides,
+    })
 }
 
 /// If `room` has a `fromDrawing` key, build the base room from the current drawing and let every
