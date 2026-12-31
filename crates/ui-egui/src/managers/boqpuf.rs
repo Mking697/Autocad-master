@@ -227,6 +227,20 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                 ui.horizontal(|ui| {
                     ui.label("Export to:");
                     ui.text_edit_singleline(&mut path);
+                    // A bare relative filename (the field's own default) resolves against the
+                    // process's current working directory, which for an installed (non-portable)
+                    // app is very often an unwritable location like Program Files — writing it
+                    // there fails with a confusing "Access is denied" the user has no way to fix
+                    // from this dialog alone. Browse lets them pick any writable folder instead,
+                    // the same native save dialog every other export in the app already uses.
+                    if let Some(pick) = app.services.pick_save.as_ref()
+                        && ui.button("Browse...").clicked()
+                    {
+                        let suggested = if xlsx { "boqpuf.xlsx" } else { "boqpuf.csv" };
+                        if let Some(p) = pick(suggested) {
+                            path = p;
+                        }
+                    }
                     ui.radio_value(&mut xlsx, false, "CSV");
                     ui.radio_value(&mut xlsx, true, "Excel (.xlsx)");
                     if ui.button("Export").clicked() {
