@@ -309,6 +309,17 @@ fn opt_num_attrib(e: &Entity, tag: &str) -> Option<f64> {
     attrib(e, tag).and_then(|v| v.trim().parse::<f64>().ok()).filter(|f| f.is_finite())
 }
 
+/// True when `block_name` names a real customer-drawing convention for an un-attributed door
+/// block: "DOOR" (case-insensitive) possibly followed by a number (e.g. "DOOR 60", confirmed on
+/// `HK-272-(A3-S2).dwg`'s own un-attributed door instances) — matched by prefix, not an exact
+/// regex, since the trailing number's own meaning (that file's own wall-thickness convention)
+/// isn't itself read as a `DoorSpec` field anywhere; it only has to recognise the block as A door,
+/// everything else about it (CLEARW/CLEARH/MODULEW) is then derived or defaulted separately (see
+/// `room_from_drawing`'s own door-building branch for a `CLEARW`-less candidate).
+fn is_named_door_block(block_name: &str) -> bool {
+    block_name.trim().to_ascii_uppercase().starts_with("DOOR")
+}
+
 fn boundary_points(doc: &Drawing, h: Handle, scale: f64) -> FResult<Vec<(f64, f64)>> {
     let e = get_entity(doc, h)?;
     match &e.kind {
@@ -414,7 +425,7 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
             }
             store
                 .iter()
-                .filter(|e| matches!(&e.kind, EntityKind::Insert(ins) if ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case("CLEARW"))))
+                .filter(|e| matches!(&e.kind, EntityKind::Insert(ins) if ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case("CLEARW")) || is_named_door_block(&ins.block)))
                 .map(|e| e.handle)
                 .collect()
         }
@@ -441,10 +452,27 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
             return Err(FromDrawingError::DoorNotOnWall(dh, door_tol));
         }
 
-        let clear_w = num_attrib(dh, de, "CLEARW")?;
-        let clear_h = num_attrib(dh, de, "CLEARH")?;
-        let module_w = num_attrib(dh, de, "MODULEW")?;
-        let label = attrib(de, "LABEL").map(str::to_string).unwrap_or_else(|| ins.block.clone());
+        let (clear_w, clear_h, module_w, label) = if attrib(de, "CLEARW").is_some() {
+            (
+                num_attrib(dh, de, "CLEARW")?,
+                num_attrib(dh, de, "CLEARH")?,
+                num_attrib(dh, de, "MODULEW")?,
+                attrib(de, "LABEL").map(str::to_string).unwrap_or_else(|| ins.block.clone()),
+            )
+        } else {
+            // No CLEARW attribute at all, but the block's own NAME matches the "DOOR <n>" shape
+            // (is_named_door_block already filtered on this to get here) -- a real customer file
+            // very often draws a door as a plain, un-attributed block like this (confirmed on
+            // `HK-272-(A3-S2).dwg`'s "DOOR 60" instances). CLEARW is the one real number a 2D plan
+            // symbol CAN give us: the block's own drawn width (via `entity_bounds`, the same
+            // bbox logic extents/zoom/selection already use, so it already handles rotation/scale
+            // correctly). CLEARH is a true 3D door-height concept with no 2D-plan equivalent at
+            // all, so it can only ever be a shop default here, same as MODULEW -- never guessed.
+            let bounds = cadcraft_doc::entity_bounds(doc, de, 0);
+            let w = bounds.width().max(bounds.height());
+            let clear_w = if w.is_finite() && w > 0.0 { w } else { DEFAULT_DOOR.clear_w };
+            (clear_w, DEFAULT_DOOR.clear_h, DEFAULT_DOOR.module_w, ins.block.clone())
+        };
         let hand = attrib(de, "HAND").map(str::to_string);
         let swing = attrib(de, "SWING").and_then(|v| match v.to_ascii_uppercase().as_str() {
             "IN" => Some(Swing::In),
@@ -680,6 +708,49 @@ mod tests {
         let door = north.door.as_ref().expect("door read");
         assert_eq!(door.clear_w, 860.0);
         assert_eq!(door.from_left, Some(2600.0));
+    }
+
+    /// Real customer-drawing shape confirmed on `HK-272-(A3-S2).dwg`: a door drawn as a plain
+    /// INSERT with NO attributes at all, block named "DOOR 60" (the shop's own naming, not a
+    /// CADCraft convention). Auto-detect must still find it (by block name, not CLEARW presence),
+    /// deriving CLEARW from the block's own drawn geometry and falling back to the shop default
+    /// for CLEARH/MODULEW (a 2D plan can't carry a door's real height at all).
+    #[test]
+    fn an_unattributed_door_named_block_is_still_auto_detected() {
+        let (mut doc, boundary, meta, _door) = fixture();
+
+        // A 900mm-wide door leaf line is the block's only geometry -- entity_bounds reads this.
+        let mut block = cadcraft_doc::Block::new("DOOR 60");
+        let mut store = cadcraft_doc::EntityStore::new();
+        store
+            .push(Entity::new(doc.new_handle(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(900.0, 0.0, 0.0) })));
+        block.entities = store;
+        doc.blocks.insert("DOOR 60".to_string(), std::sync::Arc::new(block));
+
+        let named_door = Entity::new(
+            doc.new_handle(),
+            EntityKind::Insert(Insert {
+                block: "DOOR 60".into(),
+                insert: Vec3::new(3050.0, 2000.0, 0.0), // on the east wall (edge 1) -- distinct from `fixture`'s own north-wall door
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        doc.model.push(named_door);
+
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("an un-attributed DOOR-named block is still a valid door");
+        let edges = &room.outline.as_ref().unwrap().edges;
+        let door = edges.get(&1).and_then(|e| e.door.as_ref()).expect("the east wall carries the un-attributed door");
+        assert_eq!(door.clear_w, 900.0, "CLEARW comes from the block's own drawn width");
+        assert_eq!(door.module_w, DEFAULT_DOOR.module_w, "no MODULEW attribute -- falls back to the shop default");
+        assert_eq!(door.label, "DOOR 60", "label falls back to the block's own name");
     }
 
     #[test]
