@@ -379,6 +379,13 @@ pub struct BoqRow {
     /// [`BoqCategory`]'s own doc comment. Defaults to `Wall` so JSON produced before this field
     /// existed (or a caller that never set it) still deserializes.
     pub category: BoqCategory,
+    /// "Act. Production" — a shop-floor production-tracking note (e.g. a batch percentage),
+    /// not a computed BOQ quantity: this engine has no rule that derives it (confirmed against
+    /// the owner's own `Palen-Suite` reference, which doesn't carry this column either), so it
+    /// is always empty here. Carried through purely so a printed/exported sheet has the blank
+    /// column in the right place for the estimator to fill in by hand, matching their existing
+    /// Excel workflow — never populated or read by anything in this engine.
+    pub act_production: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -147,6 +147,7 @@ fn build_room_block_and_standalone_door(room: &RoomSpec, density: Mm) -> Result<
                     chem_weight: weight(a, room.floor.th, density),
                     skin: Some(skin_label(&floor_skin.outer)),
                     category: BoqCategory::Floor,
+                    ..Default::default()
                 });
             }
         }

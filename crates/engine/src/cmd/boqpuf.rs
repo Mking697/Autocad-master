@@ -391,6 +391,7 @@ fn row_cells(r: &crate::boq::BoqRow) -> Vec<String> {
         qty(r.ppgi_qty),
         qty(r.ply_qty),
         format!("{:.0}", r.thk),
+        r.act_production.clone(),
         format!("{:.2}", r.area_sqmt),
         format!("{:.1}", r.chem_weight),
         r.skin.clone().unwrap_or_default(),
@@ -407,6 +408,7 @@ const COLUMNS: &[&str] = &[
     "PPGI 0.4MM",
     "PLY 12MM",
     "Thk",
+    "Act. Production",
     "Area (sqmt)",
     "Chem Wt (kg)",
     "Skin",
@@ -468,14 +470,14 @@ fn insert_tables(s: &mut Session, at: Vec2, blocks: &[BoqBlock]) -> Result<Vec<S
 
 /// All blocks' rows as one CSV (one `room` column distinguishes the blocks).
 fn write_csv(cmd: &str, path: &str, blocks: &[BoqBlock]) -> Result<()> {
-    let mut out = String::from("room,desc,panelW,panelL,blankW,blankL,panelQty,ppgiQty,plyQty,thk,areaSqmt,chemWeightKg,skin\n");
+    let mut out = String::from("room,desc,panelW,panelL,blankW,blankL,panelQty,ppgiQty,plyQty,thk,actProduction,areaSqmt,chemWeightKg,skin\n");
     let field = |s: &str| if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
     for block in blocks {
         for r in &block.rows {
             let mm = |v: Option<f64>| v.map(|v| v.to_string()).unwrap_or_default();
             let qty = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 field(&block.title),
                 field(&r.desc),
                 mm(r.panel_w),
@@ -486,6 +488,7 @@ fn write_csv(cmd: &str, path: &str, blocks: &[BoqBlock]) -> Result<()> {
                 qty(r.ppgi_qty),
                 qty(r.ply_qty),
                 r.thk,
+                field(&r.act_production),
                 r.area_sqmt,
                 r.chem_weight,
                 field(r.skin.as_deref().unwrap_or(""))
@@ -885,9 +888,24 @@ mod tests {
         assert_eq!(r["csvPath"], json!(path));
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines = text.lines();
-        assert_eq!(lines.next(), Some("room,desc,panelW,panelL,blankW,blankL,panelQty,ppgiQty,plyQty,thk,areaSqmt,chemWeightKg,skin"));
+        assert_eq!(lines.next(), Some("room,desc,panelW,panelL,blankW,blankL,panelQty,ppgiQty,plyQty,thk,actProduction,areaSqmt,chemWeightKg,skin"));
         assert!(lines.count() > 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `actProduction` is never computed by this engine — it is a shop-floor manual tracking
+    /// note with no BOQ rule behind it (confirmed against `Palen-Suite`, which has no such
+    /// column either), so every row's own field is always empty, regardless of room/door/floor
+    /// content.
+    #[test]
+    fn act_production_is_always_blank_never_computed() {
+        let mut s = Session::new();
+        let r = s.execute("boqpuf", &json!({ "room": room_json() })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(row["actProduction"], json!(""), "{row:?}");
+        }
     }
 
     #[test]
