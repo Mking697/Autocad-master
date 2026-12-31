@@ -156,11 +156,14 @@ pub(super) fn render_boq_blocks(ui: &mut egui::Ui, salt: &'static str, blocks: &
             .column(Column::auto().at_least(40.0)) // PPGI
             .column(Column::auto().at_least(35.0)) // PLY
             .column(Column::auto().at_least(40.0)) // Thk
+            .column(Column::auto().at_least(70.0)) // Act. Production
             .column(Column::auto().at_least(55.0)) // Area
             .column(Column::auto().at_least(60.0)) // Chem Wt
             .column(Column::remainder().at_least(70.0)) // Skin
             .header(20.0, |mut header| {
-                for h in ["Desc", "Panel W", "Panel L", "Blank W", "Blank L", "Qty", "PPGI", "PLY", "Thk", "Area", "Chem Wt", "Skin"] {
+                for h in
+                    ["Desc", "Panel W", "Panel L", "Blank W", "Blank L", "Qty", "PPGI", "PLY", "Thk", "Act. Production", "Area", "Chem Wt", "Skin"]
+                {
                     header.col(|ui| {
                         ui.strong(h);
                     });
@@ -198,6 +201,9 @@ pub(super) fn render_boq_blocks(ui: &mut egui::Ui, salt: &'static str, blocks: &
                             });
                             r.col(|ui| {
                                 ui.label(num(row, "thk"));
+                            });
+                            r.col(|ui| {
+                                ui.label(row.get("actProduction").and_then(Value::as_str).unwrap_or(""));
                             });
                             r.col(|ui| {
                                 ui.label(num(row, "areaSqmt"));
