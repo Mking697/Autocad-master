@@ -431,6 +431,7 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
         }
     };
 
+    let auto_detecting_doors = p.doors.is_none();
     let mut edges: BTreeMap<usize, EdgeOverride> = BTreeMap::new();
     for dh in candidates {
         let de = get_entity(doc, dh)?;
@@ -449,6 +450,16 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
             }
         }
         if !best_d.is_finite() || best_d > door_tol {
+            // Auto-detect scans every door-shaped INSERT in the whole drawing `Space`, not just
+            // this room's own selection -- a real multi-room job (several rooms' worth of doors
+            // all sharing one model space, exactly a real customer file's own shape) routinely
+            // has candidates that genuinely belong to a DIFFERENT room, not a drafting mistake.
+            // Skip those rather than failing this room's whole build over a sibling room's own
+            // door. An EXPLICIT `doors` list is a different contract: the caller named this
+            // handle on purpose, so a mismatch there really is worth a hard, specific error.
+            if auto_detecting_doors {
+                continue;
+            }
             return Err(FromDrawingError::DoorNotOnWall(dh, door_tol));
         }
 

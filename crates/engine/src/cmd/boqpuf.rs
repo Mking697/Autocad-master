@@ -1561,4 +1561,125 @@ mod tests {
         assert!(s.execute("boqpuf.insertflashingtemplate", &json!({"at": "not a point"})).is_err());
         assert!(s.execute("boqpuf.insertflashingtemplate", &json!({"at": [f64::NAN, 0.0]})).is_err());
     }
+
+    /// Full round-trip, shaped like the real `HK-272-(A3-S2).dwg` customer file at job scale: 3
+    /// rooms in a row (Freezer standalone, Chiller and F&V each sharing their west wall with the
+    /// room before them), none of them drawn with a closed LWPOLYLINE -- each room is just 4
+    /// individual LINE entities, exactly this file's own real convention -- plus one unattributed
+    /// "DOOR 60"-named block per room, also this file's own real convention (zero ATTRIBs at
+    /// all). One combined `boqpuf` job call across all 3 rooms at once (the real dialog's own
+    /// multi-room selection shape) must produce: 3 separate blocks (not merged, not dropped),
+    /// Freezer's own wall system bigger than Chiller's/F&V's (4 own walls vs. 3, the shared wall
+    /// marked via `edgeOverrides`), and a real door row in every room (the unattributed block
+    /// recognised, not silently skipped). Every earlier step's test proves its own piece in
+    /// isolation; this is the one test that proves the whole pipeline together at the scale the
+    /// user's real job actually needs.
+    #[test]
+    fn full_three_room_job_from_line_soup_with_shared_walls_and_named_doors() {
+        use cadcraft_doc::{Block, EntityStore, Insert, Line};
+
+        let mut s = Session::new();
+        let doc = s.doc_mut().expect("a fresh session has a drawing");
+
+        // One shared "DOOR 60" block definition (a 900mm line is its only geometry, so
+        // entity_bounds has something real to read), reused by all 3 rooms' door instances --
+        // mirrors how one block definition backs every placed instance in a real drawing.
+        let mut block = Block::new("DOOR 60");
+        let mut store = EntityStore::new();
+        store.push(Entity::new(doc.new_handle(), EntityKind::Line(Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(900.0, 0.0, 0.0) })));
+        block.entities = store;
+        doc.blocks.insert("DOOR 60".to_string(), std::sync::Arc::new(block));
+
+        let meta_attribs = |name: &str| {
+            vec![
+                door_attrib("NAME", name),
+                door_attrib("H", "2590"),
+                door_attrib("WALLTH", "120"),
+                door_attrib("CEILTH", "120"),
+                door_attrib("MODULE", "1180"),
+                door_attrib("CORNERLEG", "300"),
+                door_attrib("MINPANELWIDTH", "150"),
+                door_attrib("MAXSPLITPIECES", "2"),
+            ]
+        };
+        let insert_attribs = |name: &str, attribs: Vec<cadcraft_doc::Attrib>| {
+            EntityKind::Insert(Insert {
+                block: name.into(),
+                insert: Vec3::ZERO,
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs,
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            })
+        };
+
+        // Each room is `[x0, x0+3050] x [0, 4575]`, laid side by side: Freezer [0,3050], Chiller
+        // [3050,6100], F&V [6100,9150] -- edges built bottom/right/top/left so edge 3 (west) is
+        // always the wall shared with the room to its own left (edges 1/3 of consecutive rooms
+        // sit at the same x, same shape every room always builds in `line_trace`'s own test
+        // helper rect(), just offset).
+        let mut room_json = |x0: f64, name: &str| -> Value {
+            let corners = [(x0, 0.0), (x0 + 3050.0, 0.0), (x0 + 3050.0, 4575.0), (x0, 4575.0)];
+            let line_handles: Vec<Value> = (0..4)
+                .map(|i| {
+                    let a = corners[i];
+                    let b = corners[(i + 1) % 4];
+                    let h = doc.new_handle();
+                    doc.model.push(Entity::new(h, EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })));
+                    json!(h.hex())
+                })
+                .collect();
+            let meta_h = doc.new_handle();
+            doc.model.push(Entity::new(meta_h, insert_attribs("PUF_ROOM", meta_attribs(name))));
+            let door_h = doc.new_handle();
+            let mut door = Entity::new(door_h, insert_attribs("DOOR 60", vec![]));
+            if let EntityKind::Insert(ins) = &mut door.kind {
+                ins.insert = Vec3::new(x0 + 1500.0, 0.0, 0.0); // centred on the room's own south wall
+            }
+            doc.model.push(door);
+            json!({"boundaryLines": line_handles, "meta": meta_h.hex()})
+        };
+
+        let freezer = room_json(0.0, "Freezer Room");
+        let mut chiller = room_json(3050.0, "Chiller Room");
+        chiller["edgeOverrides"] = json!({"3": {"shared": true}}); // west wall shared with Freezer
+        let mut fv = room_json(6100.0, "F&V Room");
+        fv["edgeOverrides"] = json!({"3": {"shared": true}}); // west wall shared with Chiller
+
+        let job = json!({"job": {"jobNo": "TEST-MULTIROOM", "density": 40.0, "rooms": [
+            {"fromDrawing": freezer}, {"fromDrawing": chiller}, {"fromDrawing": fv},
+        ]}});
+        let r = s.execute("boqpuf", &job).expect("the whole 3-room job builds without error");
+
+        let blocks = r["blocks"].as_array().expect("blocks array");
+        assert_eq!(blocks.len(), 3, "one block per room, not merged or dropped: {blocks:?}");
+
+        let wall_qty = |b: &Value| -> i64 {
+            b["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row.get("category").map(|c| c == &json!("wall")).unwrap_or(true))
+                .filter_map(|row| row.get("panelQty").and_then(Value::as_i64))
+                .sum()
+        };
+        let door_rows =
+            |b: &Value| -> usize { b["rows"].as_array().unwrap().iter().filter(|row| row.get("category") == Some(&json!("door"))).count() };
+
+        let freezer_block = blocks.iter().find(|b| b["title"].as_str().unwrap_or_default().contains("Freezer")).expect("freezer block");
+        let chiller_block = blocks.iter().find(|b| b["title"].as_str().unwrap_or_default().contains("Chiller")).expect("chiller block");
+        let fv_block = blocks.iter().find(|b| b["title"].as_str().unwrap_or_default().contains("F&V")).expect("f&v block");
+
+        let (fq, cq, vq) = (wall_qty(freezer_block), wall_qty(chiller_block), wall_qty(fv_block));
+        assert!(fq > cq, "Freezer (4 own walls) must need more wall/corner panels than Chiller (3 own walls): freezer={fq} chiller={cq}");
+        assert!(fq > vq, "Freezer (4 own walls) must need more wall/corner panels than F&V (3 own walls): freezer={fq} fv={vq}");
+
+        for (name, block) in [("Freezer", freezer_block), ("Chiller", chiller_block), ("F&V", fv_block)] {
+            assert!(door_rows(block) > 0, "{name}'s un-attributed \"DOOR 60\" block must still be read as a real door: {block:?}");
+        }
+    }
 }
