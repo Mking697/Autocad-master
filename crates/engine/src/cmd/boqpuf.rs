@@ -53,14 +53,16 @@ pub(super) const PARAMS: &str = "{job?: JobSpec, room?: RoomSpec (either one; `r
 
 /// `boqpuf.inserttemplate`'s JSON parameters.
 const TEMPLATE_PARAMS: &str = "{at: [x,y], attribs?: {TAG: value} (override one or more of the \
-    9 shop defaults instead of accepting them)} -> {handle, block} — inserts one BOQPUF room \
+    10 shop defaults instead of accepting them)} -> {handle, block} — inserts one BOQPUF room \
     meta block reference (defining the block the first time it is used in this drawing) with \
     every ATTRIB (NAME, H, WALLTH, CEILTH, MODULE, CORNERLEG, MINPANELWIDTH, MAXSPLITPIECES, \
-    SHAREDSIDES) pre-filled from the shop defaults `cadcraft_engine::boq::from_drawing` already \
-    falls back to when `meta` is absent, so placing one block replaces hand-authoring 9 ATTDEFs \
-    by hand. SHAREDSIDES (blank by default) is the one field with no computed fallback: a \
-    comma/space-separated list of N/S/E/W marking which of this room's own walls an adjoining \
-    room already counted, so this room's own BOQ doesn't double-count that wall's panels.";
+    SHAREDSIDES, BUTTJOINTSIDES) pre-filled from the shop defaults \
+    `cadcraft_engine::boq::from_drawing` already falls back to when `meta` is absent, so placing \
+    one block replaces hand-authoring 10 ATTDEFs by hand. SHAREDSIDES/BUTTJOINTSIDES (blank by \
+    default) are the two fields with no computed fallback: a comma/space-separated list of \
+    N/S/E/W marking which of this room's own walls an adjoining room already counted (so this \
+    room's own BOQ doesn't double-count that wall's panels), or which wall is a butt joint \
+    (wider outer blank, narrower inner).";
 
 /// `boqpuf.insertdoortemplate`'s JSON parameters.
 const DOOR_TEMPLATE_PARAMS: &str = "{at: [x,y], attribs?: {TAG: value} (override one or more of \
@@ -1339,14 +1341,14 @@ mod tests {
         let doc = s.doc().unwrap();
         let EntityKind::Insert(ins) = &doc.entity(h).unwrap().kind else { panic!("not an INSERT") };
         assert_eq!(ins.block, META_TEMPLATE_BLOCK);
-        assert_eq!(ins.attribs.len(), 9, "{:?}", ins.attribs);
+        assert_eq!(ins.attribs.len(), 10, "{:?}", ins.attribs);
         for (tag, default) in default_meta_attribs() {
             let a = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap_or_else(|| panic!("missing {tag}"));
             assert_eq!(a.text.value, default, "tag {tag}");
         }
     }
 
-    /// DXF reopen: the inserted instance's 9 ATTRIB tags/values survive a write+read round trip
+    /// DXF reopen: the inserted instance's 10 ATTRIB tags/values survive a write+read round trip
     /// through the real file format, not just the in-memory `Session`.
     #[test]
     fn inserttemplate_survives_a_dxf_reopen_with_every_attrib_intact() {
@@ -1358,7 +1360,7 @@ mod tests {
         let reopened = cadcraft_io::read_dxf(text.as_bytes()).expect("read dxf");
 
         let EntityKind::Insert(ins) = &reopened.entity(h).expect("the instance survives reopen").kind else { panic!("not an INSERT after reopen") };
-        assert_eq!(ins.attribs.len(), 9, "{:?}", ins.attribs);
+        assert_eq!(ins.attribs.len(), 10, "{:?}", ins.attribs);
         for (tag, default) in default_meta_attribs() {
             let a = ins.attribs.iter().find(|a| a.tag.eq_ignore_ascii_case(tag)).unwrap_or_else(|| panic!("missing {tag} after reopen"));
             assert_eq!(a.text.value, default, "tag {tag} after reopen");
@@ -1426,7 +1428,7 @@ mod tests {
             })
             .expect("no template instance was placed");
         assert_eq!((ins.insert.x, ins.insert.y), (250.0, 750.0));
-        assert_eq!(ins.attribs.len(), 9);
+        assert_eq!(ins.attribs.len(), 10);
     }
 
     /// Hostile/edge-case refusal: a missing `at` is a bad-params error, not a panic, and leaves

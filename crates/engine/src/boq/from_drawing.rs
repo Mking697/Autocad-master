@@ -13,14 +13,16 @@
 //!   drawing — the same mechanism real drafters already use to tag equipment, not a new drawing
 //!   feature. One ATTRIB per field, tag names case-insensitive: `NAME`, `H`, `WALLTH`, `CEILTH`,
 //!   `MODULE`, `CORNERLEG`, `MINPANELWIDTH`, `MAXSPLITPIECES`; `BALANCEPIECES`,
-//!   `LCUT` (`"true"`/`"false"`), `BOQGROUP`, `FLOORTH`, `FLOORDESC`, `SHAREDSIDES` are optional.
-//!   `SHAREDSIDES` marks a wall this room doesn't own (an adjoining room already counted its
-//!   panels) without redrawing anything: a comma/space-separated list of `N`/`S`/`E`/`W`
-//!   (case-insensitive) — each edge is classified by which cardinal direction its own outward
-//!   normal (from the boundary's own centroid to the edge's midpoint) points closest to, so this
-//!   works for the common axis-aligned room without needing to know `boundary`'s own vertex
-//!   order; an edge whose own side isn't listed stays normally owned. A letter that isn't one of
-//!   N/S/E/W is a hard [`FromDrawingError::BadSharedSide`], never silently ignored.
+//!   `LCUT` (`"true"`/`"false"`), `BOQGROUP`, `FLOORTH`, `FLOORDESC`, `SHAREDSIDES`,
+//!   `BUTTJOINTSIDES` are optional. `SHAREDSIDES`/`BUTTJOINTSIDES` mark a wall this room doesn't
+//!   own, or a wall that's a butt joint, without redrawing anything: a comma/space-separated list
+//!   of `N`/`S`/`E`/`W` (case-insensitive) — each edge is classified by which cardinal direction
+//!   its own outward normal (from the boundary's own centroid to the edge's midpoint) points
+//!   closest to, so this works for the common axis-aligned room without needing to know
+//!   `boundary`'s own vertex order; an edge whose own side isn't listed stays normally
+//!   owned/non-butt-joint. A letter that isn't one of N/S/E/W is a hard
+//!   [`FromDrawingError::BadSharedSide`]/[`FromDrawingError::BadButtJointSide`], never silently
+//!   ignored.
 //! - `meta` itself is optional: a room drawn as just a dimensioned boundary (no attributed block
 //!   at all — the common case for a quick right-click BOQ off a plain outline) falls back to
 //!   [`DEFAULT_META`]'s own shop defaults (2590mm height, 120mm wall/ceiling, 1180mm module, 300mm
@@ -53,15 +55,16 @@
 //!
 //! Not read from the drawing (state these as `edgeOverrides`/`vertexOverrides` in `fromDrawing`
 //! itself — see [`DrawingRoomParams`] — rather than redrawing anything, since no drawing
-//! convention is agreed for them yet): butt joints, cut (non-90°) corners, the
+//! convention is agreed for them yet): cut (non-90°) corners, the
 //! through-wall choice at a re-entrant corner, per-edge panel splits. These merge onto whatever
-//! the boundary/doors already produced (a stated `buttJoint` sets that flag; a stated
+//! the boundary/doors already produced (a stated
 //! `door` on an edge overrides what auto-detection found there; edges/vertices are addressed by
 //! their index in `boundary`'s own vertex order, same as a hand-written `RoomOutline`). Shared
-//! walls are the one exception that CAN be read straight from the drawing now, via the `meta`
-//! block's own `SHAREDSIDES` attribute (above) — `edgeOverrides.shared` still exists for a caller
-//! that wants to state it by exact edge index instead, and still wins where both are given (merged
-//! on top of whatever `SHAREDSIDES` already set).
+//! walls and butt joints are the two exceptions that CAN be read straight from the drawing now,
+//! via the `meta` block's own `SHAREDSIDES`/`BUTTJOINTSIDES` attributes (above) —
+//! `edgeOverrides.shared`/`.buttJoint` still exist for a caller that wants to state either by
+//! exact edge index instead, and still win where both are given (merged on top of whatever the
+//! attribute already set).
 
 use std::collections::BTreeMap;
 
@@ -97,15 +100,15 @@ struct DefaultMeta {
 const DEFAULT_META: DefaultMeta =
     DefaultMeta { h: 2590.0, wall_th: 120.0, ceil_th: 120.0, module: 1180.0, corner_leg: 300.0, min_panel_width: 150.0, max_split_pieces: 2 };
 
-/// The 9 `meta` ATTRIB tags `boqpuf.inserttemplate` pre-fills (this module's own doc comment,
+/// The 10 `meta` ATTRIB tags `boqpuf.inserttemplate` pre-fills (this module's own doc comment,
 /// same order), each paired with the value `room_from_drawing` would use anyway if that tag were
 /// simply absent — i.e. [`DEFAULT_META`]'s own shop default, formatted as the plain decimal
 /// string an ATTRIB value holds. `NAME` has no shop default (it is the room's own name) and
-/// `SHAREDSIDES` has no default at all (a room's walls are all owned unless the drafter states
-/// otherwise) — both default to the empty string. Used by `boqpuf.inserttemplate` so a newly
-/// authored meta block is never out of step with what an absent block already means to this
-/// module — one source of truth for both.
-pub fn default_meta_attribs() -> [(&'static str, String); 9] {
+/// `SHAREDSIDES`/`BUTTJOINTSIDES` have no default at all (a room's walls are all owned, non-butt
+/// joint, unless the drafter states otherwise) — all three default to the empty string. Used by
+/// `boqpuf.inserttemplate` so a newly authored meta block is never out of step with what an
+/// absent block already means to this module — one source of truth for both.
+pub fn default_meta_attribs() -> [(&'static str, String); 10] {
     [
         ("NAME", String::new()),
         ("H", format!("{:.0}", DEFAULT_META.h)),
@@ -116,6 +119,7 @@ pub fn default_meta_attribs() -> [(&'static str, String); 9] {
         ("MINPANELWIDTH", format!("{:.0}", DEFAULT_META.min_panel_width)),
         ("MAXSPLITPIECES", DEFAULT_META.max_split_pieces.to_string()),
         ("SHAREDSIDES", String::new()),
+        ("BUTTJOINTSIDES", String::new()),
     ]
 }
 
@@ -256,6 +260,8 @@ pub enum FromDrawingError {
     LineTrace(#[from] super::line_trace::LineTraceError),
     #[error("{0:?}'s `SHAREDSIDES` attribute {1:?} has an unrecognised side {2:?} (use N, S, E, W, comma or space separated)")]
     BadSharedSide(Handle, String, String),
+    #[error("{0:?}'s `BUTTJOINTSIDES` attribute {1:?} has an unrecognised side {2:?} (use N, S, E, W, comma or space separated)")]
+    BadButtJointSide(Handle, String, String),
     #[error(transparent)]
     Plan(#[from] PlanError),
 }
@@ -369,6 +375,27 @@ fn shared_side_edges(meta_h: Handle, raw: &str, points: &[(f64, f64)]) -> FResul
         let side = tok.to_ascii_uppercase();
         if !matches!(side.as_str(), "N" | "S" | "E" | "W") {
             return Err(FromDrawingError::BadSharedSide(meta_h, raw.to_string(), tok.to_string()));
+        }
+        let want = side.chars().next().unwrap_or('N');
+        for i in 0..n {
+            if edge_cardinal(points, i) == want {
+                out.push(i);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Same shape as [`shared_side_edges`], for the `BUTTJOINTSIDES` `meta` attribute: marks every
+/// matching edge's whole wall as a butt joint (wider outer blank, narrower inner — see
+/// [`EdgeOverride::butt_joint`]) straight from the drawing, same reasoning as `SHAREDSIDES`.
+fn butt_joint_side_edges(meta_h: Handle, raw: &str, points: &[(f64, f64)]) -> FResult<Vec<usize>> {
+    let n = points.len();
+    let mut out = Vec::new();
+    for tok in raw.split([',', ' ', ';']).map(str::trim).filter(|t| !t.is_empty()) {
+        let side = tok.to_ascii_uppercase();
+        if !matches!(side.as_str(), "N" | "S" | "E" | "W") {
+            return Err(FromDrawingError::BadButtJointSide(meta_h, raw.to_string(), tok.to_string()));
         }
         let want = side.chars().next().unwrap_or('N');
         for i in 0..n {
@@ -583,6 +610,14 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
     {
         for i in shared_side_edges(meta_h, raw, &points)? {
             edges.entry(i).or_default().shared = true;
+        }
+    }
+    if let Some((meta_h, e)) = meta_e
+        && let Some(raw) = attrib(e, "BUTTJOINTSIDES")
+        && !raw.trim().is_empty()
+    {
+        for i in butt_joint_side_edges(meta_h, raw, &points)? {
+            edges.entry(i).or_default().butt_joint = true;
         }
     }
     if let Some(overrides) = &p.edge_overrides {
@@ -1006,6 +1041,39 @@ mod tests {
         .unwrap();
         let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
         assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::BadSharedSide(_, _, _))));
+    }
+
+    /// `BUTTJOINTSIDES` is the same drawing-native mechanism as `SHAREDSIDES`, for the other edge
+    /// flag a 2D outline can't carry: marks a wall as a butt joint (wider outer blank, narrower
+    /// inner) straight from the meta block, no `edgeOverrides` JSON needed.
+    #[test]
+    fn buttjointsides_meta_attribute_marks_the_wests_wall_a_butt_joint() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(meta, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.attribs.push(attrib("BUTTJOINTSIDES", "W"));
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        let outline = room.outline.as_ref().unwrap();
+        assert!(outline.edges.get(&3).unwrap().butt_joint, "west must be marked a butt joint");
+        assert!(!outline.edges.get(&3).unwrap().shared, "BUTTJOINTSIDES must not also mark it shared");
+    }
+
+    /// Same hard-error contract as `SHAREDSIDES`'s own unrecognised-letter test.
+    #[test]
+    fn buttjointsides_with_an_unrecognised_letter_is_a_clear_error_not_silently_ignored() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        doc.modify_entity(meta, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.attribs.push(attrib("BUTTJOINTSIDES", "Q"));
+            }
+        })
+        .unwrap();
+        let p = DrawingRoomParams { boundary, meta: Some(meta), ..Default::default() };
+        assert!(matches!(room_from_drawing(&doc, &p), Err(FromDrawingError::BadButtJointSide(_, _, _))));
     }
 
     #[test]
