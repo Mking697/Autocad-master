@@ -234,6 +234,12 @@ pub enum FromDrawingError {
     DoorNotOnWall(Handle, f64),
     #[error("more than {MAX_DOOR_CANDIDATES} entities in the boundary's own space")]
     TooManyCandidates,
+    #[error("`boundaryLines` must have at least one handle")]
+    NoLineHandles,
+    #[error("{0:?} must be a LINE entity, found {1}")]
+    NotLine(Handle, &'static str),
+    #[error("couldn't trace a closed room boundary from `boundaryLines`: {0}")]
+    LineTrace(#[from] super::line_trace::LineTraceError),
     #[error(transparent)]
     Plan(#[from] PlanError),
 }
@@ -243,8 +249,24 @@ type FResult<T> = std::result::Result<T, FromDrawingError>;
 /// What to read from the drawing, and how.
 #[derive(Clone, Debug, Default)]
 pub struct DrawingRoomParams {
-    /// A closed LWPOLYLINE: the room's external envelope.
+    /// A closed LWPOLYLINE: the room's external envelope. Ignored for geometry when
+    /// `boundary_lines` is given instead -- still used in that case to find which `Space`
+    /// (model/paper) auto-detected doors/flashing are searched in, so set it to one of
+    /// `boundary_lines`' own handles (any of them; they're all in the same space by construction).
     pub boundary: Handle,
+    /// When given, the room's boundary is reconstructed by chaining these LINE entities' own
+    /// endpoints into one closed polygon (see `line_trace::polygon_from_lines`) instead of
+    /// reading `boundary` as a closed polyline -- for a real customer drawing whose walls were
+    /// drawn as individual, unconnected lines (this module's own doc comment documents this as
+    /// the common case for a drawing opened by the owner's own client, not authored in CADCraft).
+    /// Every handle must name a `Line` entity; the set must chain into exactly one closed loop
+    /// (see [`LineTraceError`](super::line_trace::LineTraceError)) -- a selection that's missing
+    /// a segment, has a stray extra one, or spans more than one room is a hard, explicit error,
+    /// never a guessed/partial boundary.
+    pub boundary_lines: Option<Vec<Handle>>,
+    /// Endpoint-snap tolerance for `boundary_lines`, mm (default 1.0 -- a typical hand-drawn
+    /// file's own rounding, not a real gap). Ignored when `boundary_lines` is `None`.
+    pub line_tolerance: Option<f64>,
     /// An attributed block reference carrying the room-level numbers (required).
     pub meta: Option<Handle>,
     /// Door block references, given explicitly; `None` auto-detects every attributed INSERT in
@@ -301,12 +323,37 @@ fn boundary_points(doc: &Drawing, h: Handle, scale: f64) -> FResult<Vec<(f64, f6
     }
 }
 
+/// Default endpoint-snap tolerance for [`DrawingRoomParams::boundary_lines`], mm -- a typical
+/// hand-drawn file's own rounding, not a real gap a drafter meant to leave.
+const DEFAULT_LINE_TOLERANCE: f64 = 1.0;
+
+/// Reads each of `handles` as a `Line` entity and chains them into one closed boundary polygon
+/// (`line_trace::polygon_from_lines`) -- the `boundary_lines` counterpart to [`boundary_points`].
+fn boundary_points_from_lines(doc: &Drawing, handles: &[Handle], scale: f64, tolerance: Option<f64>) -> FResult<Vec<(f64, f64)>> {
+    if handles.is_empty() {
+        return Err(FromDrawingError::NoLineHandles);
+    }
+    let mut segments = Vec::with_capacity(handles.len());
+    for &h in handles {
+        let e = get_entity(doc, h)?;
+        match &e.kind {
+            EntityKind::Line(l) => segments.push(((l.a.x * scale, l.a.y * scale), (l.b.x * scale, l.b.y * scale))),
+            other => return Err(FromDrawingError::NotLine(h, other.type_name())),
+        }
+    }
+    let tol = tolerance.filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(DEFAULT_LINE_TOLERANCE);
+    Ok(super::line_trace::polygon_from_lines(&segments, tol)?)
+}
+
 /// Build a [`RoomSpec`] from the drawing per `p`. The result still needs `compile_walls` done (it
 /// already is: `outline` and `walls` are both populated), so it can go straight into a `BOQPUF`
 /// job/room.
 pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSpec> {
     let scale = p.scale.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
-    let points = boundary_points(doc, p.boundary, scale)?;
+    let points = match &p.boundary_lines {
+        Some(handles) => boundary_points_from_lines(doc, handles, scale, p.line_tolerance)?,
+        None => boundary_points(doc, p.boundary, scale)?,
+    };
 
     let (min_x, max_x) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), pt| (mn.min(pt.0), mx.max(pt.0)));
     let (min_y, max_y) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), pt| (mn.min(pt.1), mx.max(pt.1)));

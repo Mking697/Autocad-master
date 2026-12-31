@@ -311,9 +311,29 @@ fn parse_job(s: &Session, p: &Value) -> Result<JobSpec> {
     }
 }
 
-/// `fromDrawing.{boundary, meta?, doors?, doorTol?, scale?, edgeOverrides?, vertexOverrides?}`.
+/// `fromDrawing.{boundary|boundaryLines, meta?, doors?, doorTol?, scale?, lineTolerance?,
+/// edgeOverrides?, vertexOverrides?}`. Exactly one of `boundary` (a closed-LWPOLYLINE handle) or
+/// `boundaryLines` (an array of LINE handles chained into a closed loop) must give the room's
+/// geometry -- `boundaryLines` is for a real customer drawing whose walls are individual,
+/// unconnected lines rather than one closed polyline (see `from_drawing`'s own doc comment).
 fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> {
-    let boundary = handle_param(v, "boundary").ok_or_else(|| bad(cmd, "`fromDrawing.boundary` (handle) is required"))?;
+    let boundary_lines = match v.get("boundaryLines") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|x| handle_value(x).ok_or_else(|| bad(cmd, "`fromDrawing.boundaryLines` must be an array of handles")))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Some(v) => return Err(bad(cmd, format!("`fromDrawing.boundaryLines` must be an array of handles, got {v}"))),
+    };
+    let boundary = match (handle_param(v, "boundary"), &boundary_lines) {
+        (Some(h), _) => h,
+        (None, Some(lines)) => *lines.first().ok_or_else(|| bad(cmd, "`fromDrawing.boundaryLines` must not be empty"))?,
+        (None, None) => {
+            return Err(bad(cmd, "either `fromDrawing.boundary` (handle) or `fromDrawing.boundaryLines` (array of handles) is required"));
+        }
+    };
+    let line_tolerance = v.get("lineTolerance").and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0);
     let meta = handle_param(v, "meta");
     let doors = match v.get("doors") {
         None | Some(Value::Null) => None,
@@ -343,7 +363,7 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
         None | Some(Value::Null) => None,
         Some(ov) => Some(serde_json::from_value(ov.clone()).map_err(|e| bad(cmd, format!("`fromDrawing.vertexOverrides`: {e}")))?),
     };
-    Ok(DrawingRoomParams { boundary, meta, doors, flashing, door_tol, scale, edge_overrides, vertex_overrides })
+    Ok(DrawingRoomParams { boundary, boundary_lines, line_tolerance, meta, doors, flashing, door_tol, scale, edge_overrides, vertex_overrides })
 }
 
 /// If `room` has a `fromDrawing` key, build the base room from the current drawing and let every
@@ -718,6 +738,80 @@ mod tests {
         let err = s.execute("boqpuf", &json!({ "room": room_json(), "categories": ["ceiling", "attic"] })).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("attic"), "{msg}");
+    }
+
+    /// `boundaryLines` reconstructs a room's boundary from individual LINE entities (no closed
+    /// LWPOLYLINE at all) — the real customer-drawing shape confirmed on `HK-272-(A3-S2).dwg`
+    /// (its walls are 138 unconnected lines, not one joined polyline). Proves the whole chain:
+    /// JSON parsing of `boundaryLines`, `room_from_drawing`'s line-tracing path, and a real BOQ
+    /// with real wall panel rows coming out the other end — not just that parsing succeeds.
+    #[test]
+    fn from_drawing_boundary_lines_reads_a_room_with_no_polyline_at_all() {
+        use cadcraft_doc::{Insert, Line};
+
+        let mut s = Session::new();
+        let rect = [(0.0, 0.0), (3050.0, 0.0), (3050.0, 4575.0), (0.0, 4575.0)];
+        let line_handles: Vec<Value> = (0..4)
+            .map(|i| {
+                let a = rect[i];
+                let b = rect[(i + 1) % 4];
+                let h = s.add_entity(EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })).unwrap();
+                json!(h.hex())
+            })
+            .collect();
+        let meta = s
+            .add_entity(EntityKind::Insert(Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![
+                    door_attrib("NAME", "Freezer Room"),
+                    door_attrib("H", "2590"),
+                    door_attrib("WALLTH", "120"),
+                    door_attrib("CEILTH", "120"),
+                    door_attrib("MODULE", "1180"),
+                    door_attrib("CORNERLEG", "300"),
+                    door_attrib("MINPANELWIDTH", "150"),
+                    door_attrib("MAXSPLITPIECES", "2"),
+                ],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+
+        let r = s.execute("boqpuf", &json!({ "room": { "fromDrawing": { "boundaryLines": line_handles, "meta": meta.hex() } } })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "expected real wall/corner/ceiling/floor rows, got none: {r}");
+        let total_qty: i64 = rows.iter().filter_map(|row| row.get("panelQty").and_then(Value::as_i64)).sum();
+        assert!(total_qty > 0, "{r}");
+    }
+
+    /// A selection of lines that doesn't actually close into one loop is a clear
+    /// `bad params` error naming the real cause, never a silently wrong/partial BOQ.
+    #[test]
+    fn from_drawing_boundary_lines_that_dont_close_is_a_clear_error() {
+        use cadcraft_doc::Line;
+
+        let mut s = Session::new();
+        // Only 3 of the 4 sides of a rectangle, with no wraparound back to the start -- a
+        // genuinely open run (not a smaller closed shape like a triangle).
+        let rect = [(0.0, 0.0), (3050.0, 0.0), (3050.0, 4575.0), (0.0, 4575.0)];
+        let line_handles: Vec<Value> = (0..3)
+            .map(|i| {
+                let a = rect[i];
+                let b = rect[i + 1];
+                let h = s.add_entity(EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })).unwrap();
+                json!(h.hex())
+            })
+            .collect();
+
+        let err = s.execute("boqpuf", &json!({ "room": { "fromDrawing": { "boundaryLines": line_handles } } })).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.to_lowercase().contains("close") || msg.to_lowercase().contains("boundarylines"), "{msg}");
     }
 
     /// `categories` must also filter a door's own rows out when not asked for, and keep only
