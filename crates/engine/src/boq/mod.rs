@@ -18,6 +18,7 @@ pub mod rules;
 pub mod split;
 pub mod types;
 
+pub(crate) use build::totals_of;
 pub use build::{build_job, build_room_block};
 pub use flashing::{JobFlashing, RoomFlashing, job_flashing, room_flashing};
 pub use from_drawing::{

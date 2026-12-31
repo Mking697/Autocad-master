@@ -22,8 +22,8 @@ use super::curves::{handle_param, handle_value};
 use super::table::make_table;
 use super::{CommandSpec, bad, point_param, point_req, str_param};
 use crate::boq::{
-    BoqBlock, DrawingRoomParams, JobSpec, RoomFlashing, RoomSpec, build_job, compile_walls, default_door_attribs, default_flashing_attribs,
-    default_meta_attribs, room_flashing, room_from_drawing,
+    BoqBlock, BoqCategory, DrawingRoomParams, JobSpec, RoomFlashing, RoomSpec, build_job, compile_walls, default_door_attribs,
+    default_flashing_attribs, default_meta_attribs, room_flashing, room_from_drawing, totals_of,
 };
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
@@ -39,7 +39,13 @@ pub(super) const PARAMS: &str = "{job?: JobSpec, room?: RoomSpec (either one; `r
     `cadcraft_engine::boq::from_drawing`'s doc comment for the drawing convention; any other key \
     alongside `fromDrawing` overrides that one field on top of what was read), \
     density?: number (default 40, PUF chemical density kg/m3; ignored when `job` \
-    already states it), at?: [x,y] (insert one printed table per room, stacked downward), \
+    already states it), categories?: [\"wall\"|\"ceiling\"|\"floor\"|\"door\", ...] (omit for every \
+    category, the previous/default behaviour; when given, every block's rows AND totals are \
+    filtered down to just these systems before being returned/inserted/exported — e.g. a \
+    selection that is only a wall-layout drawing can ask for `[\"wall\"]` and get a wall-only BOQ \
+    even though the room spec still states a floor/ceiling/door, since those are one coupled \
+    geometry computation, not independently selectable drawing entities), \
+    at?: [x,y] (insert one printed table per room, stacked downward), \
     exportCsv?: path, exportXlsx?: path (a real .xlsx workbook, same shop columns; native: \
     written to that path; web: delivered as a browser download named after it)} → \
     {blocks: [{title, spec, rows: [...], totals}], flashing: [{room, rows, totalRmtr}], \
@@ -530,11 +536,53 @@ fn deliver_to_browser(cmd: &str, path: &str, mime: &str, bytes: &[u8]) -> Result
     deliver(name, mime, bytes).map_err(|e| bad(cmd, format!("{name}: {e}")))
 }
 
+/// `categories` (an array of `"wall"`/`"ceiling"`/`"floor"`/`"door"` strings, any case) if given,
+/// else `None` (meaning "no filter", the unchanged previous behaviour).
+fn parse_categories(p: &Value) -> Result<Option<Vec<BoqCategory>>> {
+    let Some(v) = p.get("categories") else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = v.as_array() else { return Err(bad("boqpuf", format!("`categories` must be an array of strings, got {v}"))) };
+    arr.iter()
+        .map(|c| {
+            let Some(s) = c.as_str() else { return Err(bad("boqpuf", format!("`categories` must be an array of strings, got {c}"))) };
+            match s.to_ascii_lowercase().as_str() {
+                "wall" => Ok(BoqCategory::Wall),
+                "ceiling" | "roof" => Ok(BoqCategory::Ceiling),
+                "floor" => Ok(BoqCategory::Floor),
+                "door" => Ok(BoqCategory::Door),
+                other => Err(bad("boqpuf", format!("`categories`: unknown category {other:?} (expected wall, ceiling, floor or door)"))),
+            }
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+/// `None` returns `blocks` unchanged (every row, matching every caller from before this filter
+/// existed); `Some(list)` drops every row whose [`BoqCategory`] isn't in `list` from every block
+/// and recomputes that block's totals from what's left — a block left with zero rows is still
+/// returned (empty table, zero totals) rather than removed, so the caller always sees one entry
+/// per room/group it asked for, not a silently shorter list.
+fn filter_categories(blocks: Vec<BoqBlock>, categories: Option<&[BoqCategory]>) -> Vec<BoqBlock> {
+    let Some(categories) = categories else { return blocks };
+    blocks
+        .into_iter()
+        .map(|b| {
+            let rows: Vec<_> = b.rows.into_iter().filter(|r| categories.contains(&r.category)).collect();
+            let totals = totals_of(&rows);
+            BoqBlock { rows, totals, ..b }
+        })
+        .collect()
+}
+
 fn run_boqpuf(s: &mut Session, p: &Value) -> Result<Value> {
     let mut job = parse_job(s, p)?;
     job.rooms = job.rooms.into_iter().map(with_compiled_walls).collect::<Result<_>>()?;
 
     let blocks = build_job(&job).map_err(|e| bad("boqpuf", e))?;
+    let categories = parse_categories(p)?;
+    let blocks = filter_categories(blocks, categories.as_deref());
     let flashing: Vec<RoomFlashing> =
         job.rooms.iter().map(room_flashing).collect::<std::result::Result<_, String>>().map_err(|e| bad("boqpuf", e))?;
 
@@ -604,6 +652,146 @@ mod tests {
         assert_eq!(r["flashing"].as_array().unwrap().len(), 1);
         assert!(r["tableHandles"].is_null());
         assert!(r["csvPath"].is_null());
+    }
+
+    /// No `categories` at all (the field omitted) must behave exactly as before this filter
+    /// existed — every row, same totals as a plain `{"room": ...}` call.
+    #[test]
+    fn omitting_categories_shows_every_row_unchanged() {
+        let mut s = Session::new();
+        let baseline = s.execute("boqpuf", &json!({ "room": room_json() })).unwrap();
+        let filtered = s.execute("boqpuf", &json!({ "room": room_json(), "categories": null })).unwrap();
+        assert_eq!(baseline["blocks"], filtered["blocks"], "a null/omitted categories must change nothing");
+    }
+
+    /// `categories: ["wall"]` on a room with wall + floor + ceiling rows (no door in this
+    /// fixture) keeps only the wall-system rows (outer/inner/corner panels) and drops floor and
+    /// ceiling/roof rows, with totals recomputed from just what's left (strictly less than the
+    /// unfiltered totals, since floor/ceiling/corner panels are real quantity this room has).
+    #[test]
+    fn categories_wall_only_drops_floor_and_ceiling_rows() {
+        let mut s = Session::new();
+        let baseline = s.execute("boqpuf", &json!({ "room": room_json() })).unwrap();
+        let r = s.execute("boqpuf", &json!({ "room": room_json(), "categories": ["wall"] })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "a wall-having room must still print wall rows");
+        for row in rows {
+            let desc = row["desc"].as_str().unwrap_or_default();
+            assert!(desc.contains("Wall") || desc.contains("Corner"), "a wall-only filter must never include a non-wall row: {row:?}");
+        }
+        let baseline_qty = baseline["blocks"][0]["totals"]["panelQty"].as_u64().unwrap();
+        let filtered_qty = r["blocks"][0]["totals"]["panelQty"].as_u64().unwrap();
+        assert!(filtered_qty > 0 && filtered_qty < baseline_qty, "filtered={filtered_qty} baseline={baseline_qty}");
+    }
+
+    /// `categories: ["floor"]` keeps only the floor row(s) and nothing else — proves the filter
+    /// isn't just "wall minus something", it genuinely isolates one system at a time.
+    #[test]
+    fn categories_floor_only_keeps_just_the_floor_row() {
+        let mut s = Session::new();
+        let r = s.execute("boqpuf", &json!({ "room": room_json(), "categories": ["floor"] })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0]["desc"].as_str().unwrap_or_default().to_lowercase().contains("floor"), "{rows:?}");
+    }
+
+    /// An empty `categories` array is a valid, deliberate "show nothing" (the dialog itself warns
+    /// the user about this state rather than refusing it) — every block still comes back, just
+    /// with zero rows and zero totals, not an error.
+    #[test]
+    fn empty_categories_array_means_every_row_is_hidden_not_an_error() {
+        let mut s = Session::new();
+        let r = s.execute("boqpuf", &json!({ "room": room_json(), "categories": [] })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(r["blocks"][0]["totals"]["panelQty"], json!(0));
+    }
+
+    /// An unrecognized category string is a clear `bad params` error, not a silent no-op or a
+    /// panic — the same contract every other malformed-enum-ish param in this command has.
+    #[test]
+    fn unknown_category_value_is_a_bad_params_error_not_a_panic() {
+        let mut s = Session::new();
+        let err = s.execute("boqpuf", &json!({ "room": room_json(), "categories": ["ceiling", "attic"] })).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("attic"), "{msg}");
+    }
+
+    /// `categories` must also filter a door's own rows out when not asked for, and keep only
+    /// them when it is — exercised through the real `fromDrawing` path (unlike `room_json()`,
+    /// which has no door) so this covers the door system genuinely, not a hand-typed stand-in.
+    #[test]
+    fn categories_door_only_keeps_just_the_door_rows() {
+        use cadcraft_doc::{Insert, LwPolyline};
+        use cadcraft_geom::{PolyVertex, Vec2, Vec3};
+
+        let mut s = Session::new();
+        let boundary = s
+            .add_entity(EntityKind::LwPolyline(LwPolyline {
+                vertices: vec![
+                    PolyVertex { p: Vec2::new(0.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3050.0, 0.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(3050.0, 4575.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(0.0, 4575.0), ..Default::default() },
+                ],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }))
+            .unwrap();
+        let meta = s
+            .add_entity(EntityKind::Insert(Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![
+                    door_attrib("NAME", "Freezer Room"),
+                    door_attrib("H", "2590"),
+                    door_attrib("WALLTH", "120"),
+                    door_attrib("CEILTH", "120"),
+                    door_attrib("MODULE", "1180"),
+                    door_attrib("CORNERLEG", "300"),
+                    door_attrib("MINPANELWIDTH", "150"),
+                    door_attrib("MAXSPLITPIECES", "2"),
+                ],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+        let door = s
+            .add_entity(EntityKind::Insert(Insert {
+                block: "PUF_DOOR".into(),
+                insert: Vec3::new(2600.0, 0.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![door_attrib("CLEARW", "860"), door_attrib("CLEARH", "1980"), door_attrib("MODULEW", "1180")],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+
+        let r = s
+            .execute(
+                "boqpuf",
+                &json!({
+                    "room": {"fromDrawing": {"boundary": boundary.hex(), "meta": meta.hex(), "doors": [door.hex()]}},
+                    "categories": ["door"],
+                }),
+            )
+            .expect("boqpuf with fromDrawing and a door category filter");
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "the room genuinely has a door, so a door-only filter must still print its rows");
+        for row in rows {
+            assert_eq!(row["category"], json!("door"), "a door-only filter must never include a wall/floor/ceiling row: {row:?}");
+        }
     }
 
     #[test]

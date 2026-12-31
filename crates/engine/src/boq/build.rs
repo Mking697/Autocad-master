@@ -123,6 +123,7 @@ fn build_room_block_and_standalone_door(room: &RoomSpec, density: Mm) -> Result<
                 area_sqmt: a,
                 chem_weight: weight(a, room.floor.th, density),
                 skin: Some(skin_label(&floor_skin.outer)),
+                category: BoqCategory::Floor,
                 ..Default::default()
             });
         } else {
@@ -145,6 +146,7 @@ fn build_room_block_and_standalone_door(room: &RoomSpec, density: Mm) -> Result<
                     area_sqmt: a,
                     chem_weight: weight(a, room.floor.th, density),
                     skin: Some(skin_label(&floor_skin.outer)),
+                    category: BoqCategory::Floor,
                 });
             }
         }
@@ -166,6 +168,7 @@ fn build_room_block_and_standalone_door(room: &RoomSpec, density: Mm) -> Result<
                 area_sqmt: a,
                 chem_weight: weight(a, room.ceil_th, density),
                 skin: Some(skin_label(&ceil_skin.outer)),
+                category: BoqCategory::Ceiling,
                 ..Default::default()
             });
         }
@@ -325,6 +328,7 @@ fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l
             area_sqmt: a,
             chem_weight: weight(a, room.wall_th, density),
             skin: Some(skin_label(&top_skin.outer)),
+            category: BoqCategory::Door,
             ..Default::default()
         });
         let top_inner_l = if l_cut { l - room.ceil_th } else { l };
@@ -339,6 +343,7 @@ fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l
             area_sqmt: 0.0,
             chem_weight: 0.0,
             skin: Some(skin_label(&top_skin.inner)),
+            category: BoqCategory::Door,
             ..Default::default()
         });
     }
@@ -363,6 +368,7 @@ fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l
             area_sqmt: a,
             chem_weight: weight(a, room.wall_th, density),
             skin: Some(skin_label(&door_skin.inner)),
+            category: BoqCategory::Door,
             ..Default::default()
         });
         rows.push(BoqRow {
@@ -374,6 +380,7 @@ fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l
             area_sqmt: 0.0,
             chem_weight: 0.0,
             skin: Some(skin_label(&door_skin.outer)),
+            category: BoqCategory::Door,
             ..Default::default()
         });
         rows.push(BoqRow {
@@ -385,6 +392,7 @@ fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l
             area_sqmt: 0.0,
             chem_weight: 0.0,
             skin: Some(skin_label(&door_skin.outer)),
+            category: BoqCategory::Door,
             ..Default::default()
         });
         rows.push(BoqRow {
@@ -396,6 +404,7 @@ fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l
             area_sqmt: 0.0,
             chem_weight: 0.0,
             skin: Some(skin_label(&door_skin.outer)),
+            category: BoqCategory::Door,
             ..Default::default()
         });
         rows.push(BoqRow {
@@ -405,6 +414,7 @@ fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l
             thk: room.wall_th,
             area_sqmt: 0.0,
             chem_weight: 0.0,
+            category: BoqCategory::Door,
             ..Default::default()
         });
     }
@@ -413,8 +423,9 @@ fn door_and_door_top_rows(room: &RoomSpec, layout: &RoomLayout, rs: &SkinPair, l
 }
 
 /// The simple per-column sum every block's totals already are — shared by a single room's own
-/// block and a combined group's merged rows.
-fn totals_of(rows: &[BoqRow]) -> BoqTotals {
+/// block and a combined group's merged rows, and by `cmd::boqpuf`'s `categories` filter when it
+/// recomputes totals after dropping some rows.
+pub(crate) fn totals_of(rows: &[BoqRow]) -> BoqTotals {
     rows.iter().fold(BoqTotals::default(), |t, r| BoqTotals {
         panel_qty: t.panel_qty + r.panel_qty.unwrap_or(0),
         ppgi_qty: t.ppgi_qty + r.ppgi_qty.unwrap_or(0),

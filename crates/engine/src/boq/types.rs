@@ -20,6 +20,24 @@ pub enum EndKind {
     Shared,
 }
 
+/// Which fabrication system a [`BoqRow`] belongs to — lets a caller ask for only the rows it
+/// actually needs (e.g. "this selection is just the wall layout drawing, I don't want floor/
+/// ceiling/door rows mixed in") without CADCraft needing to re-derive wall/floor/ceiling/door as
+/// independently selectable drawing entities: they stay one coupled computation from a room's
+/// outline (a floor/ceiling panel's size genuinely depends on the wall layout around it), and
+/// this tag is what a command-level `categories` filter (see `cmd::boqpuf::run_boqpuf`) keys on
+/// after the fact. Corner and butt-joint panels are `Wall` — they're part of the wall system
+/// (sized from `wallTh`, printed alongside the outer/inner wall rows), not a system of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoqCategory {
+    #[default]
+    Wall,
+    Ceiling,
+    Floor,
+    Door,
+}
+
 /// Per-edge input that geometry cannot carry: what the drawing calls this wall, where its door
 /// sits, and the two draftsman escapes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -357,6 +375,10 @@ pub struct BoqRow {
     pub chem_weight: f64,
     pub area_sqmt: f64,
     pub skin: Option<String>,
+    /// Which fabrication system this row belongs to (wall/ceiling/floor/door) — see
+    /// [`BoqCategory`]'s own doc comment. Defaults to `Wall` so JSON produced before this field
+    /// existed (or a caller that never set it) still deserializes.
+    pub category: BoqCategory,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

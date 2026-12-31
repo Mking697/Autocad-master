@@ -20,6 +20,7 @@
 //! with zero flashing blocks selected at all.
 
 use cadcraft_doc::{Entity, EntityKind, Handle};
+use cadcraft_engine::boq::BoqCategory;
 use cadcraft_geom::{Vec2, point_in_polygon};
 use egui::RichText;
 use serde_json::{Value, json};
@@ -29,6 +30,15 @@ use crate::CadApp;
 const PATH_ID: &str = "boqpuf_dialog_export_path";
 const XLSX_ID: &str = "boqpuf_dialog_export_xlsx";
 const MSG_ID: &str = "boqpuf_dialog_export_msg";
+const CAT_WALL_ID: &str = "boqpuf_dialog_cat_wall";
+const CAT_CEILING_ID: &str = "boqpuf_dialog_cat_ceiling";
+const CAT_FLOOR_ID: &str = "boqpuf_dialog_cat_floor";
+const CAT_DOOR_ID: &str = "boqpuf_dialog_cat_door";
+/// The selection this dialog last saw, as a sorted/deduped fingerprint — lets the category
+/// checkboxes re-seed themselves from the current selection's own elevation labels (see
+/// [`label_categories`]) exactly once per selection change, instead of either ignoring the
+/// drawing entirely or clobbering the user's own manual checkbox edits on every single frame.
+const CAT_SIG_ID: &str = "boqpuf_dialog_cat_selection_sig";
 
 fn has_attrib(e: &Entity, tag: &str) -> bool {
     matches!(&e.kind, EntityKind::Insert(ins) if ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case(tag)))
@@ -173,6 +183,54 @@ fn job_params(rooms: &Rooms) -> Value {
     json!({"job": {"jobNo": "", "density": 40.0, "rooms": list}})
 }
 
+/// Every distinct [`BoqCategory`] named by a TEXT/MTEXT label in the CURRENT SELECTION, by a
+/// simple keyword match on its own content ("CEILING"/"ROOF", "FLOOR", "DOOR", "WALL" — any
+/// case) — this is how a real sheet actually marks each elevation (e.g. "FREEZER ROOM — WALL
+/// LAYOUT" next to one drawing, "CEILING LAYOUT" next to another), so selecting just one
+/// elevation's own title along with its geometry is enough to tell which BOQ system the user
+/// wants without asking them to also tick a box. Empty when nothing in the selection carries one
+/// of these words (a plain boundary with no nearby title at all) — the dialog then falls back to
+/// every category, the same full-room BOQ as before this existed.
+fn label_categories(app: &CadApp) -> Vec<BoqCategory> {
+    let Ok(d) = app.session.doc() else { return Vec::new() };
+    let mut found: Vec<BoqCategory> = Vec::new();
+    let mut push = |c: BoqCategory| {
+        if !found.contains(&c) {
+            found.push(c);
+        }
+    };
+    for h in app.session.selection() {
+        let Some(e) = d.entity(h) else { continue };
+        let text = match &e.kind {
+            EntityKind::Text(t) => t.value.as_str(),
+            EntityKind::MText(t) => t.contents.as_str(),
+            _ => continue,
+        };
+        let upper = text.to_ascii_uppercase();
+        if upper.contains("CEILING") || upper.contains("ROOF") {
+            push(BoqCategory::Ceiling);
+        }
+        if upper.contains("FLOOR") {
+            push(BoqCategory::Floor);
+        }
+        if upper.contains("DOOR") {
+            push(BoqCategory::Door);
+        }
+        if upper.contains("WALL") {
+            push(BoqCategory::Wall);
+        }
+    }
+    found
+}
+
+/// A stable fingerprint of the current selection (sorted handles, formatted) — cheap to compare
+/// each frame, changes exactly when the selection does, regardless of order.
+fn selection_signature(app: &CadApp) -> String {
+    let mut handles: Vec<u64> = app.session.selection().iter().map(|h| h.0).collect();
+    handles.sort_unstable();
+    format!("{handles:?}")
+}
+
 /// Show the BOQPUF Check & Export dialog. Returns `None` always, same reasoning as the `boq`
 /// dialog: every interaction runs `boqpuf` itself through `app.run`.
 pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::Action {
@@ -184,6 +242,26 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
     let mut path = super::temp::<String>(ctx, PATH_ID).unwrap_or_else(|| "boqpuf.csv".to_string());
     let mut xlsx = super::temp::<bool>(ctx, XLSX_ID).unwrap_or(false);
     let mut msg = super::temp::<String>(ctx, MSG_ID);
+
+    // Re-seed the category checkboxes from the current selection's own elevation labels exactly
+    // once per selection change (see `label_categories`) — not every frame, or a manual uncheck
+    // the user just made would be stomped on the very next frame since the selection hasn't
+    // changed but the dialog still redraws continuously.
+    let sig = selection_signature(app);
+    let last_sig = super::temp::<String>(ctx, CAT_SIG_ID);
+    if last_sig.as_deref() != Some(sig.as_str()) {
+        let auto = label_categories(app);
+        let all_or = |c: BoqCategory| auto.is_empty() || auto.contains(&c);
+        super::set_temp(ctx, CAT_WALL_ID, all_or(BoqCategory::Wall));
+        super::set_temp(ctx, CAT_CEILING_ID, all_or(BoqCategory::Ceiling));
+        super::set_temp(ctx, CAT_FLOOR_ID, all_or(BoqCategory::Floor));
+        super::set_temp(ctx, CAT_DOOR_ID, all_or(BoqCategory::Door));
+        super::set_temp(ctx, CAT_SIG_ID, sig);
+    }
+    let mut cat_wall = super::temp::<bool>(ctx, CAT_WALL_ID).unwrap_or(true);
+    let mut cat_ceiling = super::temp::<bool>(ctx, CAT_CEILING_ID).unwrap_or(true);
+    let mut cat_floor = super::temp::<bool>(ctx, CAT_FLOOR_ID).unwrap_or(true);
+    let mut cat_door = super::temp::<bool>(ctx, CAT_DOOR_ID).unwrap_or(true);
 
     egui::Window::new("BOQPUF Check & Export").open(open).collapsible(false).resizable(true).default_width(640.0).show(ctx, |ui| {
         if rooms.pairs.is_empty() {
@@ -207,7 +285,26 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                 .color(egui::Color32::from_rgb(200, 140, 40)),
             );
         }
-        let params = job_params(&rooms);
+        ui.horizontal(|ui| {
+            ui.label("Categories:");
+            ui.checkbox(&mut cat_wall, "Wall");
+            ui.checkbox(&mut cat_ceiling, "Ceiling");
+            ui.checkbox(&mut cat_floor, "Floor");
+            ui.checkbox(&mut cat_door, "Door");
+        });
+        let categories: Vec<&str> = [(cat_wall, "wall"), (cat_ceiling, "ceiling"), (cat_floor, "floor"), (cat_door, "door")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+        let categories_json = json!(categories);
+        if categories.is_empty() {
+            ui.label(
+                RichText::new("No category selected \u{2014} every row is hidden until you tick at least one.")
+                    .color(egui::Color32::from_rgb(200, 140, 40)),
+            );
+        }
+        let mut params = job_params(&rooms);
+        params["categories"] = categories_json.clone();
         let result = app.run("boqpuf", params);
         match &result {
             Err(e) => {
@@ -246,6 +343,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
                     if ui.button("Export").clicked() {
                         let field = if xlsx { "exportXlsx" } else { "exportCsv" };
                         let mut params = job_params(&rooms);
+                        params["categories"] = categories_json.clone();
                         params[field] = json!(path.clone());
                         msg = Some(match app.run("boqpuf", params) {
                             Ok(_) => format!("Exported to {path}"),
@@ -264,6 +362,10 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
 
     super::set_temp(ctx, PATH_ID, path);
     super::set_temp(ctx, XLSX_ID, xlsx);
+    super::set_temp(ctx, CAT_WALL_ID, cat_wall);
+    super::set_temp(ctx, CAT_CEILING_ID, cat_ceiling);
+    super::set_temp(ctx, CAT_FLOOR_ID, cat_floor);
+    super::set_temp(ctx, CAT_DOOR_ID, cat_door);
     if let Some(m) = msg {
         super::set_temp(ctx, MSG_ID, m);
     }
@@ -519,5 +621,81 @@ mod tests {
         for rf in flashing_blocks {
             assert!(rf["totalRmtr"].as_f64().unwrap() > 2.0, "{rf}");
         }
+    }
+
+    /// A plain Text label drawn next to the room (e.g. the real customer sheets' own "WALL
+    /// LAYOUT"/"CEILING LAYOUT"/"FLOOR LAYOUT" titles) is enough on its own, selected alongside
+    /// the boundary, for `label_categories` to name exactly the one system it mentions.
+    #[test]
+    fn label_categories_finds_a_wall_layout_text_label() {
+        let mut h = harness();
+        let (b, m) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
+        let label = h
+            .app
+            .session
+            .add_entity(EntityKind::Text(Text {
+                insert: Vec3::new(0.0, 5000.0, 0.0),
+                align_pt: None,
+                height: 200.0,
+                value: "FREEZER ROOM - WALL LAYOUT".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: Default::default(),
+                valign: Default::default(),
+            }))
+            .unwrap();
+        select(&mut h, &[b, m, label]);
+        assert_eq!(label_categories(&h.app), vec![BoqCategory::Wall]);
+    }
+
+    /// No TEXT/MTEXT in the selection at all (a plain boundary + meta, the common case) means no
+    /// category is named — the dialog then falls back to every category, the same full-room BOQ
+    /// as before this feature existed.
+    #[test]
+    fn label_categories_is_empty_with_no_elevation_title_selected() {
+        let mut h = harness();
+        let (b, m) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
+        select(&mut h, &[b, m]);
+        assert!(label_categories(&h.app).is_empty());
+    }
+
+    /// Opening the dialog with a "CEILING LAYOUT" label in the selection seeds the checkboxes to
+    /// just Ceiling (every other box unticked) — proves the auto-detect actually reaches the
+    /// dialog's own persisted checkbox state, not just the standalone helper function.
+    #[test]
+    fn dialog_seeds_checkboxes_from_a_ceiling_label_in_the_selection() {
+        let mut h = harness();
+        let (b, m) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
+        let label = h
+            .app
+            .session
+            .add_entity(EntityKind::Text(Text {
+                insert: Vec3::new(0.0, 5000.0, 0.0),
+                align_pt: None,
+                height: 200.0,
+                value: "CEILING LAYOUT".into(),
+                rotation: 0.0,
+                width_factor: 1.0,
+                oblique: 0.0,
+                style: "Standard".into(),
+                halign: Default::default(),
+                valign: Default::default(),
+            }))
+            .unwrap();
+        select(&mut h, &[b, m, label]);
+
+        let ctx = egui::Context::default();
+        let mut open = true;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            dialog(&mut h.app, ui.ctx(), &mut open);
+        })
+        .drop_without_applying_deltas();
+
+        assert_eq!(super::super::temp::<bool>(&ctx, CAT_CEILING_ID), Some(true));
+        assert_eq!(super::super::temp::<bool>(&ctx, CAT_WALL_ID), Some(false));
+        assert_eq!(super::super::temp::<bool>(&ctx, CAT_FLOOR_ID), Some(false));
+        assert_eq!(super::super::temp::<bool>(&ctx, CAT_DOOR_ID), Some(false));
     }
 }
