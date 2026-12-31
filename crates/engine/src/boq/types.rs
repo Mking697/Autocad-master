@@ -95,6 +95,44 @@ pub struct RoomOutline {
     pub vertices: BTreeMap<usize, VertexOverride>,
 }
 
+/// A freestanding wall placed inside the room by hand — not part of the outline, so it opens no
+/// corner panel at either end and does not split the floor or ceiling. The estimator places it by
+/// clicking a point and typing its length and thickness (shop vocabulary: a "Piller Panel" is this
+/// — a single standalone column/partition wrapped in its own pair of panels).
+///
+/// `points` is a chain of two or more vertices, in the room's own local coordinates (same axes as
+/// [`RoomOutline::points`]) — two for a straight wall, more for one that bends. A bend is
+/// deliberately a plain butt join with no corner/mitre piece of its own, the same as two separate
+/// straight partitions that happen to touch (ported verbatim from the owner's own `Palen-Suite`
+/// reference, `core/types.ts`'s own `Partition`/`partitionSegments` — the shop's own words there:
+/// "simple butt-join... jaisa 2 alag seedhi partitions already touch kar sakti hain" — no shop
+/// decision exists for a mitred corner, so none is built here either).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Partition {
+    pub id: Option<String>,
+    /// Two or more vertices, in the room's own local coordinates.
+    pub points: Vec<Pt>,
+    pub thickness: Mm,
+    /// Skins on its two faces; each falls back to the room's own.
+    pub skin: Option<PartialSkinPair>,
+}
+
+/// One straight run of a partition's own vertex chain.
+pub struct PartitionSegment {
+    pub p1: Pt,
+    pub p2: Pt,
+    pub thickness: Mm,
+    pub skin: Option<PartialSkinPair>,
+}
+
+/// Explodes a partition's vertex chain into its straight runs — `points.len() - 1` segments for
+/// a chain of `points.len()` vertices (a 2-point partition is already exactly one segment).
+/// Matches `Palen-Suite`'s own `partitionSegments` field for field.
+pub fn partition_segments(p: &Partition) -> Vec<PartitionSegment> {
+    p.points.windows(2).map(|w| PartitionSegment { p1: w[0], p2: w[1], thickness: p.thickness, skin: p.skin.clone() }).collect()
+}
+
 /// One sheet material at one thickness — the skin on a face of a panel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SkinSpec {
@@ -213,6 +251,8 @@ pub struct RoomLabels {
     pub floor: String,
     pub door_top_outer: String,
     pub door_top_inner: String,
+    pub partition_outer: String,
+    pub partition_inner: String,
 }
 
 impl Default for RoomLabels {
@@ -332,6 +372,9 @@ pub struct RoomSpec {
     pub labels: Option<RoomLabels>,
     pub skin: Option<PartialSkinPair>,
     pub boq_group: Option<String>,
+    /// Freestanding walls placed inside the room by hand — see [`Partition`]. Never affects the
+    /// outline, the floor or the ceiling.
+    pub partitions: Vec<Partition>,
 }
 
 impl Default for RoomExt {

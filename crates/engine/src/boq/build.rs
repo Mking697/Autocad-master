@@ -281,6 +281,59 @@ fn build_room_block_and_standalone_door(room: &RoomSpec, density: Mm) -> Result<
         });
     }
 
+    // ---- internal partitions (freestanding "Piller Panel" walls) -----------
+    // A freestanding wall the estimator placed inside the room — see `Partition` in types.rs. It
+    // is not part of the outline, so it opens no corner panel and does not split the floor or
+    // ceiling; it is counted exactly like an ordinary wall panel pair (outer + inner, blank +40,
+    // inner set back by the L cut the same as any other wall), grouped by length and thickness so
+    // several identical ones print as one row with a quantity. Ported verbatim from Palen-Suite's
+    // own `core/boq.ts` "internal partitions" section.
+    if !room.partitions.is_empty() {
+        let mut map: BTreeMap<(i64, i64), (Mm, Mm, u32, Option<PartialSkinPair>)> = BTreeMap::new();
+        for seg in room.partitions.iter().flat_map(partition_segments) {
+            let len = ((seg.p2.0 - seg.p1.0).hypot(seg.p2.1 - seg.p1.1)).round();
+            if len < 1.0 || seg.thickness <= 0.0 {
+                continue; // still being placed/typed
+            }
+            let key = ((len * 1000.0).round() as i64, (seg.thickness * 1000.0).round() as i64);
+            map.entry(key).and_modify(|e| e.2 += 1).or_insert((len, seg.thickness, 1, seg.skin));
+        }
+        let mut grouped: Vec<(Mm, Mm, u32, Option<PartialSkinPair>)> = map.into_values().collect();
+        grouped.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (len, th, qty, p_skin) in grouped {
+            let skin = skin_of(p_skin.as_ref(), &rs);
+            let a = area(len, h, qty);
+            let p_inner_h = if l_cut { h - room.ceil_th } else { h };
+            rows.push(BoqRow {
+                desc: lbl.partition_outer.clone(),
+                panel_w: Some(len),
+                panel_l: Some(h),
+                blank_w: Some(blank(len)),
+                blank_l: Some(h),
+                panel_qty: Some(qty),
+                ppgi_qty: Some(qty),
+                thk: th,
+                area_sqmt: a,
+                chem_weight: weight(a, th, density),
+                skin: Some(skin_label(&skin.outer)),
+                ..Default::default()
+            });
+            rows.push(BoqRow {
+                desc: lbl.partition_inner.clone(),
+                panel_w: Some(len),
+                panel_l: Some(p_inner_h),
+                blank_w: Some(blank(len)),
+                blank_l: Some(p_inner_h),
+                ppgi_qty: Some(qty),
+                thk: th,
+                area_sqmt: 0.0,
+                chem_weight: 0.0,
+                skin: Some(skin_label(&skin.inner)),
+                ..Default::default()
+            });
+        }
+    }
+
     // ---- door top + door assembly --------------------------------------------
     let is_standalone = room.walls.iter().find_map(|w| w.door.as_ref()).is_some_and(|d| d.standalone);
     let door_rows = door_and_door_top_rows(room, &layout, &rs, l_cut, h, density)?;

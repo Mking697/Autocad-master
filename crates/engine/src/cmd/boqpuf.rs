@@ -682,6 +682,58 @@ mod tests {
         assert!(r["csvPath"].is_null());
     }
 
+    /// A freestanding "Piller Panel" partition inside the room (ported verbatim from
+    /// Palen-Suite's own `core/boq.ts`/`core/types.ts`): a 2-point straight partition produces
+    /// one "Partition Wall (Outer)"/"(Inner)" row pair, never touches the floor/ceiling/corner
+    /// counts, and two identical partitions (same length+thickness) group into one row with
+    /// `panelQty: 2`, not two separate rows.
+    #[test]
+    fn a_pillar_partition_adds_its_own_panel_pair_without_touching_the_outline() {
+        let mut s = Session::new();
+        let mut room = room_json();
+        room["partitions"] = json!([
+            {"points": [[1000.0, 1000.0], [1000.0, 2000.0]], "thickness": 80.0},
+            {"points": [[2000.0, 1000.0], [2000.0, 2000.0]], "thickness": 80.0},
+        ]);
+        let baseline = s.execute("boqpuf", &json!({ "room": room_json() })).unwrap();
+        let r = s.execute("boqpuf", &json!({ "room": room })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        let partition_rows: Vec<_> = rows.iter().filter(|row| row["desc"].as_str().unwrap_or_default().starts_with("Partition Wall")).collect();
+        assert_eq!(partition_rows.len(), 2, "one Outer + one Inner row for the grouped pair: {rows:?}");
+        let outer = partition_rows.iter().find(|row| row["desc"] == "Partition Wall (Outer)").expect("outer row");
+        assert_eq!(outer["panelQty"], json!(2), "both identical partitions must group into one row with qty 2");
+        assert_eq!(outer["panelW"], json!(1000.0), "panel width is the partition's own straight-line length");
+        assert_eq!(outer["thk"], json!(80.0), "partition thickness is its own, not the room's wallTh");
+
+        // Never touches the room's own outline-derived rows (floor/ceiling/corner counts).
+        let non_partition_totals = |rr: &Value| -> Vec<Value> {
+            rr["blocks"][0]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| !row["desc"].as_str().unwrap_or_default().starts_with("Partition Wall"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(non_partition_totals(&baseline), non_partition_totals(&r), "a partition must never change the room's own wall/floor/ceiling rows");
+    }
+
+    /// A partition with a zero/negative thickness, or two coincident points (zero length), is
+    /// "still being placed/typed" in the estimator's own UI (same escape the real Palen-Suite
+    /// engine documents) -- silently skipped, not a hard error and not a phantom panel row.
+    #[test]
+    fn a_partition_still_being_typed_contributes_no_row() {
+        let mut s = Session::new();
+        let mut room = room_json();
+        room["partitions"] = json!([
+            {"points": [[1000.0, 1000.0], [1000.0, 2000.0]], "thickness": 0.0},
+            {"points": [[1000.0, 1000.0], [1000.0, 1000.0]], "thickness": 80.0},
+        ]);
+        let r = s.execute("boqpuf", &json!({ "room": room })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        assert!(!rows.iter().any(|row| row["desc"].as_str().unwrap_or_default().starts_with("Partition Wall")), "{rows:?}");
+    }
+
     /// No `categories` at all (the field omitted) must behave exactly as before this filter
     /// existed — every row, same totals as a plain `{"room": ...}` call.
     #[test]
