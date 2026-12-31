@@ -793,6 +793,152 @@ mod tests {
         assert!(total_qty > 0, "{r}");
     }
 
+    /// The single most complete integration proof: a room with NO polyline at all (plain `Line`
+    /// entities, this file's own real customer-drawing shape), `SHAREDSIDES` on its own `meta`
+    /// block (no `edgeOverrides` JSON at all), and an un-attributed "DOOR 60"-named door found by
+    /// auto-detect (no explicit `doors` list) -- every "draw it yourself, select it, get a
+    /// correct BOQ" feature this engine shipped, combined in one real `boqpuf` call, not just
+    /// exercised in isolation by each step's own narrower test.
+    #[test]
+    fn line_soup_plus_sharedsides_plus_auto_detected_named_door_all_combine_correctly() {
+        use cadcraft_doc::{Block, EntityStore, Insert, Line};
+
+        let mut s = Session::new();
+        let doc = s.doc_mut().expect("a fresh session has a drawing");
+
+        let mut block = Block::new("DOOR 60");
+        let mut store = EntityStore::new();
+        store.push(Entity::new(doc.new_handle(), EntityKind::Line(Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(900.0, 0.0, 0.0) })));
+        block.entities = store;
+        doc.blocks.insert("DOOR 60".to_string(), std::sync::Arc::new(block));
+
+        let rect = [(0.0, 0.0), (3050.0, 0.0), (3050.0, 4575.0), (0.0, 4575.0)];
+        let line_handles: Vec<Value> = (0..4)
+            .map(|i| {
+                let a = rect[i];
+                let b = rect[(i + 1) % 4];
+                let h = doc.new_handle();
+                doc.model.push(Entity::new(h, EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })));
+                json!(h.hex())
+            })
+            .collect();
+
+        let meta_h = doc.new_handle();
+        doc.model.push(Entity::new(
+            meta_h,
+            EntityKind::Insert(Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![
+                    door_attrib("NAME", "Combined Room"),
+                    door_attrib("H", "2590"),
+                    door_attrib("WALLTH", "120"),
+                    door_attrib("CEILTH", "120"),
+                    door_attrib("MODULE", "1180"),
+                    door_attrib("CORNERLEG", "300"),
+                    door_attrib("MINPANELWIDTH", "150"),
+                    door_attrib("MAXSPLITPIECES", "2"),
+                    door_attrib("SHAREDSIDES", "W"),
+                ],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        ));
+
+        let door_h = doc.new_handle();
+        let mut door = Entity::new(
+            door_h,
+            EntityKind::Insert(Insert {
+                block: "DOOR 60".into(),
+                insert: Vec3::new(1500.0, 0.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        if let EntityKind::Insert(ins) = &mut door.kind {
+            ins.insert = Vec3::new(1500.0, 0.0, 0.0);
+        }
+        doc.model.push(door);
+
+        let r = s.execute("boqpuf", &json!({ "room": { "fromDrawing": { "boundaryLines": line_handles, "meta": meta_h.hex() } } })).unwrap();
+        let rows = r["blocks"][0]["rows"].as_array().unwrap();
+        let wall_qty: i64 =
+            rows.iter().filter(|row| row.get("category") == Some(&json!("wall"))).filter_map(|row| row.get("panelQty").and_then(Value::as_i64)).sum();
+        let door_rows = rows.iter().filter(|row| row.get("category") == Some(&json!("door"))).count();
+        let floor_rows = rows.iter().filter(|row| row.get("category") == Some(&json!("floor"))).count();
+        let ceiling_rows = rows.iter().filter(|row| row.get("category") == Some(&json!("ceiling"))).count();
+        assert!(door_rows > 0, "the un-attributed DOOR 60 block must be auto-detected: {rows:?}");
+        assert!(floor_rows > 0, "a floor system must still be built: {rows:?}");
+        assert!(ceiling_rows > 0, "a ceiling system must still be built: {rows:?}");
+        // 3 own walls (west dropped via SHAREDSIDES), same style check as the dedicated
+        // SHAREDSIDES tests: a standalone 4-wall room of this exact size needs more wall panels
+        // than this 3-wall one does.
+        let standalone_line_handles = line_handles_clone(&rect, &mut s);
+        let standalone_meta = meta_without_sharedsides(&mut s);
+        let standalone = s
+            .execute("boqpuf", &json!({ "room": { "fromDrawing": { "boundaryLines": standalone_line_handles, "meta": standalone_meta } } }))
+            .unwrap();
+        let standalone_rows = standalone["blocks"][0]["rows"].as_array().unwrap();
+        let standalone_wall_qty: i64 = standalone_rows
+            .iter()
+            .filter(|row| row.get("category") == Some(&json!("wall")))
+            .filter_map(|row| row.get("panelQty").and_then(Value::as_i64))
+            .sum();
+        assert!(wall_qty < standalone_wall_qty, "shared wall must need fewer wall panels: shared={wall_qty} standalone={standalone_wall_qty}");
+    }
+
+    /// Helper for `line_soup_plus_sharedsides_plus_auto_detected_named_door_all_combine_correctly`:
+    /// the same rectangle's 4 lines, freshly added (a `Session` can't reuse handles across runs).
+    fn line_handles_clone(rect: &[(f64, f64); 4], s: &mut Session) -> Vec<Value> {
+        (0..4)
+            .map(|i| {
+                let a = rect[i];
+                let b = rect[(i + 1) % 4];
+                let h = s.add_entity(EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })).unwrap();
+                json!(h.hex())
+            })
+            .collect()
+    }
+
+    /// Helper: the same meta block but with no `SHAREDSIDES` at all (standalone 4-wall room).
+    fn meta_without_sharedsides(s: &mut Session) -> String {
+        let h = s
+            .add_entity(EntityKind::Insert(cadcraft_doc::Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![
+                    door_attrib("NAME", "Standalone Room"),
+                    door_attrib("H", "2590"),
+                    door_attrib("WALLTH", "120"),
+                    door_attrib("CEILTH", "120"),
+                    door_attrib("MODULE", "1180"),
+                    door_attrib("CORNERLEG", "300"),
+                    door_attrib("MINPANELWIDTH", "150"),
+                    door_attrib("MAXSPLITPIECES", "2"),
+                ],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+        h.hex()
+    }
+
     /// A selection of lines that doesn't actually close into one loop is a clear
     /// `bad params` error naming the real cause, never a silently wrong/partial BOQ.
     #[test]
