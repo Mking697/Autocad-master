@@ -20,7 +20,7 @@
 //! with zero flashing blocks selected at all.
 
 use cadcraft_doc::{Entity, EntityKind, Handle};
-use cadcraft_engine::boq::BoqCategory;
+use cadcraft_engine::boq::{BoqCategory, polygon_from_lines};
 use cadcraft_geom::{Vec2, point_in_polygon};
 use egui::RichText;
 use serde_json::{Value, json};
@@ -73,21 +73,49 @@ fn centroid(poly: &[Vec2]) -> Vec2 {
     poly.iter().fold(Vec2::ZERO, |a, p| a + *p) / n
 }
 
-/// Every room the current selection makes up: one `(boundary, meta)` pair per closed polyline,
-/// paired to the meta block whose insertion point it contains (nearest centroid as a fallback, so
-/// a meta block drawn just outside its own room's wall still matches). A boundary with no meta
-/// anywhere in the selection still becomes a room — `meta: None` — since `room_from_drawing` now
-/// falls back to the shop's own default numbers for whatever `meta` doesn't state (see
+/// A room boundary, one of two sources a drawing can provide (see
+/// `cadcraft_engine::boq::from_drawing`'s own doc comment): a single closed LWPOLYLINE (the usual
+/// case), or a set of individual LINE entities that chain into one closed loop (a real
+/// customer-authored drawing very often has no joined polyline at all — its walls are separate,
+/// unconnected lines; confirmed on a real job file, see `cadcraft-boq-drawing-automation` skill's
+/// diagnosis notes). Both end up calling `boqpuf`'s `fromDrawing` with the matching JSON shape —
+/// see [`job_params`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Boundary {
+    Polyline(Handle),
+    /// `handles` is never empty (only ever built from a successfully-traced loop, which needs at
+    /// least 3 segments) — `space_handle` is one of `handles` (fixed at construction, never
+    /// re-derived later) purely so `fromDrawing.boundary` has *some* handle in the right drawing
+    /// `Space` for door/flashing auto-detect, matching `DrawingRoomParams::boundary`'s own
+    /// contract when `boundaryLines` is given.
+    Lines {
+        handles: Vec<Handle>,
+        space_handle: Handle,
+    },
+}
+
+/// Every room the current selection makes up: one `(boundary, meta)` pair per closed polyline OR
+/// per group of LINE entities that chains into a closed loop (see [`Boundary`]), paired to the
+/// meta block whose insertion point it contains (nearest centroid as a fallback, so a meta block
+/// drawn just outside its own room's wall still matches). A boundary with no meta anywhere in the
+/// selection still becomes a room — `meta: None` — since `room_from_drawing` now falls back to
+/// the shop's own default numbers for whatever `meta` doesn't state (see
 /// `cadcraft_engine::boq::from_drawing`'s doc comment): a plain dimensioned outline with no
 /// attribute block at all is the common case for a quick right-click BOQ, not a mistake to refuse.
 /// Meta blocks claimed by no boundary are still reported separately, since THAT really is likely a
 /// missing/misplaced selection rather than an intentional "use defaults".
+#[derive(Debug)]
 pub(super) struct Rooms {
-    pub(super) pairs: Vec<(Handle, Option<Handle>)>,
+    pub(super) pairs: Vec<(Boundary, Option<Handle>)>,
     /// How many of `pairs` have no meta (informational only — they're still real rooms, built
     /// from shop defaults, not dropped).
     pub(super) boundaries_without_meta: usize,
     metas_without_boundary: usize,
+    /// How many connected groups of selected LINE entities did NOT chain into one closed loop
+    /// (a missing/extra segment, a gap bigger than the snap tolerance, or lines from more than
+    /// one room tangled together) — informational only, same spirit as `boundaries_without_meta`:
+    /// these lines are simply not turned into a room, never guessed at.
+    pub(super) lines_that_dont_close: usize,
     /// Extra/typed flashing block handles paired to each boundary, parallel to `pairs` (same
     /// index) — zero or more per room, unlike `meta`'s single pairing: a room may legitimately
     /// have several hand-added flashing items. Point-in-polygon/nearest-centroid-fallback, same
@@ -95,17 +123,72 @@ pub(super) struct Rooms {
     pub(super) flashing: Vec<Vec<Handle>>,
 }
 
+/// Hostile-input cap on how many standalone LINE entities one selection's line-grouping will
+/// process — mirrors `line_trace::MAX_SEGMENTS` (the engine's own cap, applied again once each
+/// group is actually traced), kept here too since the O(n^2) endpoint-proximity grouping below
+/// runs before that per-group cap would ever kick in.
+const MAX_SELECTED_LINES: usize = 2000;
+/// Endpoint-snap tolerance for grouping/tracing selected LINE entities into a room boundary, mm —
+/// matches `from_drawing::DEFAULT_LINE_TOLERANCE` (a typical hand-drawn file's own rounding, not
+/// a real gap a drafter meant to leave).
+const LINE_SNAP_TOLERANCE: f64 = 1.0;
+
+/// Groups `lines` (each `(handle, endpoint_a, endpoint_b)`) into connected components by shared
+/// endpoints within `tol` — two lines are in the same group iff some pair of their endpoints is
+/// within `tol` of each other, transitively. Plain O(n^2) union-find: selections are realistically
+/// small (one room's worth of wall segments, tens at most), and `MAX_SELECTED_LINES` bounds the
+/// worst case before this is even called.
+fn group_connected_lines(lines: &[(Handle, Vec2, Vec2)], tol: f64) -> Vec<Vec<usize>> {
+    let n = lines.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        let mut root = x;
+        while parent[root] != root {
+            root = parent[root];
+        }
+        let mut cur = x;
+        while parent[cur] != root {
+            let next = parent[cur];
+            parent[cur] = root;
+            cur = next;
+        }
+        root
+    }
+    let close = |p: Vec2, q: Vec2| (p - q).len() <= tol;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (_, a0, a1) = lines[i];
+            let (_, b0, b1) = lines[j];
+            if close(a0, b0) || close(a0, b1) || close(a1, b0) || close(a1, b1) {
+                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    groups.into_values().collect()
+}
+
 pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
     let Ok(d) = app.session.doc() else {
-        return Rooms { pairs: Vec::new(), boundaries_without_meta: 0, metas_without_boundary: 0, flashing: Vec::new() };
+        return Rooms { pairs: Vec::new(), boundaries_without_meta: 0, metas_without_boundary: 0, lines_that_dont_close: 0, flashing: Vec::new() };
     };
-    let mut boundaries: Vec<(Handle, Vec<Vec2>)> = Vec::new();
+    let mut boundaries: Vec<(Boundary, Vec<Vec2>)> = Vec::new();
     let mut metas: Vec<(Handle, Vec2)> = Vec::new();
     let mut flashings: Vec<(Handle, Vec2)> = Vec::new();
+    let mut lines: Vec<(Handle, Vec2, Vec2)> = Vec::new();
     for h in app.session.selection() {
         let Some(e) = d.entity(h) else { continue };
         if let Some(poly) = polygon(e) {
-            boundaries.push((h, poly));
+            boundaries.push((Boundary::Polyline(h), poly));
+        } else if let EntityKind::Line(l) = &e.kind {
+            lines.push((h, Vec2::new(l.a.x, l.a.y), Vec2::new(l.b.x, l.b.y)));
         } else if has_flashing_tags(e)
             && let Some(pt) = insert_point(e)
         {
@@ -117,10 +200,35 @@ pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
         }
     }
 
+    // Standalone LINE entities: for a real customer drawing with no closed polyline at all, group
+    // the selection's own lines by shared endpoints and try to trace each group into one closed
+    // room boundary (`cadcraft_engine::boq::polygon_from_lines`) — a group that doesn't actually
+    // close (missing/extra segment, real gap, two rooms' lines tangled together) is simply not
+    // turned into a room, reported via `lines_that_dont_close`, never guessed at.
+    let mut lines_that_dont_close = 0usize;
+    if lines.len() <= MAX_SELECTED_LINES {
+        for group in group_connected_lines(&lines, LINE_SNAP_TOLERANCE) {
+            if group.len() < 3 {
+                continue;
+            }
+            let segments: Vec<((f64, f64), (f64, f64))> =
+                group.iter().map(|&i| ((lines[i].1.x, lines[i].1.y), (lines[i].2.x, lines[i].2.y))).collect();
+            match polygon_from_lines(&segments, LINE_SNAP_TOLERANCE) {
+                Ok(points) => {
+                    let handles: Vec<Handle> = group.iter().map(|&i| lines[i].0).collect();
+                    let Some(&space_handle) = handles.first() else { continue };
+                    let poly: Vec<Vec2> = points.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+                    boundaries.push((Boundary::Lines { handles, space_handle }, poly));
+                }
+                Err(_) => lines_that_dont_close += 1,
+            }
+        }
+    }
+
     let mut used_meta = vec![false; metas.len()];
     let mut pairs = Vec::new();
     let mut boundaries_without_meta = 0;
-    for (bh, poly) in &boundaries {
+    for (b, poly) in &boundaries {
         let contained = metas.iter().enumerate().find(|(i, (_, pt))| !used_meta[*i] && point_in_polygon(poly, *pt));
         let chosen = contained.map(|(i, _)| i).or_else(|| {
             let c = centroid(poly);
@@ -134,11 +242,11 @@ pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
         match chosen {
             Some(i) => {
                 used_meta[i] = true;
-                pairs.push((*bh, Some(metas[i].0)));
+                pairs.push((b.clone(), Some(metas[i].0)));
             }
             None => {
                 boundaries_without_meta += 1;
-                pairs.push((*bh, None));
+                pairs.push((b.clone(), None));
             }
         }
     }
@@ -162,7 +270,7 @@ pub(super) fn classify_rooms(app: &CadApp) -> Rooms {
         }
     }
 
-    Rooms { pairs, boundaries_without_meta, metas_without_boundary, flashing }
+    Rooms { pairs, boundaries_without_meta, metas_without_boundary, lines_that_dont_close, flashing }
 }
 
 fn job_params(rooms: &Rooms) -> Value {
@@ -171,7 +279,14 @@ fn job_params(rooms: &Rooms) -> Value {
         .iter()
         .enumerate()
         .map(|(i, (b, m))| {
-            let mut room = json!({"fromDrawing": {"boundary": b.hex(), "meta": m.map(|h| json!(h.hex())).unwrap_or(Value::Null)}});
+            let mut from_drawing = match b {
+                Boundary::Polyline(h) => json!({"boundary": h.hex()}),
+                Boundary::Lines { handles, space_handle } => {
+                    json!({"boundary": space_handle.hex(), "boundaryLines": handles.iter().map(|h| h.hex()).collect::<Vec<_>>()})
+                }
+            };
+            from_drawing["meta"] = m.map(|h| json!(h.hex())).unwrap_or(Value::Null);
+            let mut room = json!({"fromDrawing": from_drawing});
             if let Some(f) = rooms.flashing.get(i)
                 && !f.is_empty()
             {
@@ -268,19 +383,30 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> super::
             ui.label(
                 "Select a room's boundary polyline (closed LWPOLYLINE) on canvas \u{2014} one room, or \
                  several at once \u{2014} then reopen this dialog (Tools \u{25b8} PUF Panel BOQ... or type \
-                 BOQPUF). A meta attribute block (WALLTH, MODULE, etc.) is optional: add one to \
-                 override the shop defaults for a room, or leave it out and this uses 2590mm height, \
-                 120mm wall/ceiling, 1180mm module and the other defaults. Door blocks don't need to \
-                 be selected either: they're found automatically near each room's own walls.",
+                 BOQPUF). No polyline drawn? Selecting that room's own LINE entities instead works too, \
+                 as long as they chain into one closed loop. A meta attribute block (WALLTH, MODULE, \
+                 etc.) is optional: add one to override the shop defaults for a room, or leave it out \
+                 and this uses 2590mm height, 120mm wall/ceiling, 1180mm module and the other defaults. \
+                 Door blocks don't need to be selected either: they're found automatically near each \
+                 room's own walls.",
             );
             return;
         }
-        if rooms.boundaries_without_meta > 0 || rooms.metas_without_boundary > 0 {
+        if rooms.boundaries_without_meta > 0 || rooms.metas_without_boundary > 0 || rooms.lines_that_dont_close > 0 {
             ui.label(
                 RichText::new(format!(
                     "{} room(s) have no meta attribute block \u{2014} using shop defaults (2590mm height, 120mm wall/ceiling, 1180mm \
-                     module) for them; {} meta block(s) matched no boundary and were ignored.",
-                    rooms.boundaries_without_meta, rooms.metas_without_boundary
+                     module) for them; {} meta block(s) matched no boundary and were ignored{}.",
+                    rooms.boundaries_without_meta,
+                    rooms.metas_without_boundary,
+                    if rooms.lines_that_dont_close > 0 {
+                        format!(
+                            "; {} group(s) of selected lines didn't chain into one closed room boundary and were ignored",
+                            rooms.lines_that_dont_close
+                        )
+                    } else {
+                        String::new()
+                    }
                 ))
                 .color(egui::Color32::from_rgb(200, 140, 40)),
             );
@@ -480,7 +606,7 @@ mod tests {
         let (b, m) = draw_room(&mut h, 0.0, 0.0, 3050.0, 4575.0, "Freezer Room");
         select(&mut h, &[b, m]);
         let rooms = classify_rooms(&h.app);
-        assert_eq!(rooms.pairs, vec![(b, Some(m))]);
+        assert_eq!(rooms.pairs, vec![(Boundary::Polyline(b), Some(m))]);
         assert_eq!(rooms.boundaries_without_meta, 0);
         assert_eq!(rooms.metas_without_boundary, 0);
 
@@ -501,8 +627,8 @@ mod tests {
         select(&mut h, &[b1, m1, b2, m2]);
         let rooms = classify_rooms(&h.app);
         assert_eq!(rooms.pairs.len(), 2, "both rooms paired, not dropped or merged");
-        assert!(rooms.pairs.contains(&(b1, Some(m1))));
-        assert!(rooms.pairs.contains(&(b2, Some(m2))));
+        assert!(rooms.pairs.contains(&(Boundary::Polyline(b1), Some(m1))));
+        assert!(rooms.pairs.contains(&(Boundary::Polyline(b2), Some(m2))));
         assert_eq!(rooms.boundaries_without_meta, 0);
         assert_eq!(rooms.metas_without_boundary, 0);
 
@@ -522,7 +648,7 @@ mod tests {
         // and must still turn into its own room (shop defaults), not get dropped.
         select(&mut h, &[b1, m1, b2]);
         let rooms = classify_rooms(&h.app);
-        assert_eq!(rooms.pairs, vec![(b1, Some(m1)), (b2, None)]);
+        assert_eq!(rooms.pairs, vec![(Boundary::Polyline(b1), Some(m1)), (Boundary::Polyline(b2), None)]);
         assert_eq!(rooms.boundaries_without_meta, 1);
 
         let params = job_params(&rooms);
@@ -553,9 +679,84 @@ mod tests {
             .unwrap();
         select(&mut h, &[b]);
         let rooms = classify_rooms(&h.app);
-        assert_eq!(rooms.pairs, vec![(b, None)]);
+        assert_eq!(rooms.pairs, vec![(Boundary::Polyline(b), None)]);
         let res = h.app.run("boqpuf", job_params(&rooms)).expect("a bare boundary alone still builds a BOQ");
         assert_eq!(res["blocks"].as_array().unwrap().len(), 1);
+    }
+
+    /// Real customer drawing shape: a room with NO closed polyline at all, just 4 individual LINE
+    /// entities for its walls (confirmed on `HK-272-(A3-S2).dwg` — 138 unconnected lines, no
+    /// polyline). Selecting those 4 lines (plus a meta block) must classify as one room and
+    /// produce a real BOQ, the same as selecting a closed polyline would.
+    #[test]
+    fn selecting_plain_lines_that_close_into_a_room_boundary_builds_a_real_boq() {
+        use cadcraft_doc::Line;
+
+        let mut h = harness();
+        let rect = [(0.0, 0.0), (3050.0, 0.0), (3050.0, 4575.0), (0.0, 4575.0)];
+        let line_handles: Vec<Handle> = (0..4)
+            .map(|i| {
+                let a = rect[i];
+                let b = rect[(i + 1) % 4];
+                h.app.session.add_entity(EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })).unwrap()
+            })
+            .collect();
+        let meta = h
+            .app
+            .session
+            .add_entity(EntityKind::Insert(Insert {
+                block: "PUF_ROOM".into(),
+                insert: Vec3::new(1500.0, 2000.0, 0.0),
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![attrib("WALLTH", "120"), attrib("NAME", "Freezer Room")],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }))
+            .unwrap();
+        let mut selected = line_handles.clone();
+        selected.push(meta);
+        select(&mut h, &selected);
+
+        let rooms = classify_rooms(&h.app);
+        assert_eq!(rooms.pairs.len(), 1, "4 connected lines classify as exactly one room: {rooms:?}");
+        assert_eq!(rooms.lines_that_dont_close, 0);
+        match &rooms.pairs[0].0 {
+            Boundary::Lines { handles, .. } => assert_eq!(handles.len(), 4),
+            other => panic!("expected a Lines boundary, got {other:?}"),
+        }
+        assert_eq!(rooms.pairs[0].1, Some(meta));
+
+        let params = job_params(&rooms);
+        let res = h.app.run("boqpuf", params).expect("a line-only room still builds a real BOQ");
+        let rows = res["blocks"][0]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{res}");
+    }
+
+    /// An open (non-closing) run of selected lines is reported via `lines_that_dont_close`, not
+    /// silently dropped or turned into a wrong room.
+    #[test]
+    fn selecting_lines_that_dont_close_is_reported_not_silently_dropped() {
+        use cadcraft_doc::Line;
+
+        let mut h = harness();
+        // 3 of a rectangle's 4 sides, no wraparound -- a genuinely open run.
+        let rect = [(0.0, 0.0), (3050.0, 0.0), (3050.0, 4575.0), (0.0, 4575.0)];
+        let line_handles: Vec<Handle> = (0..3)
+            .map(|i| {
+                let a = rect[i];
+                let b = rect[i + 1];
+                h.app.session.add_entity(EntityKind::Line(Line { a: Vec3::new(a.0, a.1, 0.0), b: Vec3::new(b.0, b.1, 0.0) })).unwrap()
+            })
+            .collect();
+        select(&mut h, &line_handles);
+
+        let rooms = classify_rooms(&h.app);
+        assert!(rooms.pairs.is_empty());
+        assert_eq!(rooms.lines_that_dont_close, 1);
     }
 
     /// Flashing blocks selected alongside several rooms pair to the correct room by geometry
@@ -607,8 +808,8 @@ mod tests {
         select(&mut h, &[b1, m1, b2, m2, f1, f2]);
         let rooms = classify_rooms(&h.app);
         assert_eq!(rooms.pairs.len(), 2);
-        let idx1 = rooms.pairs.iter().position(|(b, _)| *b == b1).expect("room 1 present");
-        let idx2 = rooms.pairs.iter().position(|(b, _)| *b == b2).expect("room 2 present");
+        let idx1 = rooms.pairs.iter().position(|(b, _)| *b == Boundary::Polyline(b1)).expect("room 1 present");
+        let idx2 = rooms.pairs.iter().position(|(b, _)| *b == Boundary::Polyline(b2)).expect("room 2 present");
         assert_eq!(rooms.flashing[idx1], vec![f1], "flashing inside room 1's boundary pairs to room 1");
         assert_eq!(rooms.flashing[idx2], vec![f2], "flashing inside room 2's boundary pairs to room 2");
 

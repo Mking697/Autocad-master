@@ -327,9 +327,14 @@ fn fill_from_selection(app: &CadApp, st: &mut FormState) -> Result<(), String> {
         1 => {}
         n => return Err(format!("{n} rooms are selected — select just one room's boundary + meta block for this button")),
     }
-    let (boundary, meta) = rooms.pairs[0];
+    let (boundary, meta) = rooms.pairs[0].clone();
     let doc = app.session.doc().map_err(|e| e.to_string())?;
-    let params = DrawingRoomParams { boundary, meta, ..Default::default() };
+    let params = match &boundary {
+        super::boqpuf::Boundary::Polyline(h) => DrawingRoomParams { boundary: *h, meta, ..Default::default() },
+        super::boqpuf::Boundary::Lines { handles, space_handle } => {
+            DrawingRoomParams { boundary: *space_handle, boundary_lines: Some(handles.clone()), meta, ..Default::default() }
+        }
+    };
     let room = room_from_drawing(doc, &params).map_err(|e| e.to_string())?;
 
     let outline = room.outline.as_ref().ok_or("the selected room has no plan geometry")?;
