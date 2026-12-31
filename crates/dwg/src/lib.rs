@@ -152,6 +152,7 @@ mod native {
         current_style_names(&mut doc);
         table_merges(&mut doc);
         table_style_rows(&mut doc, false);
+        table_cell_content_overrides_to_style(&mut doc);
         let orphans = drop_orphaned_dgn_components(&mut doc);
         if orphans > 0 {
             let (s, were) = if orphans == 1 { ("", "was") } else { ("s", "were") };
@@ -640,6 +641,52 @@ mod native {
                     s.flags.set(bit, *suppressed);
                 } else {
                     *suppressed = s.flags.contains(bit);
+                }
+            }
+        }
+    }
+
+    /// A cell's own R2010+ (AC1024+) text height, promoted onto its legacy cell-style override
+    /// so acadrust 0.6.6's DXF writer (`write_table_cell`, which reads only `TableCell::style`,
+    /// never `TableCell::contents`) actually emits it as the cell's DXF group 140. From R2010 on,
+    /// a real AutoCAD-authored table can set text height (and alignment, colour, text style) on
+    /// a cell's *content* instead of its legacy style record — acadrust's own DWG reader reads
+    /// this correctly into `CellContent::text_height`/`format_override_flags` (and its upstream
+    /// project has since fixed the DXF writer to resolve it: hakanaktt/acadrust#1377, "DXF
+    /// tables: write heights and alignment set on the cell content", not yet in the 0.6.x line
+    /// CADCraft depends on) — but until the writer catches up, a cell with only a content-level
+    /// override loses it crossing the DWG→DXF text bridge and silently falls back to the table
+    /// style's own height. A customer table style left at AutoCAD's unmodified "Standard"
+    /// default (0.18, the built-in English-units height, in a drawing authored in millimetres)
+    /// then renders every affected cell's text at an invisible fraction of a millimetre, while
+    /// its grid still lays out at the real scale (DXF Reference, TABLE and TABLESTYLE group 140;
+    /// confirmed against the real customer file: cells with a content-level height override
+    /// have no legacy style override of their own, and dropping this fix reproduces exactly the
+    /// invisible-text bug). Cells that already carry a legacy override, or whose content sets no
+    /// height, are left alone.
+    fn table_cell_content_overrides_to_style(doc: &mut acadrust::CadDocument) {
+        use acadrust::entities::table::{CellStyle, CellStylePropertyFlags};
+        if doc.version < acadrust::DxfVersion::AC1021 {
+            return;
+        }
+        for e in doc.entities_mut() {
+            let acadrust::entities::EntityType::Table(t) = e else { continue };
+            for row in &mut t.rows {
+                for cell in &mut row.cells {
+                    if cell.style.as_ref().is_some_and(|s| s.sets(CellStylePropertyFlags::TEXT_HEIGHT)) {
+                        continue;
+                    }
+                    let Some(h) = cell.contents.first().filter(|c| c.sets(CellStylePropertyFlags::TEXT_HEIGHT)).map(|c| c.text_height) else {
+                        continue;
+                    };
+                    if !(h.is_finite() && h > 0.0) {
+                        continue;
+                    }
+                    let mut style = cell.style.take().unwrap_or_else(CellStyle::new);
+                    style.text_height = h;
+                    style.legacy_override_bits = true;
+                    style.override_flags |= 0x20;
+                    cell.style = Some(style);
                 }
             }
         }
@@ -1492,6 +1539,117 @@ mod native {
 
             apply_native(&mut target, &native);
             let _ = version_locked_native(&target, &native);
+        }
+
+        /// Regression coverage for [`table_cell_content_overrides_to_style`] (customer file
+        /// `HK-272-(A3-S2).dwg`): a cell with only a content-level R2010+ text-height override,
+        /// and no legacy cell-style override of its own, must survive the DWG→DXF bridge by
+        /// being promoted onto `TableCell::style` — otherwise acadrust 0.6.6's DXF writer drops
+        /// it and the cell silently falls back to the table style's own (possibly tiny, e.g. the
+        /// built-in `0.18` "Standard" default) height.
+        mod table_cell_content_height {
+            use super::*;
+            use acadrust::entities::table::{CellStyle, CellStylePropertyFlags, Table};
+            use acadrust::types::Vector3;
+
+            fn set_content_text_height(table: &mut Table, height: f64) {
+                use acadrust::entities::table::CellContent;
+                let cell = &mut table.rows[0].cells[0];
+                if cell.contents.is_empty() {
+                    cell.contents.push(CellContent::new());
+                }
+                let content = &mut cell.contents[0];
+                content.text_height = height;
+                content.format_property_flags = CellStylePropertyFlags::TEXT_HEIGHT.bits() as i32;
+            }
+
+            #[test]
+            fn content_level_text_height_is_promoted_onto_cell_style() {
+                let mut doc = acadrust::CadDocument::new();
+                doc.version = acadrust::DxfVersion::AC1024; // R2010+: content overrides exist
+                let mut table = Table::new(Vector3::new(0.0, 0.0, 0.0), 1, 1);
+                set_content_text_height(&mut table, 173.0);
+                assert!(table.rows[0].cells[0].style.is_none(), "test setup: no legacy override yet");
+                doc.add_entity(EntityType::Table(Box::new(table))).expect("add table entity");
+
+                table_cell_content_overrides_to_style(&mut doc);
+
+                let EntityType::Table(t) = doc.entities_mut().next().expect("table entity") else {
+                    panic!("expected a Table entity");
+                };
+                let style = t.rows[0].cells[0].style.as_ref().expect("content height must be promoted to a cell style");
+                assert_eq!(style.text_height, 173.0);
+                // The DXF writer (`write_table_cell`) emits group 140 purely from
+                // `style.override_flags`'s bit 0x20, independent of `legacy_override_bits` —
+                // that's the exact bit this fix must set for the height to survive the bridge.
+                assert_eq!(style.override_flags & 0x20, 0x20);
+            }
+
+            /// A cell that already has its own legacy style override must be left alone, even
+            /// if its content also carries a (possibly different) height — the legacy override
+            /// is what real AutoCAD-authored files actually render, and promoting the content
+            /// value over it would silently change the resolved height instead of fixing a
+            /// missing one.
+            #[test]
+            fn existing_legacy_cell_style_override_is_not_overwritten() {
+                let mut doc = acadrust::CadDocument::new();
+                doc.version = acadrust::DxfVersion::AC1024;
+                let mut table = Table::new(Vector3::new(0.0, 0.0, 0.0), 1, 1);
+                set_content_text_height(&mut table, 999.0);
+                let mut style = CellStyle::new();
+                style.text_height = 42.0;
+                style.property_flags = CellStylePropertyFlags::TEXT_HEIGHT;
+                table.rows[0].cells[0].style = Some(style);
+                doc.add_entity(EntityType::Table(Box::new(table))).expect("add table entity");
+
+                table_cell_content_overrides_to_style(&mut doc);
+
+                let EntityType::Table(t) = doc.entities_mut().next().expect("table entity") else {
+                    panic!("expected a Table entity");
+                };
+                assert_eq!(t.rows[0].cells[0].style.as_ref().expect("style untouched").text_height, 42.0);
+            }
+
+            /// A content height of `0.0`, negative, `NaN` or infinite must never be promoted —
+            /// only a genuinely finite, positive height is ever a believable real override
+            /// (hostile/corrupt DWG data must never panic nor silently create a nonsensical
+            /// cell style).
+            #[test]
+            fn non_finite_or_non_positive_content_height_is_never_promoted() {
+                for height in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    let mut doc = acadrust::CadDocument::new();
+                    doc.version = acadrust::DxfVersion::AC1024;
+                    let mut table = Table::new(Vector3::new(0.0, 0.0, 0.0), 1, 1);
+                    set_content_text_height(&mut table, height);
+                    doc.add_entity(EntityType::Table(Box::new(table))).expect("add table entity");
+
+                    table_cell_content_overrides_to_style(&mut doc);
+
+                    let EntityType::Table(t) = doc.entities_mut().next().expect("table entity") else {
+                        panic!("expected a Table entity");
+                    };
+                    assert!(t.rows[0].cells[0].style.is_none(), "height {height} must not be promoted");
+                }
+            }
+
+            /// Pre-R2010 (AC1021 and earlier) DWGs have no content-level cell overrides at all
+            /// in real AutoCAD; the promotion must be skipped entirely on those versions rather
+            /// than acting on whatever default `CellContent::new()` happens to carry.
+            #[test]
+            fn pre_r2010_versions_are_left_alone() {
+                let mut doc = acadrust::CadDocument::new();
+                doc.version = acadrust::DxfVersion::AC1018; // 2004, below the AC1021 threshold
+                let mut table = Table::new(Vector3::new(0.0, 0.0, 0.0), 1, 1);
+                set_content_text_height(&mut table, 173.0);
+                doc.add_entity(EntityType::Table(Box::new(table))).expect("add table entity");
+
+                table_cell_content_overrides_to_style(&mut doc);
+
+                let EntityType::Table(t) = doc.entities_mut().next().expect("table entity") else {
+                    panic!("expected a Table entity");
+                };
+                assert!(t.rows[0].cells[0].style.is_none(), "pre-R2010 versions must not be touched");
+            }
         }
     }
 }
