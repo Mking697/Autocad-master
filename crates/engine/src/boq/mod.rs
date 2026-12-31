@@ -13,6 +13,7 @@ pub mod build;
 pub mod flashing;
 pub mod from_drawing;
 pub mod layout;
+pub mod line_trace;
 pub mod plan;
 pub mod rules;
 pub mod split;
@@ -25,6 +26,7 @@ pub use from_drawing::{
     DrawingRoomParams, FromDrawingError, default_door_attribs, default_flashing_attribs, default_meta_attribs, room_from_drawing,
 };
 pub use layout::{RoomLayout, layout_room};
+pub use line_trace::{LineTraceError, polygon_from_lines};
 pub use plan::{PlanError, compile_walls};
 pub use types::*;
 
