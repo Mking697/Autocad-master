@@ -208,23 +208,58 @@ fn box_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
     assert_eq!((b.size.x, b.size.y, b.size.z), (3.0, 2.0, 1.0));
 }
 
+/// **Replaces the former `box_under_non_axis_aligned_ucs_is_cleanly_refused`** (and the sibling
+/// `box_under_arbitrary_from_origin_x_ucs_is_cleanly_refused` below): that test's own premise —
+/// "a genuinely tilted UCS is refused" — is now false by design (the whole point of this
+/// widening), so it is replaced by a test of the new, correct accepted behaviour, the same way
+/// SWEEP's own `non_default_scale_or_twist_is_refused_not_silently_ignored` was replaced rather
+/// than weakened (see `plan/STATUS.md`'s 2027-01-02b entry).
+///
+/// UCS: origin `(0,0,0)`, `xAxis: [1, 1, 0]` — under `Ucs::from_origin_x` this resolves to
+/// `x_axis=(s,s,0)`, `y_axis=(0,0,1)`, `z_axis=(s,-s,0)` with `s=1/sqrt(2)` (hand-derived: `up`
+/// defaults to world `Z` since `x` isn't parallel to it, `z = x × up`, `y = z × x` — the same
+/// Gram-Schmidt `Ucs::from_origin_x` always does). So `ucs_to_wcs_point(local)` works out to the
+/// closed form `(s*(lx+lz), s*(lx-lz), ly)`, giving each of `box`'s own 8 local corners
+/// (`corner=(0,0,0)`, `size=(1,1,1)`) an exact, independently-checkable expected WCS position —
+/// not just "doesn't crash" or "has the right volume".
 #[test]
-fn box_under_non_axis_aligned_ucs_is_cleanly_refused() {
+fn box_under_genuinely_tilted_ucs_produces_correctly_rotated_mesh() {
     let mut s = Session::new();
-    // A genuine 45-degree UCS: neither axis is a signed unit vector along a world axis.
     s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
-    let err = s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap_err();
-    let msg = err.to_string().to_lowercase();
-    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
-    assert!(box3d(&s).is_none(), "no box should have been created under a tilted UCS");
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned(), "this UCS must be genuinely tilted for this test to be meaningful");
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap();
+    assert!(box3d(&s).is_none(), "a tilted box is a Mesh3d, not a Box3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    let sq2 = std::f64::consts::SQRT_2;
+    let s_ = 1.0 / sq2;
+    for expect in [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(s_, s_, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(s_, -s_, 0.0),
+        Vec3::new(s_, s_, 1.0),
+        Vec3::new(2.0 * s_, 0.0, 0.0),
+        Vec3::new(s_, -s_, 1.0),
+        Vec3::new(2.0 * s_, 0.0, 1.0),
+    ] {
+        assert!(m.vertices.iter().any(|v| (*v - expect).len() < 1e-9), "expected a rotated corner near {expect:?}, got {:?}", m.vertices);
+    }
+    // Volume is invariant under rotation: a 1x1x1 box still has volume 1, exactly.
+    assert!((m.volume() - 1.0).abs() < 1e-9, "volume {} should be exactly 1.0 (rotation preserves volume)", m.volume());
 }
 
+/// Same replacement reasoning as the test above; this one keeps the original's own arbitrary
+/// (non-hand-derivable-in-closed-form) `xAxis` to prove the general case works too, checked via
+/// the rotation-invariant volume instead of hand-derived corners.
 #[test]
-fn box_under_arbitrary_from_origin_x_ucs_is_cleanly_refused() {
+fn box_under_arbitrary_tilted_ucs_produces_a_mesh_with_preserved_volume() {
     let mut s = Session::new();
     s.execute("ucs", &json!({ "origin": [2, -3, 1], "xAxis": [1, 2, 3] })).unwrap();
-    assert!(s.execute("box", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).is_err());
-    assert!(box3d(&s).is_none());
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [2, 3, 4] })).unwrap();
+    assert!(box3d(&s).is_none(), "a tilted box is a Mesh3d, not a Box3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    assert!((m.volume() - 24.0).abs() < 1e-6, "volume {} should be exactly 2*3*4=24 (rotation preserves volume)", m.volume());
 }
 
 #[test]
@@ -393,14 +428,37 @@ fn cylinder_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
     assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (-2.0, 3.0, 1.0));
 }
 
+/// **Replaces the former `cylinder_under_non_axis_aligned_ucs_is_cleanly_refused`** (same
+/// replaced-by-design reasoning as `box`'s own tests above): the cylinder's own axis must tilt
+/// with a genuinely tilted UCS (real AutoCAD's own CYLINDER axis always follows the current
+/// UCS's Z at creation), which `run_cylinder` now represents via a `Mesh3d`. Same UCS and
+/// closed-form `(s*(lx+lz), s*(lx-lz), ly)` transform as `box`'s own hand-derived test: the
+/// local base centre `(0,0,0)` must land at WCS `(0,0,0)`, and the local top-cap centre
+/// `(0,0,height)` (the cylinder's own local `+Z`, i.e. the UCS's local `+Z`) must land at WCS
+/// `(s, -s, 0)` for `height=1` — exactly the UCS's own (tilted) `z_axis`, not world `+Z`
+/// `(0,0,1)`, proving the axis genuinely rotated rather than staying upright.
 #[test]
-fn cylinder_under_non_axis_aligned_ucs_is_cleanly_refused() {
+fn cylinder_under_genuinely_tilted_ucs_rotates_its_own_axis() {
     let mut s = Session::new();
     s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
-    let err = s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 1.0, "height": 1.0 })).unwrap_err();
-    let msg = err.to_string().to_lowercase();
-    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
-    assert!(cylinder3d(&s).is_none(), "no cylinder should have been created under a tilted UCS");
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 1.0, "height": 1.0 })).unwrap();
+    assert!(cylinder3d(&s).is_none(), "a tilted cylinder is a Mesh3d, not a Cylinder3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    let s_ = 1.0 / std::f64::consts::SQRT_2;
+    let base_wcs = Vec3::new(0.0, 0.0, 0.0);
+    let top_wcs = Vec3::new(s_, -s_, 0.0); // the UCS's own tilted z_axis, not world (0,0,1)
+    assert!(m.vertices.iter().any(|v| (*v - base_wcs).len() < 1e-6), "base centre should be at {base_wcs:?}");
+    assert!(m.vertices.iter().any(|v| (*v - top_wcs).len() < 1e-6), "top centre should follow the tilted UCS Z axis to {top_wcs:?}, not world +Z");
+    // (A negative "no vertex sits at world (0,0,1)" check was tried and dropped: this
+    // particular UCS's own Y axis happens to equal world (0,0,1) — see its own doc comment
+    // above — so one of the side-wall ring points coincidentally lands there too; that is a
+    // property of this specific UCS, not evidence the axis failed to rotate. The positive check
+    // above, landing the top centre at the UCS's own z_axis rather than world Z, is what proves
+    // the rotation.)
+    // Volume is (approximately, per tessellate_cylinder's own disclosed polygon-approximation
+    // error) rotation-invariant: a radius-1, height-1 cylinder's true volume is pi*1^2*1.
+    assert!((m.volume() - std::f64::consts::PI).abs() / std::f64::consts::PI < 0.01, "volume {} should approach pi", m.volume());
 }
 
 #[test]
@@ -538,14 +596,23 @@ fn sphere_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
     assert_eq!((sp.center.x, sp.center.y, sp.center.z), (-2.0, 3.0, 1.0));
 }
 
+/// **Replaces the former `sphere_under_non_axis_aligned_ucs_is_cleanly_refused`**: a sphere has
+/// no orientation of its own (rotating about its own centre leaves it unchanged), so a
+/// genuinely tilted UCS only ever needs its centre correctly repositioned — which `run_sphere`
+/// now does directly via the general `ucs_to_wcs_point` transform, never needing a mesh
+/// fallback at all. Same UCS and closed-form transform as `box`'s own hand-derived test.
 #[test]
-fn sphere_under_non_axis_aligned_ucs_is_cleanly_refused() {
+fn sphere_under_genuinely_tilted_ucs_repositions_its_centre_exactly() {
     let mut s = Session::new();
     s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
-    let err = s.execute("sphere", &json!({ "center": [0, 0, 0], "radius": 1.0 })).unwrap_err();
-    let msg = err.to_string().to_lowercase();
-    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
-    assert!(sphere3d(&s).is_none(), "no sphere should have been created under a tilted UCS");
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("sphere", &json!({ "center": [3, 2, 0], "radius": 1.0 })).unwrap();
+    let (_, sp) = sphere3d(&s).expect("a Sphere3d entity — tilted UCS never needs a Mesh3d fallback for a sphere");
+    let s_ = 3.0 / std::f64::consts::SQRT_2;
+    assert!((sp.center.x - s_).abs() < 1e-9, "{:?}", sp.center);
+    assert!((sp.center.y - s_).abs() < 1e-9, "{:?}", sp.center);
+    assert!((sp.center.z - 2.0).abs() < 1e-9, "{:?}", sp.center);
+    assert_eq!(sp.radius, 1.0, "radius has no orientation — unaffected by any UCS tilt");
 }
 
 #[test]
@@ -1042,14 +1109,22 @@ fn cone_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
     assert_eq!((c.base_center.x, c.base_center.y, c.base_center.z), (-2.0, 3.0, 1.0));
 }
 
+/// **Replaces the former `cone_under_non_axis_aligned_ucs_is_cleanly_refused`** — same reasoning
+/// as `cylinder`'s own replacement test above: the cone's apex must follow the tilted UCS's own
+/// Z axis, not stay at world `+Z`. A true point-apex cone (`topRadius` defaults to `0`) puts the
+/// apex at local `(0,0,height)`, landing at the same tilted `z_axis`-scaled WCS point `cylinder`'s
+/// own top-cap centre does.
 #[test]
-fn cone_under_non_axis_aligned_ucs_is_cleanly_refused() {
+fn cone_under_genuinely_tilted_ucs_rotates_its_own_axis() {
     let mut s = Session::new();
     s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
-    let err = s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 1.0 })).unwrap_err();
-    let msg = err.to_string().to_lowercase();
-    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
-    assert!(cone3d(&s).is_none(), "no cone should have been created under a tilted UCS");
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("cone", &json!({ "base": [0, 0, 0], "baseRadius": 1.0, "height": 1.0 })).unwrap();
+    assert!(cone3d(&s).is_none(), "a tilted cone is a Mesh3d, not a Cone3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    let s_ = 1.0 / std::f64::consts::SQRT_2;
+    let apex_wcs = Vec3::new(s_, -s_, 0.0); // the UCS's own tilted z_axis, not world (0,0,1)
+    assert!(m.vertices.iter().any(|v| (*v - apex_wcs).len() < 1e-6), "apex should follow the tilted UCS Z axis to {apex_wcs:?}");
 }
 
 #[test]
@@ -1134,23 +1209,47 @@ fn wedge_under_flipped_axis_ucs_lands_in_correct_wcs_position() {
     assert_eq!((w.size.x, w.size.y, w.size.z), (3.0, 2.0, 1.0));
 }
 
+/// **Replaces the former `wedge_under_non_axis_aligned_ucs_is_cleanly_refused`** (and the
+/// sibling `wedge_under_arbitrary_from_origin_x_ucs_is_cleanly_refused` below) — same
+/// replaced-by-design reasoning and hand-derived UCS as `box`'s own tests above.
+/// `tessellate_wedge`'s own 6 local vertices (`corner=(0,0,0)`, `size=(1,1,1)`) are `a0=(0,0,0)`,
+/// `a1=(1,0,0)`, `a2=(0,0,1)`, `b0=(0,1,0)`, `b1=(1,1,0)`, `b2=(0,1,1)`; applying the same
+/// closed-form `(s*(lx+lz), s*(lx-lz), ly)` transform gives each an exact, independently
+/// checkable WCS position.
 #[test]
-fn wedge_under_non_axis_aligned_ucs_is_cleanly_refused() {
+fn wedge_under_genuinely_tilted_ucs_produces_correctly_rotated_mesh() {
     let mut s = Session::new();
-    // A genuine 45-degree UCS: neither axis is a signed unit vector along a world axis.
     s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
-    let err = s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap_err();
-    let msg = err.to_string().to_lowercase();
-    assert!(msg.contains("ucs"), "error should name the UCS as the reason: {msg}");
-    assert!(wedge3d(&s).is_none(), "no wedge should have been created under a tilted UCS");
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).unwrap();
+    assert!(wedge3d(&s).is_none(), "a tilted wedge is a Mesh3d, not a Wedge3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    let s_ = 1.0 / std::f64::consts::SQRT_2;
+    for expect in [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(s_, s_, 0.0),
+        Vec3::new(s_, -s_, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(s_, s_, 1.0),
+        Vec3::new(s_, -s_, 1.0),
+    ] {
+        assert!(m.vertices.iter().any(|v| (*v - expect).len() < 1e-9), "expected a rotated corner near {expect:?}, got {:?}", m.vertices);
+    }
+    // A wedge's volume is half its bounding box's — rotation preserves volume either way.
+    assert!((m.volume() - 0.5).abs() < 1e-9, "volume {} should be exactly 0.5 (half of the 1x1x1 bounding box)", m.volume());
 }
 
+/// Same replacement reasoning as the test above; checked via the rotation-invariant volume
+/// instead of hand-derived corners, mirroring `box_under_arbitrary_tilted_ucs_produces_a_mesh_with_preserved_volume`.
 #[test]
-fn wedge_under_arbitrary_from_origin_x_ucs_is_cleanly_refused() {
+fn wedge_under_arbitrary_tilted_ucs_produces_a_mesh_with_preserved_volume() {
     let mut s = Session::new();
     s.execute("ucs", &json!({ "origin": [2, -3, 1], "xAxis": [1, 2, 3] })).unwrap();
-    assert!(s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [1, 1, 1] })).is_err());
-    assert!(wedge3d(&s).is_none());
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("wedge", &json!({ "corner": [0, 0, 0], "size": [2, 3, 4] })).unwrap();
+    assert!(wedge3d(&s).is_none(), "a tilted wedge is a Mesh3d, not a Wedge3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    assert!((m.volume() - 12.0).abs() < 1e-6, "volume {} should be exactly half of 2*3*4=24, i.e. 12", m.volume());
 }
 
 #[test]
@@ -2369,4 +2468,181 @@ fn polysolid_never_panics_under_hostile_or_degenerate_input_through_the_crash_gu
         assert!(s.execute("polysolid", &p).is_err());
     }
     assert!(polysolid3d(&s).is_none());
+}
+
+// ---------------- UCS widened to a genuine 3-point (tilted) definition ----------------
+//
+// Real AutoCAD's own `3point` UCS-definition option (confirmed from Autodesk's published UCS
+// command reference — see `Ucs::from_three_points`'s own doc comment for the exact citation):
+// an origin, a point on the positive X axis, and a point on the positive XY plane. This is the
+// only UCS input shape that can describe a genuinely tilted orientation (the pre-existing
+// `origin`+`xAxis` shape keeps Z close to world-up, so it can only ever produce an axis-aligned
+// UCS); additive to the `ucs` command, the pre-existing `origin`+`xAxis` shape is untouched.
+
+#[test]
+fn ucs_three_point_definition_produces_the_expected_orthonormal_frame() {
+    let mut s = Session::new();
+    // Origin at the world origin, X axis along world +X, XY-plane point off the X axis in the
+    // +Y direction but also lifted in Z — a genuinely tilted UCS (not axis-aligned), with an
+    // exact, hand-derivable expected frame: `x = (1,0,0)` (already unit, along `xAxisPoint`);
+    // `v = xy_plane_point - origin = (0,1,1)`; `v_perp = v - x*(x.v) = (0,1,1)` (already
+    // perpendicular to `x`, since its X component is 0); `y = v_perp.normalized() = (0, 1/sqrt2,
+    // 1/sqrt2)`. `z = x cross y = (0*1/sqrt2 - 0*1/sqrt2, 0*0 - 1*1/sqrt2, 1*1/sqrt2 - 0*0) =
+    // (0, -1/sqrt2, 1/sqrt2)`.
+    let r = s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [0, 1, 1] })).unwrap();
+    let u = s.state().unwrap().ucs.current.clone();
+    assert!(!u.is_axis_aligned(), "this 3-point definition must produce a genuinely tilted UCS");
+    let s_ = 1.0 / std::f64::consts::SQRT_2;
+    assert!((u.x_axis - Vec3::new(1.0, 0.0, 0.0)).len() < 1e-9, "{:?}", u.x_axis);
+    assert!((u.y_axis - Vec3::new(0.0, s_, s_)).len() < 1e-9, "{:?}", u.y_axis);
+    assert!((u.z_axis() - Vec3::new(0.0, -s_, s_)).len() < 1e-9, "{:?}", u.z_axis());
+    assert_eq!(r["origin"], json!([0.0, 0.0, 0.0]));
+}
+
+#[test]
+fn ucs_three_point_definition_can_be_named_and_restored_like_the_existing_shape() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [1, 2, 3], "xAxisPoint": [2, 2, 3], "onPlanePoint": [1, 3, 4], "name": "Tilted" })).unwrap();
+    let tilted = s.state().unwrap().ucs.current.clone();
+    s.execute("ucs", &json!({ "world": true })).unwrap();
+    assert_eq!(s.state().unwrap().ucs.current, Ucs::WORLD);
+    s.execute("ucs", &json!({ "restore": "Tilted" })).unwrap();
+    assert_eq!(s.state().unwrap().ucs.current, tilted);
+}
+
+#[test]
+fn ucs_three_point_definition_refuses_collinear_coincident_and_nonfinite_points_never_panicking() {
+    let mut s = Session::new();
+    for p in [
+        // `xAxisPoint` coincident with `origin`: zero-length X direction.
+        json!({ "origin": [0, 0, 0], "xAxisPoint": [0, 0, 0], "onPlanePoint": [0, 1, 0] }),
+        // `onPlanePoint` collinear with the origin/X-axis line: no perpendicular Y component.
+        json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [2, 0, 0] }),
+        json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [0, 0, 0] }),
+        // `onPlanePoint` coincident with `origin` too (a degenerate special case of collinear).
+        json!({ "origin": [5, 5, 5], "xAxisPoint": [6, 5, 5], "onPlanePoint": [5, 5, 5] }),
+        // Non-finite coordinates.
+        json!({ "origin": [f64::NAN, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [0, 1, 0] }),
+        json!({ "origin": [0, 0, 0], "xAxisPoint": [f64::INFINITY, 0, 0], "onPlanePoint": [0, 1, 0] }),
+        json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [f64::NAN, f64::NAN, f64::NAN] }),
+    ] {
+        let err = s.execute("ucs", &p).unwrap_err();
+        assert!(err.to_string().contains("ucs") || err.to_string().to_lowercase().contains("xaxispoint"), "{err} for {p}");
+        // Must leave the current UCS exactly as it was before the rejected call — World here.
+        assert_eq!(s.state().unwrap().ucs.current, Ucs::WORLD, "a rejected 3-point definition must not mutate the current UCS: {p}");
+    }
+}
+
+#[test]
+fn ucs_from_three_points_never_panics_on_hostile_input() {
+    // Direct unit-level coverage of `Ucs::from_three_points`, mirroring `ucs.rs`'s own hostile
+    // test conventions for `from_origin_x`.
+    for (origin, xap, opp) in [
+        (Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::ZERO, Vec3::new(f64::INFINITY, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::ZERO, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)),
+        (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO),
+        (Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(f64::NAN, f64::NAN, f64::NAN)),
+    ] {
+        assert!(
+            Ucs::from_three_points(origin, xap, opp).is_none(),
+            "({origin:?}, {xap:?}, {opp:?}) must be refused, not panic or produce a degenerate UCS"
+        );
+    }
+    // A genuinely valid, tilted case must succeed and be a real orthonormal, non-axis-aligned frame.
+    let u = Ucs::from_three_points(Vec3::new(1.0, 2.0, 3.0), Vec3::new(2.0, 2.0, 3.0), Vec3::new(1.0, 3.0, 4.0)).expect("a valid 3-point definition");
+    assert!(u.is_valid());
+    assert!(!u.is_axis_aligned());
+}
+
+// ---------------- Byte-identical regression proof: World/axis-aligned behaviour is unchanged ----------------
+
+#[test]
+fn box_cylinder_sphere_wedge_cone_under_world_and_axis_aligned_ucs_are_byte_identical_to_legacy() {
+    // Direct `to_bits()` comparison against the exact pre-existing closed-form expectations
+    // these commands' own long-standing tests already assert with `assert_eq!` on `f64` (which
+    // is already an exact/bitwise comparison for these values, since none of them involve any
+    // rounding) — mirroring the regression-proof style `plan/STATUS.md`'s 2027-01-02b SWEEP
+    // entry (`scale_identity_and_twist_identity_match_legacy_default_behaviour_byte_for_byte`)
+    // used. World and the flipped-axis UCS both still take the exact same code path as before
+    // this change (`ucs_is_world_or_axis_aligned` true), so this is a genuine regression proof,
+    // not a new coincidence.
+    let mut s = Session::new();
+    s.execute("box", &json!({ "corner": [1.5, -2.25, 0.125], "size": [3.0, 4.0, 5.0] })).unwrap();
+    let (_, b) = box3d(&s).expect("World must still produce a Box3d, not a Mesh3d");
+    assert_eq!(b.corner.x.to_bits(), 1.5_f64.to_bits());
+    assert_eq!(b.corner.y.to_bits(), (-2.25_f64).to_bits());
+    assert_eq!(b.corner.z.to_bits(), 0.125_f64.to_bits());
+    assert_eq!(b.size.x.to_bits(), 3.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [3, 2, 1] })).unwrap();
+    let (_, b) = box3d(&s).expect("an axis-aligned UCS must still produce a Box3d, not a Mesh3d");
+    assert_eq!(b.corner.x.to_bits(), (-2.0_f64).to_bits());
+    assert_eq!(b.corner.y.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(b.corner.z.to_bits(), 0.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.execute("cylinder", &json!({ "base": [1, 2, 3], "radius": 4.0, "height": 5.0 })).unwrap();
+    let (_, c) = cylinder3d(&s).expect("World must still produce a Cylinder3d");
+    assert_eq!(c.base_center.x.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(c.radius.to_bits(), 4.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.execute("sphere", &json!({ "center": [1, 2, 3], "radius": 4.0 })).unwrap();
+    let (_, sp) = sphere3d(&s).expect("World must still produce a Sphere3d");
+    assert_eq!(sp.center.y.to_bits(), 2.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.execute("wedge", &json!({ "corner": [1, 2, 3], "size": [4, 5, 6] })).unwrap();
+    let (_, w) = wedge3d(&s).expect("World must still produce a Wedge3d");
+    assert_eq!(w.size.z.to_bits(), 6.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.execute("cone", &json!({ "base": [1, 2, 3], "baseRadius": 4.0, "height": 5.0 })).unwrap();
+    let (_, c) = cone3d(&s).expect("World must still produce a Cone3d");
+    assert_eq!(c.base_radius.to_bits(), 4.0_f64.to_bits());
+}
+
+// ---------------- DXF round-trip of a solid placed under a tilted UCS ----------------
+
+#[test]
+fn box_under_tilted_ucs_keeps_its_volume_through_a_real_dxf_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [0, 1, 1] })).unwrap();
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("box", &json!({ "corner": [0, 0, 0], "size": [2, 3, 4] })).unwrap();
+    let (_, before) = mesh3d(&s).expect("a Mesh3d entity from the tilted box");
+    let volume_before = before.volume();
+    assert!((volume_before - 24.0).abs() < 1e-6, "volume {volume_before} should be exactly 2*3*4=24 before saving");
+
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after = reopened.model.iter().find_map(|e| match &e.kind {
+        EntityKind::Mesh3d(m) => Some(m.clone()),
+        _ => None,
+    });
+    let after = after.expect("the tilted box's Mesh3d must round-trip through DXF");
+    assert!((after.volume() - volume_before).abs() < 1e-6, "volume must be unchanged after save/reopen: {} vs {}", after.volume(), volume_before);
+}
+
+#[test]
+fn cylinder_under_tilted_ucs_keeps_its_volume_through_a_real_dxf_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [0, 1, 1] })).unwrap();
+    s.execute("cylinder", &json!({ "base": [0, 0, 0], "radius": 2.0, "height": 3.0 })).unwrap();
+    let (_, before) = mesh3d(&s).expect("a Mesh3d entity from the tilted cylinder");
+    let volume_before = before.volume();
+
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after = reopened.model.iter().find_map(|e| match &e.kind {
+        EntityKind::Mesh3d(m) => Some(m.clone()),
+        _ => None,
+    });
+    let after = after.expect("the tilted cylinder's Mesh3d must round-trip through DXF");
+    assert!((after.volume() - volume_before).abs() < 1e-6, "volume must be unchanged after save/reopen: {} vs {}", after.volume(), volume_before);
 }

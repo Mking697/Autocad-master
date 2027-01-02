@@ -91,6 +91,49 @@ impl Ucs {
         let u = Ucs { origin, x_axis: x, y_axis: y };
         u.is_valid().then_some(u)
     }
+
+    /// A UCS from AutoCAD's own real `3point` UCS-definition semantics — confirmed from
+    /// Autodesk's published UCS command reference
+    /// (`help.autodesk.com/cloudhelp/2026/ENU/AutoCAD-Core/files/GUID-0BE49DA1-B323-4758-B49B-4C497D194C7A.htm`,
+    /// "UCS (Command)" §"Specify origin of UCS"): "The three points specify an origin point, a
+    /// point on the positive X axis, and a point on the positive XY plane." Unlike
+    /// [`Ucs::from_origin_x`] (which only has a single independent direction to work with and
+    /// so picks Y to keep Z close to world-up), this can represent **any** orientation at all —
+    /// a genuinely tilted UCS, not just an axis-aligned one — because the third point pins down
+    /// the Y axis (and hence the tilt of the whole XY plane) explicitly, exactly the way real
+    /// AutoCAD's own `3point` option does.
+    ///
+    /// Derivation (standard Gram-Schmidt orthonormalization, not a new convention): the X axis
+    /// is the normalized direction from `origin` to `x_axis_point`; the Y axis is the component
+    /// of the direction from `origin` to `xy_plane_point` that is perpendicular to X, normalized
+    /// — i.e. `xy_plane_point`'s own contribution to Y is kept, its component already explained
+    /// by X is discarded, which is exactly "a point on the positive XY plane" (not necessarily
+    /// perpendicular to X, only non-collinear with the origin/X-axis line) resolving to a
+    /// well-defined positive-Y direction, same as AutoCAD's own behaviour. `Z` is then `X × Y`
+    /// (derived via [`Ucs::z_axis`], not stored), matching every other `Ucs` in this module.
+    ///
+    /// `None` for degenerate input: any of the three points non-finite, `x_axis_point` coincident
+    /// with `origin` (zero-length X direction), or `xy_plane_point` collinear with the
+    /// origin/X-axis line (no perpendicular Y component at all) — a hostile/malformed 3-point
+    /// definition is refused via `Option`/`Result` at the call site, never produces a degenerate
+    /// or non-orthonormal `Ucs`.
+    pub fn from_three_points(origin: Vec3, x_axis_point: Vec3, xy_plane_point: Vec3) -> Option<Ucs> {
+        if !origin.is_finite() || !x_axis_point.is_finite() || !xy_plane_point.is_finite() {
+            return None;
+        }
+        let x = (x_axis_point - origin).normalized();
+        if x.len() <= EPS {
+            return None;
+        }
+        let v = xy_plane_point - origin;
+        let y_raw = v - x * x.dot(v);
+        let y = y_raw.normalized();
+        if y.len() <= EPS {
+            return None;
+        }
+        let u = Ucs { origin, x_axis: x, y_axis: y };
+        u.is_valid().then_some(u)
+    }
 }
 
 impl Default for Ucs {

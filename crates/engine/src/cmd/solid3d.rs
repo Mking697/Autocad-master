@@ -164,6 +164,28 @@ fn run_ucs(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(ucs_json(&u));
     }
     let origin = vec3_param(p, "origin").ok_or_else(|| bad("ucs", "`origin` ([x, y, z]) is required"))?;
+    // Additive widening: real AutoCAD's own `3point` UCS-definition option (confirmed from
+    // Autodesk's published UCS command reference, cited on `Ucs::from_three_points`'s own doc
+    // comment) — an origin, a point on the positive X axis, and a point on the positive XY
+    // plane. This is the only input shape that can describe a genuinely tilted UCS (the
+    // existing `origin`+`xAxis` shape below keeps Z close to world-up, so it can only ever
+    // produce an axis-aligned UCS); tried first so `{origin, xAxisPoint, onPlanePoint}` doesn't
+    // silently fall through to `xAxis`'s own, different error message when both are absent.
+    if let (Some(xap), Some(opp)) = (vec3_param(p, "xAxisPoint"), vec3_param(p, "onPlanePoint")) {
+        let u = Ucs::from_three_points(origin, xap, opp).ok_or_else(|| {
+            bad(
+                "ucs",
+                "`xAxisPoint`/`onPlanePoint` must be finite and not collinear with `origin` \
+                 (the origin, the X-axis point and the XY-plane point must form a genuine \
+                 triangle, not a degenerate/collinear/coincident one)",
+            )
+        })?;
+        s.state_mut()?.ucs.current = u.clone();
+        if let Some(name) = p.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()) {
+            s.state_mut()?.ucs.named.insert(name.to_string(), u.clone());
+        }
+        return Ok(ucs_json(&u));
+    }
     let x_axis = vec3_param(p, "xAxis").ok_or_else(|| bad("ucs", "`xAxis` ([dx, dy, dz]) is required"))?;
     let u = Ucs::from_origin_x(origin, x_axis).ok_or_else(|| bad("ucs", "`xAxis` must be a non-zero, finite direction"))?;
     s.state_mut()?.ucs.current = u.clone();
@@ -176,9 +198,38 @@ fn run_ucs(s: &mut Session, p: &Value) -> Result<Value> {
 // ---------------- BOX ----------------
 
 /// Transform a point given in the current UCS's local coordinate frame into WCS:
-/// `origin + x_axis*local.x + y_axis*local.y + z_axis*local.z`.
+/// `origin + x_axis*local.x + y_axis*local.y + z_axis*local.z`. A fully general affine
+/// transform — correct for **any** valid `Ucs`, including a genuinely tilted one, since `Ucs`
+/// already stores a real orthonormal basis (not just an axis-aligned enum); there never was a
+/// mathematical reason this couldn't handle a tilt, only the callers below historically refused
+/// to ask it to.
 fn ucs_to_wcs_point(u: &Ucs, local: Vec3) -> Vec3 {
     u.origin + u.x_axis * local.x + u.y_axis * local.y + u.z_axis() * local.z
+}
+
+/// Maps every vertex of a mesh tessellated in the current UCS's local frame into WCS via
+/// [`ucs_to_wcs_point`] — used by [`run_box`]/[`run_wedge`]/[`run_cylinder`]/[`run_cone`]'s own
+/// genuinely-tilted-UCS path (see their own doc comments): since none of `Box3d`/`Wedge3d`/
+/// `Cylinder3d`/`Cone3d` can themselves carry a 3D rotation (disclosed at the top of this file),
+/// a solid placed under a tilted UCS is instead tessellated in local coordinates exactly as it
+/// already is for World, then every vertex of that *already-correct* local mesh is carried into
+/// WCS by the same general rotation+translation transform every point parameter already uses —
+/// producing the true rotated solid (an `EntityKind::Mesh3d`, which — unlike the primitive
+/// kinds above — carries no axis-aligned/upright invariant at all) rather than a sheared or
+/// wrong approximation.
+fn mesh_to_wcs(u: &Ucs, mut mesh: Mesh3d) -> Mesh3d {
+    for v in &mut mesh.vertices {
+        *v = ucs_to_wcs_point(u, *v);
+    }
+    mesh
+}
+
+/// True when `u` is `Ucs::WORLD` or any 90-degree-rotation/axis-flip of it — the boundary every
+/// primitive command below still honours with its own pre-existing, byte-identical path; a
+/// `false` here is this file's signal for a genuinely tilted UCS, now handled via
+/// [`mesh_to_wcs`] rather than refused.
+fn ucs_is_world_or_axis_aligned(u: &Ucs) -> bool {
+    *u == Ucs::WORLD || u.is_axis_aligned()
 }
 
 fn run_box(s: &mut Session, p: &Value) -> Result<Value> {
@@ -194,50 +245,65 @@ fn run_box(s: &mut Session, p: &Value) -> Result<Value> {
     // behaviour (picks/coordinates relative to the active UCS). When the current UCS is World,
     // or any 90-degree-rotation/axis-flip of World, transforming local coordinates into WCS still
     // yields a perfectly valid axis-aligned box — just potentially re-oriented/relocated — so this
-    // case is honoured exactly. A genuinely non-axis-aligned (tilted) UCS cannot be represented by
-    // `Box3d` (axis-aligned only) without a new, rotated entity kind that is out of this slice's
-    // scope; such a UCS is refused with a clear error rather than silently producing a wrong WCS
-    // box or silently ignoring the UCS.
+    // case is honoured exactly, byte-identically to before this change. A genuinely tilted UCS
+    // cannot be represented by `Box3d` (axis-aligned only) without a new, rotated entity kind —
+    // rather than refuse, this now tessellates the box in local UCS coordinates (exactly as
+    // `cadcraft_geom::tessellate_box` already tessellates a World box) and carries every vertex
+    // into WCS via `mesh_to_wcs`, producing an exact `EntityKind::Mesh3d` of the true rotated box
+    // (see `mesh_to_wcs`'s own doc comment).
     let ucs = s.state()?.ucs.current.clone();
-    let (corner, size) = if ucs == Ucs::WORLD {
-        (corner, size)
-    } else if ucs.is_axis_aligned() {
-        // Transform both the near corner and the opposite corner (corner + size) through the
-        // UCS, then re-derive size from the two transformed WCS points. This handles the sign
-        // flips introduced by a flipped/rotated axis correctly: the transform is affine, so the
-        // opposite corner maps to the true opposite corner in WCS too.
-        let far = Vec3::new(corner.x + size.x, corner.y + size.y, corner.z + size.z);
-        let wcs_corner = ucs_to_wcs_point(&ucs, corner);
-        let wcs_far = ucs_to_wcs_point(&ucs, far);
-        (wcs_corner, wcs_far - wcs_corner)
-    } else {
-        return Err(bad(
-            "box",
-            "the current UCS is not WCS-axis-aligned (not World and not a 90-degree rotation/axis-flip of it); \
-             `box` cannot yet create a UCS-tilted solid — Box3d only represents axis-aligned boxes. \
-             Reset to World (or an axis-aligned UCS) before using `box`, or give coordinates already in WCS.",
-        ));
-    };
-    // `size` may be given as an opposite corner in any direction; re-anchor to the true minimum
-    // corner with positive extents so `Box3d`'s own axis-aligned invariant always holds.
+    if ucs_is_world_or_axis_aligned(&ucs) {
+        let (corner, size) = if ucs == Ucs::WORLD {
+            (corner, size)
+        } else {
+            // Transform both the near corner and the opposite corner (corner + size) through the
+            // UCS, then re-derive size from the two transformed WCS points. This handles the sign
+            // flips introduced by a flipped/rotated axis correctly: the transform is affine, so the
+            // opposite corner maps to the true opposite corner in WCS too.
+            let far = Vec3::new(corner.x + size.x, corner.y + size.y, corner.z + size.z);
+            let wcs_corner = ucs_to_wcs_point(&ucs, corner);
+            let wcs_far = ucs_to_wcs_point(&ucs, far);
+            (wcs_corner, wcs_far - wcs_corner)
+        };
+        // `size` may be given as an opposite corner in any direction; re-anchor to the true minimum
+        // corner with positive extents so `Box3d`'s own axis-aligned invariant always holds.
+        let lo = Vec3::new(corner.x.min(corner.x + size.x), corner.y.min(corner.y + size.y), corner.z.min(corner.z + size.z));
+        let b = Box3d { corner: lo, size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()) };
+        if !b.is_valid() {
+            return Err(bad("box", "the box has zero or non-finite extent on at least one axis"));
+        }
+        let handle = s.add_entity(EntityKind::Box3d(b))?;
+        return Ok(json!({ "handle": handle.hex() }));
+    }
+    // Genuinely tilted UCS: re-anchor to the true minimum corner in *local* coordinates first
+    // (same re-anchoring `Box3d`'s own invariant needs, just performed before rotating into WCS
+    // instead of after), then tessellate and rotate every vertex.
     let lo = Vec3::new(corner.x.min(corner.x + size.x), corner.y.min(corner.y + size.y), corner.z.min(corner.z + size.z));
-    let b = Box3d { corner: lo, size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()) };
-    if !b.is_valid() {
+    let local_size = Vec3::new(size.x.abs(), size.y.abs(), size.z.abs());
+    if !lo.is_finite() || !local_size.is_finite() || local_size.x <= 1e-9 || local_size.y <= 1e-9 || local_size.z <= 1e-9 {
         return Err(bad("box", "the box has zero or non-finite extent on at least one axis"));
     }
-    let handle = s.add_entity(EntityKind::Box3d(b))?;
+    let mesh = mesh_to_wcs(&ucs, tessellate_box(lo, local_size));
+    if !mesh.is_valid() {
+        return Err(bad("box", "the tilted box produced an invalid mesh"));
+    }
+    let handle = s.add_entity(EntityKind::Mesh3d(mesh))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 
 // ---------------- CYLINDER ----------------
 
 /// Transform a single point parameter (`base`/`center`) through the session's current UCS,
-/// exactly mirroring `run_box`'s own boundary: World is an identity fast path, any other
-/// axis-aligned UCS (90-degree rotation and/or axis-flip) transforms the point into WCS via
-/// [`ucs_to_wcs_point`], and a genuinely tilted UCS is refused with a clear, named error rather
-/// than silently placing the entity at the wrong point. Unlike `run_box`'s extent/size, a single
-/// point has no sign to get wrong, so no axis-flip sign handling is needed here — callers
-/// (`run_cylinder`/`run_sphere`) only need the repositioned point back.
+/// exactly mirroring `run_box`'s own World/axis-aligned fast paths: World is an identity fast
+/// path, any other axis-aligned UCS (90-degree rotation and/or axis-flip) transforms the point
+/// into WCS via [`ucs_to_wcs_point`]. A genuinely tilted UCS is refused here with a clear,
+/// named error: still correct for `sphere`/`torus`/`pyramid`/`polysolid` (which have no 3D
+/// rotation of their own to apply — see their own call sites for the disclosed, narrower set
+/// this restriction still applies to after this change: `sphere` no longer calls this helper at
+/// all, since a sphere's own radius has no orientation either way, so it can honour a tilted
+/// UCS with nothing more than this same point transform — see `run_sphere`). `cylinder`/`cone`
+/// also no longer call this for a genuinely tilted UCS (see their own doc comments) since their
+/// axis must rotate with the UCS too, which only a full mesh tessellation can represent.
 fn ucs_aware_point(s: &Session, cmd: &str, local: Vec3) -> Result<Vec3> {
     let ucs = s.state()?.ucs.current.clone();
     if ucs == Ucs::WORLD {
@@ -261,14 +327,33 @@ fn run_cylinder(s: &mut Session, p: &Value) -> Result<Value> {
     let radius = p.get("radius").and_then(Value::as_f64).ok_or_else(|| bad("cylinder", "`radius` (number) is required"))?;
     let height = p.get("height").and_then(Value::as_f64).ok_or_else(|| bad("cylinder", "`height` (number) is required"))?;
     // `base` is given in the session's current UCS, matching `run_box`'s own convention (see its
-    // doc comment). A radius/height is never negative in either frame, so — unlike `box`'s
-    // extent/size — no axis-flip sign handling is needed; only the base point needs repositioning.
-    let base = ucs_aware_point(s, "cylinder", base)?;
-    let c = Cylinder3d { base_center: base, radius, height };
-    if !c.is_valid() {
+    // doc comment). For World or any axis-aligned UCS, a radius/height is never negative in
+    // either frame — unlike `box`'s extent/size — so only the base point needs repositioning;
+    // this path is byte-identical to before this change. A genuinely tilted UCS, though, must
+    // rotate the cylinder's own axis along with the UCS's local Z (a real AutoCAD CYLINDER's
+    // axis always follows the current UCS's Z at creation time) — `Cylinder3d` has no axis field
+    // of its own (disclosed at the top of this file), so this is represented the same way
+    // `run_box`'s tilted path is: tessellate in local coordinates, then carry every vertex into
+    // WCS via `mesh_to_wcs`, producing an `EntityKind::Mesh3d` whose side wall genuinely runs
+    // along the tilted UCS's Z axis rather than staying upright along world Z.
+    let ucs = s.state()?.ucs.current.clone();
+    if ucs_is_world_or_axis_aligned(&ucs) {
+        let base = ucs_aware_point(s, "cylinder", base)?;
+        let c = Cylinder3d { base_center: base, radius, height };
+        if !c.is_valid() {
+            return Err(bad("cylinder", "`radius` and `height` must both be finite and strictly positive"));
+        }
+        let handle = s.add_entity(EntityKind::Cylinder3d(c))?;
+        return Ok(json!({ "handle": handle.hex() }));
+    }
+    if !(base.is_finite() && radius.is_finite() && radius > 1e-9 && height.is_finite() && height > 1e-9) {
         return Err(bad("cylinder", "`radius` and `height` must both be finite and strictly positive"));
     }
-    let handle = s.add_entity(EntityKind::Cylinder3d(c))?;
+    let mesh = mesh_to_wcs(&ucs, tessellate_cylinder(base, radius, height, CYLINDER_SEGMENTS));
+    if !mesh.is_valid() {
+        return Err(bad("cylinder", "the tilted cylinder produced an invalid mesh"));
+    }
+    let handle = s.add_entity(EntityKind::Mesh3d(mesh))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 
@@ -278,8 +363,16 @@ fn run_sphere(s: &mut Session, p: &Value) -> Result<Value> {
     let center = vec3_param(p, "center").ok_or_else(|| bad("sphere", "`center` ([x, y, z]) is required"))?;
     let radius = p.get("radius").and_then(Value::as_f64).ok_or_else(|| bad("sphere", "`radius` (number) is required"))?;
     // `center` is given in the session's current UCS, same convention as `box`/`cylinder`. A
-    // sphere has no orientation to begin with, so only its single point needs repositioning.
-    let center = ucs_aware_point(s, "sphere", center)?;
+    // sphere has no orientation at all — rotating a sphere about its own centre leaves it
+    // unchanged — so, unlike `box`/`wedge`/`cylinder`/`cone`, it never needs the mesh-fallback
+    // path at all: a genuinely tilted UCS only ever needs its centre correctly repositioned,
+    // which the general `ucs_to_wcs_point` transform already does correctly for World, any
+    // axis-aligned UCS, and any genuinely tilted one alike (see `ucs_to_wcs_point`'s own doc
+    // comment on why it was always general). The `ucs == Ucs::WORLD` fast path below is kept
+    // only to stay byte-identical to the pre-existing World behaviour (no new floating-point
+    // operations introduced on that path), not because the general formula would be wrong there.
+    let ucs = s.state()?.ucs.current.clone();
+    let center = if ucs == Ucs::WORLD { center } else { ucs_to_wcs_point(&ucs, center) };
     let sph = Sphere3d { center, radius };
     if !sph.is_valid() {
         return Err(bad("sphere", "`radius` must be finite and strictly positive"));
@@ -302,36 +395,44 @@ fn run_wedge(s: &mut Session, p: &Value) -> Result<Value> {
     // `corner`/`size` are given in the session's current UCS, exactly like `run_box`'s own
     // corner/size (wedge has the same corner+size extent shape as box, with the taper always
     // along the UCS's local +X). Duplicated rather than extracted into a shared helper with
-    // `run_box`: `run_box`'s own body is untouched by this change (see this file's own
-    // instructions), and the two differ in entity kind, so inlining avoids any risk of altering
-    // `run_box`'s already-tested behaviour.
+    // `run_box`: `run_box`'s own World/axis-aligned body is untouched by this change (see this
+    // file's own instructions), and the two differ in entity kind, so inlining avoids any risk
+    // of altering `run_box`'s already-tested behaviour. A genuinely tilted UCS follows the same
+    // mesh-fallback shape `run_box` uses (see `mesh_to_wcs`'s own doc comment), tessellating via
+    // `tessellate_wedge` instead of `tessellate_box`.
     let ucs = s.state()?.ucs.current.clone();
-    let (corner, size) = if ucs == Ucs::WORLD {
-        (corner, size)
-    } else if ucs.is_axis_aligned() {
-        // Transform both the near corner and the opposite corner (corner + size) through the
-        // UCS, then re-derive size from the two transformed WCS points — handles axis-flip sign
-        // flips correctly, exactly as `run_box` does, since the transform is affine.
-        let far = Vec3::new(corner.x + size.x, corner.y + size.y, corner.z + size.z);
-        let wcs_corner = ucs_to_wcs_point(&ucs, corner);
-        let wcs_far = ucs_to_wcs_point(&ucs, far);
-        (wcs_corner, wcs_far - wcs_corner)
-    } else {
-        return Err(bad(
-            "wedge",
-            "the current UCS is not WCS-axis-aligned (not World and not a 90-degree rotation/axis-flip of it); \
-             `wedge` cannot yet create a UCS-tilted solid — Wedge3d only represents axis-aligned wedges. \
-             Reset to World (or an axis-aligned UCS) before using `wedge`, or give coordinates already in WCS.",
-        ));
-    };
-    // Same re-anchor-to-minimum-corner convention as `box`: `size`/`corner2` may point in any
-    // direction, so the wedge always ends up with a positive extent and the true minimum corner.
+    if ucs_is_world_or_axis_aligned(&ucs) {
+        let (corner, size) = if ucs == Ucs::WORLD {
+            (corner, size)
+        } else {
+            // Transform both the near corner and the opposite corner (corner + size) through the
+            // UCS, then re-derive size from the two transformed WCS points — handles axis-flip sign
+            // flips correctly, exactly as `run_box` does, since the transform is affine.
+            let far = Vec3::new(corner.x + size.x, corner.y + size.y, corner.z + size.z);
+            let wcs_corner = ucs_to_wcs_point(&ucs, corner);
+            let wcs_far = ucs_to_wcs_point(&ucs, far);
+            (wcs_corner, wcs_far - wcs_corner)
+        };
+        // Same re-anchor-to-minimum-corner convention as `box`: `size`/`corner2` may point in any
+        // direction, so the wedge always ends up with a positive extent and the true minimum corner.
+        let lo = Vec3::new(corner.x.min(corner.x + size.x), corner.y.min(corner.y + size.y), corner.z.min(corner.z + size.z));
+        let w = Wedge3d { corner: lo, size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()) };
+        if !w.is_valid() {
+            return Err(bad("wedge", "the wedge has zero or non-finite extent on at least one axis"));
+        }
+        let handle = s.add_entity(EntityKind::Wedge3d(w))?;
+        return Ok(json!({ "handle": handle.hex() }));
+    }
     let lo = Vec3::new(corner.x.min(corner.x + size.x), corner.y.min(corner.y + size.y), corner.z.min(corner.z + size.z));
-    let w = Wedge3d { corner: lo, size: Vec3::new(size.x.abs(), size.y.abs(), size.z.abs()) };
-    if !w.is_valid() {
+    let local_size = Vec3::new(size.x.abs(), size.y.abs(), size.z.abs());
+    if !lo.is_finite() || !local_size.is_finite() || local_size.x <= 1e-9 || local_size.y <= 1e-9 || local_size.z <= 1e-9 {
         return Err(bad("wedge", "the wedge has zero or non-finite extent on at least one axis"));
     }
-    let handle = s.add_entity(EntityKind::Wedge3d(w))?;
+    let mesh = mesh_to_wcs(&ucs, tessellate_wedge(lo, local_size));
+    if !mesh.is_valid() {
+        return Err(bad("wedge", "the tilted wedge produced an invalid mesh"));
+    }
+    let handle = s.add_entity(EntityKind::Mesh3d(mesh))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 
@@ -348,18 +449,45 @@ fn run_cone(s: &mut Session, p: &Value) -> Result<Value> {
     let height = p.get("height").and_then(Value::as_f64).ok_or_else(|| bad("cone", "`height` (number) is required"))?;
     let top_radius = p.get("topRadius").and_then(Value::as_f64).unwrap_or(0.0);
     // `base` is given in the session's current UCS, same convention as `box`/`cylinder`/`sphere`.
-    // Neither radius is ever negative in either frame, so — like `cylinder`/`sphere` and unlike
-    // `box`'s extent/size — only the base point needs repositioning, not any sign handling.
-    let base = ucs_aware_point(s, "cone", base)?;
-    let c = Cone3d { base_center: base, base_radius, height, top_radius };
-    if !c.is_valid() {
+    // For World or any axis-aligned UCS, neither radius is ever negative in either frame — like
+    // `cylinder`/`sphere` — so only the base point needs repositioning; this path is
+    // byte-identical to before this change. A genuinely tilted UCS must rotate the cone's own
+    // axis along with the UCS's local Z, exactly like `run_cylinder`'s own tilted path (see its
+    // doc comment) — `Cone3d` has no axis field either, so this is represented the same way, via
+    // `mesh_to_wcs`/`tessellate_cone` producing an `EntityKind::Mesh3d`.
+    let ucs = s.state()?.ucs.current.clone();
+    if ucs_is_world_or_axis_aligned(&ucs) {
+        let base = ucs_aware_point(s, "cone", base)?;
+        let c = Cone3d { base_center: base, base_radius, height, top_radius };
+        if !c.is_valid() {
+            return Err(bad(
+                "cone",
+                "`baseRadius` and `height` must both be finite and strictly positive, and `topRadius` \
+                 (if given) must be finite and non-negative",
+            ));
+        }
+        let handle = s.add_entity(EntityKind::Cone3d(c))?;
+        return Ok(json!({ "handle": handle.hex() }));
+    }
+    if !(base.is_finite()
+        && base_radius.is_finite()
+        && base_radius > 1e-9
+        && height.is_finite()
+        && height > 1e-9
+        && top_radius.is_finite()
+        && top_radius >= 0.0)
+    {
         return Err(bad(
             "cone",
             "`baseRadius` and `height` must both be finite and strictly positive, and `topRadius` \
              (if given) must be finite and non-negative",
         ));
     }
-    let handle = s.add_entity(EntityKind::Cone3d(c))?;
+    let mesh = mesh_to_wcs(&ucs, tessellate_cone(base, base_radius, height, top_radius, CONE_SEGMENTS));
+    if !mesh.is_valid() {
+        return Err(bad("cone", "the tilted cone produced an invalid mesh"));
+    }
+    let handle = s.add_entity(EntityKind::Mesh3d(mesh))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 
