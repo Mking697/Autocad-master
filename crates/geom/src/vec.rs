@@ -174,6 +174,22 @@ impl Vec3 {
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
+    /// Rotates `self` by `theta` radians around the 3D line through `axis_point` in direction
+    /// `axis_dir` (must already be a unit vector — callers normalize once up front rather than
+    /// paying for it per point). Standard axis-angle (Rodrigues) rotation formula: decompose
+    /// `v = self - axis_point` into its component along the axis (unchanged by the rotation)
+    /// and its component perpendicular to the axis (rotated within the plane perpendicular to
+    /// the axis by `theta`), recombined as
+    /// `v*cos(theta) + (axis_dir x v)*sin(theta) + axis_dir*(axis_dir.dot(v))*(1-cos(theta))`.
+    /// Pure arithmetic on whatever `self`/`axis_point`/`axis_dir`/`theta` are given — never
+    /// panics — so a non-finite input simply produces a non-finite (NaN/Inf) result a caller can
+    /// reject with [`Vec3::is_finite`], exactly like every other vector operation here.
+    pub fn rotate_about_axis(self, axis_point: Vec3, axis_dir: Vec3, theta: f64) -> Vec3 {
+        let v = self - axis_point;
+        let (s, c) = theta.sin_cos();
+        let rotated = v * c + axis_dir.cross(v) * s + axis_dir * (axis_dir.dot(v) * (1.0 - c));
+        axis_point + rotated
+    }
 }
 
 impl Add for Vec3 {
@@ -204,6 +220,49 @@ impl Neg for Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotate_about_axis_matches_textbook_rotation_about_z() {
+        // Axis along world Z through the origin: rotating (x, y, z) by theta must match the
+        // standard 2D rotation in the XY plane, with Z unchanged.
+        let p = Vec3::new(3.0, 4.0, 5.0);
+        for theta in [0.1_f64, 1.0, std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 4.0] {
+            let out = p.rotate_about_axis(Vec3::ZERO, Vec3::Z, theta);
+            let expect2d = p.xy().rotate(theta);
+            assert!((out.x - expect2d.x).abs() < 1e-9, "x mismatch at theta {theta}: {out:?}");
+            assert!((out.y - expect2d.y).abs() < 1e-9, "y mismatch at theta {theta}: {out:?}");
+            assert!((out.z - p.z).abs() < 1e-9, "z must be unchanged at theta {theta}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn rotate_about_axis_is_identity_at_theta_zero_and_preserves_distance_from_axis() {
+        let axis_point = Vec3::new(1.0, -2.0, 3.0);
+        let axis_dir = Vec3::new(1.0, 1.0, 1.0).normalized();
+        let p = Vec3::new(5.0, -3.0, 2.0);
+        let identity = p.rotate_about_axis(axis_point, axis_dir, 0.0);
+        assert!((identity - p).len() < 1e-9, "theta=0 must be the identity, got {identity:?}");
+
+        // Rotation around a line is an isometry: distance from the axis line is preserved.
+        let dist_before = (p - axis_point).cross(axis_dir).len();
+        for theta in [0.3_f64, 1.7, 3.5] {
+            let out = p.rotate_about_axis(axis_point, axis_dir, theta);
+            let dist_after = (out - axis_point).cross(axis_dir).len();
+            assert!((dist_after - dist_before).abs() < 1e-9, "theta {theta}: distance from axis changed ({dist_before} -> {dist_after})");
+        }
+    }
+
+    #[test]
+    fn rotate_about_axis_never_panics_on_nonfinite_input() {
+        for theta in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let out = Vec3::new(1.0, 2.0, 3.0).rotate_about_axis(Vec3::ZERO, Vec3::Z, theta);
+            // Non-finite input legitimately produces a non-finite result; the only requirement
+            // is that computing it never panics (no division, no indexing in this formula).
+            let _ = out;
+        }
+        let out = Vec3::new(f64::NAN, 1.0, 1.0).rotate_about_axis(Vec3::ZERO, Vec3::Z, 1.0);
+        let _ = out;
+    }
 
     #[test]
     fn midpoint_handles_finite_coordinate_extremes() {
