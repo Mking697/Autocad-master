@@ -344,6 +344,7 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
     };
     let line_tolerance = v.get("lineTolerance").and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0);
     let meta = handle_param(v, "meta");
+    let spec_table = handle_param(v, "specTable");
     let doors = match v.get("doors") {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) => Some(
@@ -388,6 +389,7 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
         boundary_lines,
         line_tolerance,
         meta,
+        spec_table,
         doors,
         flashing,
         partitions,

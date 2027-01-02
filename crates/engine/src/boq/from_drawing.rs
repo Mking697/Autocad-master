@@ -243,6 +243,8 @@ pub enum FromDrawingError {
     TooManyVertices(Handle),
     #[error("{0:?} must be a block reference (INSERT), found {1}")]
     NotInsert(Handle, &'static str),
+    #[error("{0:?} must be a TABLE entity, found {1}")]
+    NotTable(Handle, &'static str),
     #[error("{0:?} has no `{1}` attribute")]
     MissingAttrib(Handle, &'static str),
     #[error("{handle:?}'s `{tag}` attribute {value:?} is not a valid number")]
@@ -295,6 +297,17 @@ pub struct DrawingRoomParams {
     pub line_tolerance: Option<f64>,
     /// An attributed block reference carrying the room-level numbers (required).
     pub meta: Option<Handle>,
+    /// A real-world shop convention found on customer-authored drawings: an `ACAD_TABLE` entity
+    /// placed beside the room's own plan view, stating its name and WALL/CEILING/FLOOR thickness
+    /// in plain prose rather than an attributed block (confirmed on `HK-272-(A3-S2).dwg`'s own
+    /// spec boxes — see [`spec_table_room`]'s own doc comment for the exact convention). Given
+    /// explicitly, or `None` to auto-detect: every `Table` in the boundary's own space whose
+    /// title row parses as a spec box is a candidate, matched to the NEAREST one (by insert-point
+    /// distance to the boundary's own centroid) when more than one exists in a multi-room
+    /// drawing. Each field this finds (`name`, `wall_th`, `ceil_th`, `floor_th`) fills in for
+    /// [`DEFAULT_META`]'s own shop default -- an attributed `meta` block (if also present) still
+    /// wins field-by-field over this, same precedence `meta` already has over the shop default.
+    pub spec_table: Option<Handle>,
     /// Door block references, given explicitly; `None` auto-detects every attributed INSERT in
     /// the boundary's own space that carries a `CLEARW` attribute.
     pub doors: Option<Vec<Handle>>,
@@ -439,6 +452,107 @@ fn butt_joint_side_edges(meta_h: Handle, raw: &str, points: &[(f64, f64)]) -> FR
     Ok(out)
 }
 
+/// Parses one spec-table title cell of the shop's own real convention, e.g.
+/// `"FREEZER ROOM :- 3592 X 9267 X 2840 MM (EXT)"` (confirmed on `HK-272-(A3-S2).dwg`'s own real
+/// `ACAD_TABLE` spec boxes — see [`spec_table_room`]'s own doc comment) -- `plain` must already be
+/// stripped of MTEXT inline formatting codes (`cadcraft_fonts::plain_mtext`). Returns
+/// `(name, w, l, h)` in mm. Deliberately tolerant of the exact separator spelling (`":-"` or just
+/// `":"`) and the "X"/"x" dimension separator, but returns `None` (never guesses) the moment the
+/// shape doesn't match — a title this doesn't recognise is simply not used as a spec source,
+/// falling through to the next default layer same as a `meta` block missing that attribute.
+fn parse_spec_title(plain: &str) -> Option<(String, f64, f64, f64)> {
+    let (name, rest) = match plain.split_once(":-") {
+        Some((n, r)) => (n, r),
+        None => plain.split_once(':')?,
+    };
+    let upper = rest.to_ascii_uppercase();
+    let mm_at = upper.find("MM")?;
+    let dims = &rest[..mm_at];
+    let nums: Vec<f64> = dims.split(['x', 'X']).map(str::trim).filter(|t| !t.is_empty()).filter_map(|t| t.parse::<f64>().ok()).collect();
+    let [w, l, h] = nums.as_slice() else { return None };
+    if !(w.is_finite() && l.is_finite() && h.is_finite()) {
+        return None;
+    }
+    Some((name.trim().to_string(), *w, *l, *h))
+}
+
+/// Parses a thickness cell of the same real convention, e.g. `"120 MM THICK  PP/PP."` or a
+/// glued `"60MM THICK PP/PP."` (both forms seen in the same real file) -- the first numeric token
+/// immediately followed by (or fused with) `"MM"`, case-insensitive. `None` (not a hard error) the
+/// moment the cell doesn't contain a recognisable number — an unrelated/blank cell (e.g. this
+/// file's own blank FLOOR row) is simply not used, never misparsed into a bogus thickness.
+fn parse_thickness_mm(plain: &str) -> Option<f64> {
+    let tokens: Vec<&str> = plain.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        if let Some(num) = lower.strip_suffix("mm")
+            && let Ok(v) = num.parse::<f64>()
+            && v.is_finite()
+        {
+            return Some(v);
+        }
+        if let Ok(v) = tok.parse::<f64>()
+            && v.is_finite()
+            && tokens.get(i + 1).is_some_and(|next| next.to_ascii_lowercase().starts_with("mm"))
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// One room's worth of numbers read from the shop's own real spec-table convention (see
+/// [`spec_table_room`]'s own doc comment) -- every field optional, since a row this doesn't
+/// recognise (missing, blank, or a shape `parse_thickness_mm`/`parse_spec_title` doesn't match)
+/// just leaves that one field `None`, falling through to whatever layer `room_from_drawing`
+/// already uses below it (an attributed `meta` block, then [`DEFAULT_META`]'s shop default).
+#[derive(Default)]
+struct SpecTableRoom {
+    name: Option<String>,
+    wall_th: Option<f64>,
+    ceil_th: Option<f64>,
+    floor_th: Option<f64>,
+}
+
+/// Reads `t`'s own cells per the shop's real spec-table convention (confirmed on
+/// `HK-272-(A3-S2).dwg`'s own `ACAD_TABLE` entities, one per room, placed beside that room's own
+/// plan view — no CADCraft/attributed-block authoring at all, this is the customer's OWN real
+/// drafting convention, not something CADCraft introduced):
+/// - Row 0, column 0: the room's own title, `"<NAME> :- W X L X H MM (EXT)"` ([`parse_spec_title`]).
+/// - A later row whose column 0 (case-insensitive, trimmed) reads `"WALL"`/`"CEILING"`/`"FLOOR"`:
+///   column 1 is that surface's thickness, `"<N> MM THICK ..."` ([`parse_thickness_mm`]).
+/// - Every other row (a `"DOOR"` row's own free-text clear-opening description, a revision block,
+///   …) is ignored — this convention has no further structured fields this reader understands yet.
+fn spec_table_room(t: &cadcraft_doc::Table) -> SpecTableRoom {
+    let mut out = SpecTableRoom::default();
+    let Some(title_row) = t.cells.first() else { return out };
+    if let Some(title_cell) = title_row.first() {
+        let plain = cadcraft_fonts::plain_mtext(&title_cell.text);
+        if let Some((name, w, l, h)) = parse_spec_title(&plain) {
+            // The spec box states external W x L x H; only the name is used here (the room's real
+            // plan extents are already read from its own boundary geometry, never overridden by a
+            // label that could drift out of sync with the actual drawing) -- `w`/`l`/`h` are kept
+            // in this match arm (not `_`) purely to document what the 3 numbers mean, deliberately
+            // unused for now.
+            let _ = (w, l, h);
+            out.name = Some(name);
+        }
+    }
+    for row in t.cells.iter() {
+        let Some(label_cell) = row.first() else { continue };
+        let label = cadcraft_fonts::plain_mtext(&label_cell.text).trim().to_ascii_uppercase();
+        let Some(value_cell) = row.get(1) else { continue };
+        let value = cadcraft_fonts::plain_mtext(&value_cell.text);
+        match label.as_str() {
+            "WALL" => out.wall_th = parse_thickness_mm(&value),
+            "CEILING" => out.ceil_th = parse_thickness_mm(&value),
+            "FLOOR" => out.floor_th = parse_thickness_mm(&value),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn boundary_points(doc: &Drawing, h: Handle, scale: f64) -> FResult<Vec<(f64, f64)>> {
     let e = get_entity(doc, h)?;
     match &e.kind {
@@ -536,10 +650,53 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
             }),
         }
     };
-    let name = meta_e.and_then(|(_, e)| attrib(e, "NAME")).unwrap_or_default().to_string();
+    // `spec_table` is the shop's own real alternative to an attributed `meta` block (see
+    // `DrawingRoomParams::spec_table`'s own doc comment) -- resolved BEFORE `name`/`wall_th`/
+    // `ceil_th`/`floor_th` below so each of those can use it as the fallback layer between an
+    // explicit `meta` attribute and DEFAULT_META's own shop default.
+    let spec: SpecTableRoom = match &p.spec_table {
+        Some(h) => {
+            let e = get_entity(doc, *h)?;
+            match &e.kind {
+                EntityKind::Table(t) => spec_table_room(t),
+                other => return Err(FromDrawingError::NotTable(*h, other.type_name())),
+            }
+        }
+        None => {
+            let space = doc.space_of(p.boundary).unwrap_or(Space::Model);
+            let store = doc.space(&space).ok_or(FromDrawingError::NoEntity(p.boundary))?;
+            if store.len() > MAX_DOOR_CANDIDATES {
+                return Err(FromDrawingError::TooManyCandidates);
+            }
+            let n = points.len().max(1) as f64;
+            let (sx, sy) = points.iter().fold((0.0, 0.0), |(ax, ay), &(x, y)| (ax + x, ay + y));
+            let centroid = (sx / n, sy / n);
+            let mut best: Option<(f64, &cadcraft_doc::Table)> = None;
+            for e in store.iter() {
+                let EntityKind::Table(t) = &e.kind else { continue };
+                let title_plain = t.cells.first().and_then(|r| r.first()).map(|c| cadcraft_fonts::plain_mtext(&c.text)).unwrap_or_default();
+                if parse_spec_title(&title_plain).is_none() {
+                    continue;
+                }
+                let dx = t.insert.x * scale - centroid.0;
+                let dy = t.insert.y * scale - centroid.1;
+                let d2 = dx * dx + dy * dy;
+                let better = match &best {
+                    None => true,
+                    Some((bd, _)) => d2 < *bd,
+                };
+                if better {
+                    best = Some((d2, t));
+                }
+            }
+            best.map(|(_, t)| spec_table_room(t)).unwrap_or_default()
+        }
+    };
+
+    let name = meta_e.and_then(|(_, e)| attrib(e, "NAME")).map(str::to_string).unwrap_or_else(|| spec.name.clone().unwrap_or_default());
     let h_room = num_or_default("H", DEFAULT_META.h)?;
-    let wall_th = num_or_default("WALLTH", DEFAULT_META.wall_th)?;
-    let ceil_th = num_or_default("CEILTH", DEFAULT_META.ceil_th)?;
+    let wall_th = num_or_default("WALLTH", spec.wall_th.unwrap_or(DEFAULT_META.wall_th))?;
+    let ceil_th = num_or_default("CEILTH", spec.ceil_th.unwrap_or(DEFAULT_META.ceil_th))?;
     let module = num_or_default("MODULE", DEFAULT_META.module)?;
     let corner_leg = num_or_default("CORNERLEG", DEFAULT_META.corner_leg)?;
     let min_panel_width = num_or_default("MINPANELWIDTH", DEFAULT_META.min_panel_width)?;
@@ -548,7 +705,7 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
     let balance_pieces = meta_e.and_then(|(_, e)| opt_num_attrib(e, "BALANCEPIECES")).map(|v| v as u32);
     let l_cut = meta_e.and_then(|(_, e)| attrib(e, "LCUT")).map(|v| v.eq_ignore_ascii_case("true"));
     let boq_group = meta_e.and_then(|(_, e)| attrib(e, "BOQGROUP")).map(str::to_string);
-    let floor_th = meta_e.and_then(|(_, e)| opt_num_attrib(e, "FLOORTH")).unwrap_or(0.0);
+    let floor_th = meta_e.and_then(|(_, e)| opt_num_attrib(e, "FLOORTH")).unwrap_or_else(|| spec.floor_th.unwrap_or(0.0));
     let floor_desc = meta_e.and_then(|(_, e)| attrib(e, "FLOORDESC")).unwrap_or_default().to_string();
 
     let n = points.len();
@@ -1168,6 +1325,125 @@ mod tests {
         let (doc, boundary, _meta, _door) = fixture();
         let err = boundary_points_from_lines(&doc, &[boundary], 1.0, None).unwrap_err();
         assert!(matches!(err, FromDrawingError::NotLine(..)), "{err:?}");
+    }
+
+    /// The shop's own real spec-table convention, confirmed on `HK-272-(A3-S2).dwg`'s own
+    /// `ACAD_TABLE` entities: row 0 is the room's title, later rows carry WALL/CEILING/FLOOR
+    /// thickness in plain prose -- no attributed block at all. `cell`/`blank` mirror the real
+    /// file's own cell shape (rich-text inline codes wrapped in `{...}`, some cells genuinely
+    /// blank like this file's own FLOOR row).
+    fn spec_table_cell(text: &str) -> cadcraft_doc::TableCell {
+        cadcraft_doc::TableCell { text: text.to_string(), ..Default::default() }
+    }
+    fn real_spec_table(doc: &mut Drawing, at: Vec3, wall_mm: f64) -> Handle {
+        let table = cadcraft_doc::Table {
+            insert: at,
+            col_widths: vec![200.0, 200.0],
+            row_heights: vec![40.0, 40.0, 40.0, 40.0],
+            cells: vec![
+                vec![spec_table_cell("{\\fArial|b1|i0|c0|p34;\\C5;FREEZER ROOM :- 3592 X 5207 X 2840 MM (EXT)}"), spec_table_cell("")],
+                vec![spec_table_cell("{\\C7;WALL}"), spec_table_cell(&format!("{{\\C7;{wall_mm:.0} MM THICK  PP/PP.}}"))],
+                vec![spec_table_cell("{\\C7;CEILING}"), spec_table_cell("{\\C7;120 MM THICK PP/PP.}")],
+                vec![spec_table_cell("{\\C7;FLOOR}"), spec_table_cell("")],
+            ],
+            style: "Standard".into(),
+            text_height: 40.0,
+            title: false,
+            header: false,
+            row_styles: Vec::new(),
+            breaks: None,
+            data_link: None,
+        };
+        let e = Entity::new(doc.new_handle(), EntityKind::Table(table));
+        let h = e.handle;
+        doc.model.push(e);
+        h
+    }
+
+    #[test]
+    fn explicit_spec_table_fills_name_and_wall_ceil_thickness_when_no_meta_block() {
+        let (mut doc, boundary, _meta, _door) = fixture();
+        let spec_h = real_spec_table(&mut doc, Vec3::new(9000.0, 2000.0, 0.0), 120.0);
+        let p = DrawingRoomParams { boundary, meta: None, spec_table: Some(spec_h), doors: None, door_tol: None, scale: None, ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("builds a room from the real spec-table convention");
+        assert_eq!(room.name, "FREEZER ROOM");
+        assert_eq!(room.wall_th, 120.0);
+        assert_eq!(room.ceil_th, 120.0);
+        // The spec box's own blank FLOOR row leaves floor thickness at its usual 0.0 default --
+        // never misparsed into a bogus number.
+        assert_eq!(room.floor.th, 0.0);
+    }
+
+    #[test]
+    fn spec_table_is_auto_detected_by_nearest_match_when_not_named_explicitly() {
+        let (mut doc, boundary, _meta, _door) = fixture();
+        // A spec table for a totally different, far-away room -- must NOT be picked.
+        real_spec_table(&mut doc, Vec3::new(50_000.0, 50_000.0, 0.0), 120.0);
+        // This room's own spec table, placed right beside its real boundary.
+        real_spec_table(&mut doc, Vec3::new(3200.0, 2000.0, 0.0), 120.0);
+        let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None, ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("auto-detects the nearest spec table");
+        assert_eq!(room.name, "FREEZER ROOM");
+        assert_eq!(room.wall_th, 120.0);
+    }
+
+    #[test]
+    fn an_explicit_meta_attribute_still_wins_over_the_spec_table() {
+        let (mut doc, boundary, meta, _door) = fixture();
+        // `fixture()`'s own meta block states WALLTH=120 (the HI-15191 freezer room's own number)
+        // -- give the spec table's WALL row a deliberately DIFFERENT number (60) so a test
+        // failure here can't be masked by a coincidental match.
+        let spec_h = real_spec_table(&mut doc, Vec3::new(9000.0, 2000.0, 0.0), 60.0);
+        let p = DrawingRoomParams {
+            boundary,
+            meta: Some(meta),
+            spec_table: Some(spec_h),
+            doors: None,
+            door_tol: None,
+            scale: None,
+            ..Default::default()
+        };
+        let room = room_from_drawing(&doc, &p).expect("builds a room");
+        assert_eq!(room.wall_th, 120.0, "the attributed meta block's own WALLTH still wins over the spec table");
+    }
+
+    #[test]
+    fn an_unparseable_spec_table_title_falls_back_to_shop_defaults_not_an_error() {
+        let (mut doc, boundary, _meta, _door) = fixture();
+        let table = cadcraft_doc::Table {
+            insert: Vec3::new(9000.0, 2000.0, 0.0),
+            col_widths: vec![200.0],
+            row_heights: vec![40.0],
+            cells: vec![vec![spec_table_cell("just some unrelated drawing note")]],
+            style: "Standard".into(),
+            text_height: 40.0,
+            title: false,
+            header: false,
+            row_styles: Vec::new(),
+            breaks: None,
+            data_link: None,
+        };
+        let e = Entity::new(doc.new_handle(), EntityKind::Table(table));
+        doc.model.push(e);
+        let p = DrawingRoomParams { boundary, meta: None, doors: None, door_tol: None, scale: None, ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("an unparseable table is simply ignored, not an error");
+        assert_eq!(room.wall_th, DEFAULT_META.wall_th);
+        assert_eq!(room.ceil_th, DEFAULT_META.ceil_th);
+    }
+
+    #[test]
+    fn parse_spec_title_reads_the_real_shop_convention() {
+        assert_eq!(parse_spec_title("F & V ROOM :- 6500 X 2660 X 2840 MM (EXT)"), Some(("F & V ROOM".to_string(), 6500.0, 2660.0, 2840.0)));
+        assert_eq!(parse_spec_title("not a spec title at all"), None);
+        assert_eq!(parse_spec_title(""), None);
+    }
+
+    #[test]
+    fn parse_thickness_mm_reads_spaced_and_glued_forms() {
+        assert_eq!(parse_thickness_mm("120 MM THICK  PP/PP."), Some(120.0));
+        assert_eq!(parse_thickness_mm("60MM THICK PP/PP."), Some(60.0));
+        assert_eq!(parse_thickness_mm(""), None);
+        assert_eq!(parse_thickness_mm("no numbers here"), None);
     }
 
     #[test]
