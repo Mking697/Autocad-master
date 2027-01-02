@@ -68,11 +68,10 @@
 
 use std::collections::BTreeMap;
 
-use cadcraft_doc::{Drawing, Entity, EntityKind, Handle, Space};
-use cadcraft_geom::{Line, Vec2, point_in_polygon};
-
 use super::plan::{PlanError, compile_walls};
 use super::types::{DoorSpec, EdgeOverride, ExtraFlashing, RoomExt, RoomOutline, RoomSpec, Swing, VertexOverride};
+use cadcraft_doc::{Drawing, Entity, EntityKind, Handle, Space};
+use cadcraft_geom::{Line, Vec2, point_in_polygon};
 
 /// Hostile-input cap: a boundary with more vertices than this is refused (mirrors
 /// `plan::MAX_POINTS`, kept independent since this module doesn't depend on `plan`'s private const).
@@ -254,7 +253,7 @@ pub enum FromDrawingError {
     TooManyCandidates,
     #[error("`boundaryLines` must have at least one handle")]
     NoLineHandles,
-    #[error("{0:?} must be a LINE entity, found {1}")]
+    #[error("{0:?} must be a LINE or ARC entity, found {1}")]
     NotLine(Handle, &'static str),
     #[error("couldn't trace a closed room boundary from `boundaryLines`: {0}")]
     LineTrace(#[from] super::line_trace::LineTraceError),
@@ -276,13 +275,18 @@ pub struct DrawingRoomParams {
     /// (model/paper) auto-detected doors/flashing are searched in, so set it to one of
     /// `boundary_lines`' own handles (any of them; they're all in the same space by construction).
     pub boundary: Handle,
-    /// When given, the room's boundary is reconstructed by chaining these LINE entities' own
+    /// When given, the room's boundary is reconstructed by chaining these LINE/ARC entities' own
     /// endpoints into one closed polygon (see `line_trace::polygon_from_lines`) instead of
     /// reading `boundary` as a closed polyline -- for a real customer drawing whose walls were
     /// drawn as individual, unconnected lines (this module's own doc comment documents this as
     /// the common case for a drawing opened by the owner's own client, not authored in CADCraft).
-    /// Every handle must name a `Line` entity; the set must chain into exactly one closed loop
-    /// (see [`LineTraceError`](super::line_trace::LineTraceError)) -- a selection that's missing
+    /// Every handle must name a `Line` or an `Arc` entity; an `Arc` is tessellated into short
+    /// straight chords first (see `ARC_TESSELLATION_TOL_MM`) -- a curved wall becomes a
+    /// polygon-approximated run of extra boundary vertices, same as a drafter would facet it by
+    /// hand for a straight-panel shop system (this is boundary tracing only: the resulting
+    /// corners still build ordinary straight `WallSpec` panels, there is no curved-panel BOQ
+    /// concept). The set must chain into exactly one closed loop (see
+    /// [`LineTraceError`](super::line_trace::LineTraceError)) -- a selection that's missing
     /// a segment, has a stray extra one, or spans more than one room is a hard, explicit error,
     /// never a guessed/partial boundary.
     pub boundary_lines: Option<Vec<Handle>>,
@@ -298,6 +302,15 @@ pub struct DrawingRoomParams {
     /// check — same as `meta`); `None` auto-detects every attributed INSERT carrying all 5
     /// [`FLASHING_TAGS`] whose insertion point falls inside this room's own boundary polygon.
     pub flashing: Option<Vec<Handle>>,
+    /// Freestanding interior partition ("Piller Panel") block references, given explicitly;
+    /// `None` auto-detects every un-attributed INSERT in the boundary's own space whose block
+    /// name starts with "PARTITION" (case-insensitive, same convention as the un-attributed
+    /// "DOOR <n>" pattern — see [`is_named_partition_block`]). Each instance's own drawn geometry
+    /// (`cadcraft_doc::entity_bounds`) gives both numbers a 2D plan symbol CAN carry: its long
+    /// axis is the partition's centreline length, its short axis is `thickness` — there is no
+    /// attributed-tag convention for a partition (unlike door/meta), since the shop has never
+    /// needed to state anything about one beyond where it is and how thick it is.
+    pub partitions: Option<Vec<Handle>>,
     /// Match tolerance for auto-detected doors, mm (default 500).
     pub door_tol: Option<f64>,
     /// Drawing-units-to-mm multiplier (default 1 — draw in mm).
@@ -338,15 +351,27 @@ fn opt_num_attrib(e: &Entity, tag: &str) -> Option<f64> {
     attrib(e, tag).and_then(|v| v.trim().parse::<f64>().ok()).filter(|f| f.is_finite())
 }
 
-/// True when `block_name` names a real customer-drawing convention for an un-attributed door
-/// block: "DOOR" (case-insensitive) possibly followed by a number (e.g. "DOOR 60", confirmed on
-/// `HK-272-(A3-S2).dwg`'s own un-attributed door instances) — matched by prefix, not an exact
-/// regex, since the trailing number's own meaning (that file's own wall-thickness convention)
-/// isn't itself read as a `DoorSpec` field anywhere; it only has to recognise the block as A door,
-/// everything else about it (CLEARW/CLEARH/MODULEW) is then derived or defaulted separately (see
-/// `room_from_drawing`'s own door-building branch for a `CLEARW`-less candidate).
-fn is_named_door_block(block_name: &str) -> bool {
-    block_name.trim().to_ascii_uppercase().starts_with("DOOR")
+/// True when `block_name` names a real customer-drawing convention for an un-attributed opening
+/// block (door, window or vent): "DOOR"/"WINDOW"/"VENT" (case-insensitive) possibly followed by a
+/// number (e.g. "DOOR 60", confirmed on `HK-272-(A3-S2).dwg`'s own un-attributed door instances) —
+/// matched by prefix, not an exact regex, since the trailing number's own meaning (that file's own
+/// wall-thickness convention) isn't itself read as a `DoorSpec` field anywhere; it only has to
+/// recognise the block as AN opening, everything else about it (CLEARW/CLEARH/MODULEW) is then
+/// derived or defaulted separately (see `room_from_drawing`'s own door-building branch for a
+/// `CLEARW`-less candidate). Window and vent openings get the exact same BOQ treatment as a door
+/// (same CLEARW/CLEARH/MODULEW calculation) — the owner confirmed there is no separate shop rule
+/// for them, only the printed label differs, which already falls back to the block's own name
+/// ("WINDOW 60"/"VENT 60") when there's no `LABEL` attribute to read.
+fn is_named_opening_block(block_name: &str) -> bool {
+    let n = block_name.trim().to_ascii_uppercase();
+    n.starts_with("DOOR") || n.starts_with("WINDOW") || n.starts_with("VENT")
+}
+
+/// True when `block_name` names the real, shop-confirmed un-attributed convention for a
+/// freestanding interior partition ("Piller Panel"): "PARTITION" (case-insensitive), possibly
+/// followed by a number — same prefix-matching shape as [`is_named_opening_block`]'s "DOOR <n>".
+fn is_named_partition_block(block_name: &str) -> bool {
+    block_name.trim().to_ascii_uppercase().starts_with("PARTITION")
 }
 
 /// Classifies edge `i` (running `points[i]` to `points[(i+1) % n]`) by which cardinal direction
@@ -432,8 +457,18 @@ fn boundary_points(doc: &Drawing, h: Handle, scale: f64) -> FResult<Vec<(f64, f6
 /// hand-drawn file's own rounding, not a real gap a drafter meant to leave.
 const DEFAULT_LINE_TOLERANCE: f64 = 1.0;
 
-/// Reads each of `handles` as a `Line` entity and chains them into one closed boundary polygon
-/// (`line_trace::polygon_from_lines`) -- the `boundary_lines` counterpart to [`boundary_points`].
+/// Max chord deviation, mm, when tessellating an ARC boundary segment into straight chords (see
+/// `DrawingRoomParams::boundary_lines`'s own doc comment) -- generous on purpose: this is a
+/// straight-panel shop BOQ, not a CAD drafting render, so the facet only needs to be close enough
+/// to build a plausible, reviewable set of corner panels, not pixel-accurate to the real curve.
+const ARC_TESSELLATION_TOL_MM: f64 = 25.0;
+
+/// Reads each of `handles` as a `Line` or `Arc` entity and chains them into one closed boundary
+/// polygon (`line_trace::polygon_from_lines`) -- the `boundary_lines` counterpart to
+/// [`boundary_points`]. An `Arc` is tessellated into short straight chords first (within
+/// [`ARC_TESSELLATION_TOL_MM`] of the real curve, in real-world mm) -- each chord becomes its own
+/// segment, so the traced polygon ends up with extra vertices along the curve's own sweep, same
+/// as a drafter facetting a curved wall by hand for a straight-panel shop system.
 fn boundary_points_from_lines(doc: &Drawing, handles: &[Handle], scale: f64, tolerance: Option<f64>) -> FResult<Vec<(f64, f64)>> {
     if handles.is_empty() {
         return Err(FromDrawingError::NoLineHandles);
@@ -443,6 +478,18 @@ fn boundary_points_from_lines(doc: &Drawing, handles: &[Handle], scale: f64, tol
         let e = get_entity(doc, h)?;
         match &e.kind {
             EntityKind::Line(l) => segments.push(((l.a.x * scale, l.a.y * scale), (l.b.x * scale, l.b.y * scale))),
+            EntityKind::Arc(a) => {
+                // Tessellate in the drawing's own raw units (tolerance divided by `scale`, since
+                // the chord error is measured post-scale) so the resulting real-world chord
+                // deviation stays within ARC_TESSELLATION_TOL_MM regardless of `scale`.
+                let raw_tol = if scale.is_finite() && scale > 0.0 { ARC_TESSELLATION_TOL_MM / scale } else { ARC_TESSELLATION_TOL_MM };
+                let arc = cadcraft_geom::Arc::new(Vec2::new(a.center.x, a.center.y), a.radius, a.start, a.end);
+                let mut pts = Vec::new();
+                arc.tessellate(raw_tol, &mut pts);
+                for w in pts.windows(2) {
+                    segments.push(((w[0].x * scale, w[0].y * scale), (w[1].x * scale, w[1].y * scale)));
+                }
+            }
             other => return Err(FromDrawingError::NotLine(h, other.type_name())),
         }
     }
@@ -519,7 +566,7 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
             }
             store
                 .iter()
-                .filter(|e| matches!(&e.kind, EntityKind::Insert(ins) if ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case("CLEARW")) || is_named_door_block(&ins.block)))
+                .filter(|e| matches!(&e.kind, EntityKind::Insert(ins) if ins.attribs.iter().any(|a| a.tag.eq_ignore_ascii_case("CLEARW")) || is_named_opening_block(&ins.block)))
                 .map(|e| e.handle)
                 .collect()
         }
@@ -565,8 +612,9 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
                 attrib(de, "LABEL").map(str::to_string).unwrap_or_else(|| ins.block.clone()),
             )
         } else {
-            // No CLEARW attribute at all, but the block's own NAME matches the "DOOR <n>" shape
-            // (is_named_door_block already filtered on this to get here) -- a real customer file
+            // No CLEARW attribute at all, but the block's own NAME matches the "DOOR <n>"/
+            // "WINDOW <n>"/"VENT <n>" shape (is_named_opening_block already filtered on this to
+            // get here) -- a real customer file
             // very often draws a door as a plain, un-attributed block like this (confirmed on
             // `HK-272-(A3-S2).dwg`'s "DOOR 60" instances). CLEARW is the one real number a 2D plan
             // symbol CAN give us: the block's own drawn width (via `entity_bounds`, the same
@@ -702,6 +750,47 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
         extra_flashing.push(ExtraFlashing { r#type: r_type, material, thickness, width, length });
     }
 
+    // Freestanding interior partitions ("Piller Panel"): given explicitly (trusted as-is, same
+    // as `doors`/`flashing` when a caller names a handle on purpose) or auto-detected by block
+    // name (see this module's own doc comment and `is_named_partition_block`). Unlike doors,
+    // a partition isn't matched to a wall edge at all -- it's a standalone entry in the room's
+    // own `partitions` list, so there is no proximity/containment check here.
+    let partition_handles: Vec<Handle> = match &p.partitions {
+        Some(hs) => hs.clone(),
+        None => {
+            let space = doc.space_of(p.boundary).unwrap_or(Space::Model);
+            let store = doc.space(&space).ok_or(FromDrawingError::NoEntity(p.boundary))?;
+            if store.len() > MAX_DOOR_CANDIDATES {
+                return Err(FromDrawingError::TooManyCandidates);
+            }
+            store.iter().filter(|e| matches!(&e.kind, EntityKind::Insert(ins) if is_named_partition_block(&ins.block))).map(|e| e.handle).collect()
+        }
+    };
+    let mut partitions: Vec<super::types::Partition> = Vec::with_capacity(partition_handles.len());
+    for ph in partition_handles {
+        let pe = get_entity(doc, ph)?;
+        let block_name = match &pe.kind {
+            EntityKind::Insert(ins) => ins.block.clone(),
+            other => return Err(FromDrawingError::NotInsert(ph, other.type_name())),
+        };
+        // A partition block's own drawn geometry is the one real shape a 2D plan symbol can
+        // give us (same reasoning as an un-attributed DOOR block's CLEARW, above): its bounding
+        // box's long axis is the partition's centreline run, its short axis is `thickness`. This
+        // only gives a correct reading for an axis-aligned (0/90/180/270°) instance -- a real
+        // PUF straight-panel partition drawn as a thin rectangle on a rectangular room plan is
+        // always one of these, so this is not a meaningful limitation in practice; an instance
+        // rotated to some other angle still produces *a* straight segment (never a panic), just
+        // not necessarily the one the drafter intended -- review the resulting BOQ in that case.
+        let bounds = cadcraft_doc::entity_bounds(doc, pe, 0);
+        let (w, h) = (bounds.width() * scale, bounds.height() * scale);
+        if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
+            continue; // degenerate/zero-size geometry -- nothing real to build a wall from
+        }
+        let (cx, cy) = ((bounds.min.x + bounds.max.x) * 0.5 * scale, (bounds.min.y + bounds.max.y) * 0.5 * scale);
+        let (p1, p2, thickness) = if w >= h { ((cx - w / 2.0, cy), (cx + w / 2.0, cy), h) } else { ((cx, cy - h / 2.0), (cx, cy + h / 2.0), w) };
+        partitions.push(super::types::Partition { id: Some(block_name), points: vec![p1, p2], thickness, skin: None });
+    }
+
     let outline = RoomOutline { points, edges, vertices };
     let walls = compile_walls(&outline)?;
 
@@ -720,6 +809,7 @@ pub fn room_from_drawing(doc: &Drawing, p: &DrawingRoomParams) -> FResult<RoomSp
         floor: super::types::FloorSpec { th: floor_th, desc: floor_desc, ..Default::default() },
         outline: Some(outline),
         walls,
+        partitions,
         extra_flashing,
         ..Default::default()
     })
@@ -894,6 +984,190 @@ mod tests {
         let p = DrawingRoomParams { boundary, meta: Some(meta), doors: Some(vec![door]), door_tol: None, scale: None, ..Default::default() };
         let room = room_from_drawing(&doc, &p).expect("builds a room");
         assert!(room.outline.unwrap().edges.get(&0).unwrap().door.is_some());
+    }
+
+    /// Window/vent openings get the exact same BOQ treatment as a door (owner-confirmed): same
+    /// un-attributed-named-block auto-detect, same CLEARW-from-geometry/CLEARH-CDEFAULT fallback,
+    /// only the printed label differs (falls back to the block's own name, same as DOOR).
+    #[test]
+    fn an_unattributed_window_named_block_is_auto_detected_like_a_door() {
+        let (mut doc, boundary, meta, _door) = fixture();
+
+        let mut block = cadcraft_doc::Block::new("WINDOW 60");
+        let mut store = cadcraft_doc::EntityStore::new();
+        store
+            .push(Entity::new(doc.new_handle(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(600.0, 0.0, 0.0) })));
+        block.entities = store;
+        doc.blocks.insert("WINDOW 60".to_string(), std::sync::Arc::new(block));
+
+        let named_window = Entity::new(
+            doc.new_handle(),
+            EntityKind::Insert(Insert {
+                block: "WINDOW 60".into(),
+                insert: Vec3::new(3050.0, 2000.0, 0.0), // east wall, edge 1
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        doc.model.push(named_window);
+
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("an un-attributed WINDOW-named block is auto-detected");
+        let edges = &room.outline.as_ref().unwrap().edges;
+        let opening = edges.get(&1).and_then(|e| e.door.as_ref()).expect("the east wall carries the un-attributed window");
+        assert_eq!(opening.clear_w, 600.0, "CLEARW comes from the block's own drawn width");
+        assert_eq!(opening.module_w, DEFAULT_DOOR.module_w, "no MODULEW attribute -- falls back to the shop default");
+        assert_eq!(opening.label, "WINDOW 60", "label falls back to the block's own name");
+    }
+
+    /// Same as above, for "VENT" blocks.
+    #[test]
+    fn an_unattributed_vent_named_block_is_auto_detected_like_a_door() {
+        let (mut doc, boundary, meta, _door) = fixture();
+
+        let mut block = cadcraft_doc::Block::new("VENT");
+        let mut store = cadcraft_doc::EntityStore::new();
+        store
+            .push(Entity::new(doc.new_handle(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(300.0, 0.0, 0.0) })));
+        block.entities = store;
+        doc.blocks.insert("VENT".to_string(), std::sync::Arc::new(block));
+
+        let named_vent = Entity::new(
+            doc.new_handle(),
+            EntityKind::Insert(Insert {
+                block: "VENT".into(),
+                insert: Vec3::new(1500.0, 4575.0, 0.0), // south wall, edge 2
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        doc.model.push(named_vent);
+
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("an un-attributed VENT-named block is auto-detected");
+        let edges = &room.outline.as_ref().unwrap().edges;
+        let opening = edges.get(&2).and_then(|e| e.door.as_ref()).expect("the south wall carries the un-attributed vent");
+        assert_eq!(opening.clear_w, 300.0);
+        assert_eq!(opening.label, "VENT");
+    }
+
+    /// A freestanding interior partition drawn as an un-attributed "PARTITION" block (owner-
+    /// confirmed convention): its own drawn geometry (a 1180x120 rectangle) gives the centreline
+    /// length and thickness directly, same reasoning as DOOR's CLEARW-from-geometry.
+    #[test]
+    fn an_unattributed_partition_named_block_is_auto_detected_into_the_rooms_partitions() {
+        let (mut doc, boundary, meta, _door) = fixture();
+
+        let mut block = cadcraft_doc::Block::new("PARTITION 01");
+        let mut store = cadcraft_doc::EntityStore::new();
+        store.push(Entity::new(
+            doc.new_handle(),
+            EntityKind::LwPolyline(LwPolyline {
+                vertices: vec![
+                    PolyVertex { p: Vec2::new(-590.0, -60.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(590.0, -60.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(590.0, 60.0), ..Default::default() },
+                    PolyVertex { p: Vec2::new(-590.0, 60.0), ..Default::default() },
+                ],
+                closed: true,
+                const_width: 0.0,
+                elevation: 0.0,
+                plinegen: false,
+            }),
+        ));
+        block.entities = store;
+        doc.blocks.insert("PARTITION 01".to_string(), std::sync::Arc::new(block));
+
+        let named_partition = Entity::new(
+            doc.new_handle(),
+            EntityKind::Insert(Insert {
+                block: "PARTITION 01".into(),
+                insert: Vec3::new(1525.0, 2000.0, 0.0), // centre of the 3050x4575 room
+                scale: Vec3::new(1.0, 1.0, 1.0),
+                rotation: 0.0,
+                attribs: vec![],
+                cols: 1,
+                rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                clip: None,
+            }),
+        );
+        doc.model.push(named_partition);
+
+        let p = DrawingRoomParams { boundary, meta: Some(meta), doors: None, door_tol: None, scale: None, ..Default::default() };
+        let room = room_from_drawing(&doc, &p).expect("an un-attributed PARTITION-named block is auto-detected");
+        assert_eq!(room.partitions.len(), 1);
+        let part = &room.partitions[0];
+        assert_eq!(part.thickness, 120.0, "the short axis of the drawn rectangle is the thickness");
+        let len = ((part.points[1].0 - part.points[0].0).powi(2) + (part.points[1].1 - part.points[0].1).powi(2)).sqrt();
+        assert!((len - 1180.0).abs() < 1e-6, "the long axis is the centreline length, got {len}");
+        assert_eq!(part.id.as_deref(), Some("PARTITION 01"));
+    }
+
+    /// A room boundary with one real curved wall, drawn as a mix of plain LINEs and one ARC
+    /// (the owner's confirmed scope: boundary tracing accepts ARC segments, no curved-panel BOQ
+    /// concept at all) -- the arc is tessellated into short straight chords and folded into the
+    /// same closed polygon a pure-LINE selection would produce. Tested at the tracing level
+    /// (`boundary_points_from_lines`) rather than through a full `room_from_drawing` build:
+    /// `compile_walls` still requires every corner to be square or explicitly marked `cut`/
+    /// `through` (pre-existing behaviour, unrelated to this feature) -- a real curved wall's
+    /// tessellated vertices are NOT square, so building an actual BOQ off one still needs the
+    /// estimator to state `vertexOverrides` for those corners, same escape hatch a hand-drawn cut
+    /// corner already uses. This test proves the boundary itself traces correctly and gains the
+    /// arc's own extra vertices; it is not claiming curved walls build a full BOQ with zero input.
+    #[test]
+    fn boundary_lines_with_one_arc_segment_still_traces_into_a_closed_polygon() {
+        let mut doc = Drawing::default();
+        // Three straight walls (north/east/south) plus one west wall drawn as a single bulging
+        // ARC instead of a straight LINE.
+        let l1 = Entity::new(doc.new_handle(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(1000.0, 0.0, 0.0) }));
+        doc.model.push(l1);
+        let l2 =
+            Entity::new(doc.new_handle(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(1000.0, 0.0, 0.0), b: Vec3::new(1000.0, 1000.0, 0.0) }));
+        doc.model.push(l2);
+        let l3 =
+            Entity::new(doc.new_handle(), EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(1000.0, 1000.0, 0.0), b: Vec3::new(0.0, 1000.0, 0.0) }));
+        doc.model.push(l3);
+        // The west wall replaced by a gentle arc bulging outward from (0,1000) back to (0,0).
+        let arc = cadcraft_doc::Arc {
+            center: Vec3::new(0.0, 500.0, 0.0),
+            radius: 500.0,
+            start: std::f64::consts::FRAC_PI_2,
+            end: 3.0 * std::f64::consts::FRAC_PI_2,
+        };
+        let arc_ent = Entity::new(doc.new_handle(), EntityKind::Arc(arc));
+        doc.model.push(arc_ent);
+
+        let handles: Vec<Handle> = doc.model.iter().map(|e| e.handle).collect();
+        let points = boundary_points_from_lines(&doc, &handles, 1.0, None).expect("traces a closed polygon through the arc");
+        assert!(points.len() > 4, "the arc contributes extra tessellated vertices, got {}", points.len());
+        // Every traced point should lie on the real boundary (either a square corner or on the
+        // arc's own circle, within the tessellation tolerance).
+        let (min_x, max_x) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), p| (mn.min(p.0), mx.max(p.0)));
+        let (min_y, max_y) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), p| (mn.min(p.1), mx.max(p.1)));
+        assert!((min_x - (-500.0)).abs() < 30.0, "the arc's own bulge should reach close to x=-500, got min_x={min_x}");
+        assert!((max_x - 1000.0).abs() < 1e-6 && (min_y - 0.0).abs() < 1e-6 && (max_y - 1000.0).abs() < 1e-6);
+    }
+
+    /// A handle that names neither a LINE nor an ARC is a clear, specific error -- never a panic.
+    #[test]
+    fn boundary_lines_rejects_a_handle_that_is_not_a_line_or_arc() {
+        let (doc, boundary, _meta, _door) = fixture();
+        let err = boundary_points_from_lines(&doc, &[boundary], 1.0, None).unwrap_err();
+        assert!(matches!(err, FromDrawingError::NotLine(..)), "{err:?}");
     }
 
     #[test]

@@ -363,6 +363,15 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
         ),
         Some(v) => return Err(bad(cmd, format!("`fromDrawing.flashing` must be an array of handles, got {v}"))),
     };
+    let partitions = match v.get("partitions") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .map(|x| handle_value(x).ok_or_else(|| bad(cmd, "`fromDrawing.partitions` must be an array of handles")))
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Some(v) => return Err(bad(cmd, format!("`fromDrawing.partitions` must be an array of handles, got {v}"))),
+    };
     let scale = v.get("scale").and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0);
     let edge_overrides = match v.get("edgeOverrides") {
         None | Some(Value::Null) => None,
@@ -381,6 +390,7 @@ fn parse_drawing_room_params(cmd: &str, v: &Value) -> Result<DrawingRoomParams> 
         meta,
         doors,
         flashing,
+        partitions,
         door_tol,
         scale,
         shared_sides,
