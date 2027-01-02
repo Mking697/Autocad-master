@@ -39,10 +39,19 @@
 //! `NaN`/`Inf` are refused — a zero/negative scale has no well-defined "uniformly applied" size
 //! and this slice declines to guess a mirroring/collapsing convention AutoCAD's own reference
 //! doesn't spell out); `twist` must simply be finite (any magnitude is a well-defined rotation,
-//! including ones many multiples of a full turn). Spline and helix path curves remain explicitly
-//! out of scope (disclosed, not guessed at, unchanged by this widening): both need a materially
-//! larger curve kernel (NURBS evaluation, or a true 3D helix parametrization) than this slice's
-//! own scope. (**Disclosed discretization note on `scale`/`twist`**: the globally linear
+//! including ones many multiples of a full turn). **Spline and helix path curves are now
+//! accepted too** (this widening's own addition, re-auditing the previous disclosure that both
+//! "need a materially larger curve kernel...than this slice's own scope" found that disclosure
+//! stale for both: [`cadcraft_geom::Spline`] already had a working `tessellate`/`is_valid`
+//! (general NURBS evaluation, reused as-is, not rebuilt), and [`cadcraft_doc::Helix`] already had
+//! an exact closed-form 3D parametrization (`Helix::point_at`/`fit_points`) — no curve kernel
+//! needed to be built at all, just wired into this module's own `path_of`). **Disclosed limit on
+//! the spline case**: [`cadcraft_doc::EntityKind::Spline`] itself is a purely 2D entity (a
+//! `Vec2` control/fit polygon with no elevation of its own, confirmed by reading every one of
+//! its other call sites), so a spline path here is necessarily planar in world XY at `Z = 0`; a
+//! genuinely non-planar 3D spline path remains out of scope (it would need `Spline` itself to
+//! gain a Z component or an elevation/normal first, a data-model change, not a `sweep`-local
+//! one). (**Disclosed discretization note on `scale`/`twist`**: the globally linear
 //! interpolation described above is only piecewise-linear *between the path's own tessellated
 //! samples* — exactly like the existing sharp-bend disclosure below, a path with too few samples
 //! relative to a large `twist` rate under-resolves it, e.g. a 3-sample straight path and a full
@@ -52,10 +61,12 @@
 //! one needs a polyline/3D-polyline path with intermediate points for a well-resolved result.)
 //! **Accepted path kinds**: [`cadcraft_doc::Line`] (a single straight segment),
 //! [`cadcraft_doc::LwPolyline`] (open or closed, straight or bulged segments),
-//! [`cadcraft_doc::Polyline3d`] (open or closed, straight segments), [`cadcraft_doc::Arc`] (open)
-//! and [`cadcraft_doc::Circle`] (closed) — the straight-line and polyline cases required for
-//! certain by this task, plus arc/circle (needed for the torus-equivalent Pappus cross-check
-//! below, and cheap to add on top of the same frame machinery).
+//! [`cadcraft_doc::Polyline3d`] (open or closed, straight segments), [`cadcraft_doc::Arc`] (open),
+//! [`cadcraft_doc::Circle`] (closed), [`cadcraft_doc::EntityKind::Spline`] (open or closed, planar
+//! at `Z = 0` only — see the disclosed limit above) and [`cadcraft_doc::Helix`] (always open) —
+//! the straight-line and polyline cases required for certain by this task, plus arc/circle
+//! (needed for the torus-equivalent Pappus cross-check below, and cheap to add on top of the
+//! same frame machinery), plus spline/helix added by this widening.
 //!
 //! **Accepted profile kinds**: identical to [`super::extrude`]'s own accepted set (a closed
 //! [`cadcraft_doc::Region`], closed [`cadcraft_doc::LwPolyline`], full-circle
@@ -130,7 +141,8 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("sweep", "Sweep", run_sweep).menu(&["Draw", "Modeling", "Sweep"]).params(
         "{profile: handle, path: handle, scale?: number (default 1.0), twist?: degrees (default 0.0)} \
              — sweeps a closed Region/LWPOLYLINE/CIRCLE/full-ELLIPSE profile along an existing LINE, \
-             (open or closed) LWPOLYLINE/3D POLYLINE, ARC or CIRCLE path curve into a Mesh3d solid, \
+             (open or closed) LWPOLYLINE/3D POLYLINE, ARC, CIRCLE, SPLINE (planar, Z=0 only) or HELIX \
+             path curve into a Mesh3d solid, \
              keeping the profile's plane perpendicular to the path's own local tangent throughout \
              (AutoCAD's own default `Alignment = Yes`, confirmed from the SWEEP command reference, \
              not guessed). `scale` (finite, strictly positive) linearly grows/shrinks the profile's \
@@ -139,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
              tangent from 0 at the start to `twist` at the end — both match AutoCAD's own documented \
              SWEEP Scale/Twist options. Both the source profile and the source path are erased on \
              success, matching real AutoCAD's own default `DELOBJ` behaviour for a solid-producing \
-             SWEEP. Spline/helix path curves are out of scope this slice (disclosed)",
+             SWEEP. A non-planar (3D) spline path remains out of scope this slice (disclosed)",
     )]
 }
 
@@ -333,6 +345,65 @@ fn path_of(e: &Entity) -> Option<(Vec<Vec3>, bool)> {
                 return None;
             }
             Some((pts2.into_iter().map(|q| Vec3::new(q.x, q.y, c.center.z)).collect(), true))
+        }
+        // A SPLINE path: this codebase's own `EntityKind::Spline` (see `cadcraft_geom::Spline`)
+        // carries only a 2D (`Vec2`) control/fit polygon with no elevation or extrusion-plane
+        // field of its own (confirmed by reading `crates/doc/src/entity.rs` and every other
+        // `EntityKind::Spline` call site, e.g. `cmd::hatch`/`cmd::curves`, none of which ever
+        // read a Z component from it) — so, disclosed, a spline path here is necessarily planar
+        // in world XY at Z = 0, never a genuinely 3D (non-planar) spline path curve; that is a
+        // materially larger data-model change (giving `Spline` its own elevation or full 3D
+        // control points), not this widening. `sp.is_valid()` rejects a malformed/hostile degree,
+        // knot vector or too-few-control-points spline (the same guard `cmd::modify2` already
+        // uses before calling into spline math) rather than risking an edge case in
+        // `GSpline::tessellate`.
+        EntityKind::Spline(sp) => {
+            if !sp.is_valid() {
+                return None;
+            }
+            let b = sp.bounds();
+            // A coarser relative tolerance than [`chord_tol`]'s own 1e-4: `GSpline::tessellate`'s
+            // own sample-count formula (`cadcraft_geom::spline`'s own `sample_count`) scales
+            // roughly as `sqrt(polygon_length / tol)`, not the near-constant segment count
+            // `chord_tol`'s 1e-4 already gives the arc/circle path kinds above (whose own
+            // tessellation algorithm is a different, sagitta-based one) — reusing that same
+            // 1e-4 fraction here produced many hundreds of path samples even for a visually
+            // coarse spline, multiplying with the profile's own vertex count past
+            // [`cadcraft_geom::MAX_MESH_VERTICES`] for perfectly ordinary inputs (confirmed by a
+            // live test failure, not guessed). 1e-2 keeps the sample count in the same tens-to-
+            // low-hundreds range the other path kinds already produce, at a visually negligible
+            // cost in chord accuracy for a spline path's own side wall (the *profile's* own
+            // tessellation tolerance, unrelated to this path tolerance, is unaffected).
+            let tol = (b.width().max(b.height()).abs() * 1e-2).max(1e-6);
+            let mut pts2 = sp.tessellate(tol);
+            if sp.closed {
+                pts2 = drop_closing_duplicate_2(pts2);
+            }
+            if pts2.len() < 2 || !pts2.iter().all(|q| q.is_finite()) {
+                return None;
+            }
+            Some((pts2.into_iter().map(|q| Vec3::new(q.x, q.y, 0.0)).collect(), sp.closed))
+        }
+        // A HELIX path: unlike the spline case above, [`cadcraft_doc::Helix`] already has an
+        // exact closed-form 3D parametrization ([`cadcraft_doc::Helix::point_at`], confirmed by
+        // reading `crates/doc/src/entity/helix.rs`) — no NURBS evaluation or separate "helix
+        // kernel" is needed at all, contrary to this module's own previous disclosure that a
+        // helix path "needs a materially larger curve kernel...than this slice's own scope"
+        // (stale: that kernel already existed, just never wired into this command's `path_of`).
+        // [`cadcraft_doc::Helix::fit_points`] (the same points the entity's own spline rendering
+        // and DXF export already sample at, `POINTS_PER_TURN` per turn) is reused rather than
+        // re-deriving a sampling rate, matching this module's own "search before building"
+        // convention. A helix path is only ever open (its start and end lie at different angles
+        // around the axis whenever `turns` is non-integer, and at different radii whenever
+        // `base_radius != top_radius`, so it is never treated as closed even on the rare
+        // degenerate case where both happen to coincide — consistent, not guessed).
+        EntityKind::Helix(h) => {
+            let h = h.clone().sanitized();
+            let pts = h.fit_points();
+            if pts.len() < 2 || !pts.iter().all(|q| q.is_finite()) {
+                return None;
+            }
+            Some((pts, false))
         }
         _ => None,
     }
@@ -686,8 +757,8 @@ fn run_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let (path_pts, path_closed) = path_of(path_entity).ok_or_else(|| {
         bad(
             "sweep",
-            "`path` must be a LINE, (open or closed) LWPOLYLINE/3D POLYLINE, ARC or CIRCLE (splines and \
-             helixes are out of scope this slice)",
+            "`path` must be a LINE, (open or closed) LWPOLYLINE/3D POLYLINE, ARC, CIRCLE, a valid \
+             planar (Z=0) SPLINE, or a HELIX (a non-planar 3D spline path is out of scope this slice)",
         )
     })?;
 
@@ -1208,6 +1279,177 @@ mod tests {
         let mut s = new_session();
         let profile = add(&mut s, circle_profile(1.5));
         let path = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 6.0) }));
+        let out = run_sweep_json(&mut s, profile, path);
+        let vol_before = out["volume"].as_f64().unwrap();
+        let doc = s.doc().unwrap().clone();
+        let text = cadcraft_io::write_dxf(&doc);
+        let reloaded = cadcraft_io::read_dxf(text.as_bytes()).expect("dxf read");
+        let meshes: Vec<_> = reloaded.model.iter().filter_map(|e| if let EntityKind::Mesh3d(m) = &e.kind { Some(m.clone()) } else { None }).collect();
+        assert_eq!(meshes.len(), 1, "exactly one Mesh3d must round trip");
+        let vol_after = meshes[0].volume();
+        assert!((vol_after - vol_before).abs() < 1e-6, "volume before {vol_before}, after {vol_after}");
+    }
+
+    // --- Spline and helix path widening (see this module's own doc comment) -----------------
+
+    #[test]
+    fn straight_spline_path_matches_line_path_volume() {
+        // A spline that happens to be a perfectly straight segment (`Spline::from_line`) must
+        // sweep to (very nearly) the same volume as a LINE path between the same two points —
+        // this is the strongest available known-geometry check for an arbitrary NURBS path
+        // (cross-checking against the already-proven LINE case rather than a closed-form
+        // formula, since a general spline path has no simple closed-form volume).
+        let mut s = new_session();
+        let profile = add(&mut s, circle_profile(1.2));
+        let sp = cadcraft_geom::Spline::from_line(Vec2::new(0.0, 0.0), Vec2::new(8.0, 0.0), 3);
+        let path = add(&mut s, EntityKind::Spline(sp));
+        let out = run_sweep_json(&mut s, profile, path);
+        let vol = out["volume"].as_f64().unwrap();
+        let analytic = PI * 1.2 * 1.2 * 8.0;
+        assert!((vol - analytic).abs() / analytic < 0.01, "got {vol}, want ~{analytic}");
+        assert!(s.doc().unwrap().entity(path).is_none(), "the spline path must be erased on success");
+    }
+
+    #[test]
+    fn curved_spline_path_sweeps_to_a_plausible_solid() {
+        // A genuinely curved (non-straight) spline path has no simple closed-form volume, so
+        // this only bounds the result plausibly (same spirit as the existing bent-polyline
+        // tests' own loose tolerance, see this module's own doc comment on the disclosed
+        // ruled-loft-at-a-bend approximation) and confirms no panic/garbage output.
+        let mut s = new_session();
+        let profile = add(&mut s, circle_profile(0.5));
+        let sp = cadcraft_geom::Spline::from_control(vec![Vec2::new(0.0, 0.0), Vec2::new(3.0, 4.0), Vec2::new(6.0, -2.0), Vec2::new(10.0, 0.0)], 3);
+        let path = add(&mut s, EntityKind::Spline(sp));
+        let out = run_sweep_json(&mut s, profile, path);
+        let vol = out["volume"].as_f64().unwrap();
+        assert!(vol.is_finite() && vol > 0.0, "got {vol}");
+        // loosely bounded by the control polygon's own generous extent, a cheap sanity cap far
+        // above any plausible correct value, to catch a badly wrong (e.g. self-overlapping or
+        // exploded) result rather than pin an exact number this closed-form-free case can't have.
+        assert!(vol < PI * 0.5 * 0.5 * 100.0, "implausibly large volume {vol}");
+    }
+
+    #[test]
+    fn hostile_spline_path_never_panics() {
+        let mut s = new_session();
+        let profile = add(&mut s, circle_profile(1.0));
+        // Malformed: degree 0, empty control/knots, and a knot vector of the wrong length all
+        // make `Spline::is_valid` false — `path_of` must decline rather than touch `tessellate`.
+        for sp in [
+            cadcraft_geom::Spline {
+                degree: 0,
+                knots: vec![],
+                control: vec![],
+                weights: vec![],
+                fit: vec![],
+                closed: false,
+                fit_opts: Default::default(),
+            },
+            cadcraft_geom::Spline {
+                degree: 3,
+                knots: vec![0.0, 0.0],
+                control: vec![Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, 1.0)],
+                weights: vec![],
+                fit: vec![],
+                closed: false,
+                fit_opts: Default::default(),
+            },
+        ] {
+            let path = add(&mut s, EntityKind::Spline(sp));
+            let result = s.execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex() }));
+            assert!(result.is_err(), "a malformed/hostile spline path must be refused, not accepted");
+        }
+    }
+
+    #[test]
+    fn helix_path_sweeps_to_a_tube_near_pappus_volume() {
+        // A constant-radius helix (`base_radius == top_radius`) has a simple closed-form arc
+        // length per turn (sqrt of the circumference squared plus the turn height squared),
+        // giving a known total path length this test cross-checks the swept volume against,
+        // the same Pappus-style check the circle/arc path tests above already use.
+        let mut s = new_session();
+        let profile = add(&mut s, circle_profile(0.3));
+        let turns = 4.0;
+        let turn_height = 2.0;
+        let helix_radius = 5.0;
+        let helix = cadcraft_doc::Helix {
+            center: Vec3::ZERO,
+            base_radius: helix_radius,
+            top_radius: helix_radius,
+            height: turns * turn_height,
+            turns,
+            start_angle: 0.0,
+            ccw: true,
+            constrain: cadcraft_doc::HelixConstrain::Height,
+        };
+        let path = add(&mut s, EntityKind::Helix(helix));
+        let out = run_sweep_json(&mut s, profile, path);
+        let vol = out["volume"].as_f64().unwrap();
+        let per_turn_len = (2.0 * PI * helix_radius).hypot(turn_height);
+        let analytic = PI * 0.3 * 0.3 * turns * per_turn_len;
+        // coarser tolerance than the straight/circular-path cases: `fit_points`'s own
+        // `POINTS_PER_TURN = 8` sampling rate, interacting with this module's own disclosed
+        // ruled-loft-between-samples approximation, measurably under-resolves a tightly curved
+        // helix path the same way a coarse polyline path does (disclosed, not a bug).
+        let err = (vol - analytic).abs() / analytic;
+        assert!(err < 0.1, "helix sweep volume error {err} too large (got {vol}, want ~{analytic})");
+        assert!(s.doc().unwrap().entity(path).is_none(), "the helix path must be erased on success");
+    }
+
+    #[test]
+    fn hostile_helix_path_never_panics() {
+        let mut s = new_session();
+        let profile = add(&mut s, circle_profile(1.0));
+        for helix in [
+            cadcraft_doc::Helix {
+                center: Vec3::new(f64::NAN, 0.0, 0.0),
+                base_radius: f64::INFINITY,
+                top_radius: f64::NAN,
+                height: f64::NAN,
+                turns: f64::NAN,
+                start_angle: f64::NAN,
+                ccw: true,
+                constrain: cadcraft_doc::HelixConstrain::Height,
+            },
+            cadcraft_doc::Helix {
+                center: Vec3::ZERO,
+                base_radius: 0.0,
+                top_radius: 0.0,
+                height: 0.0,
+                turns: f64::NEG_INFINITY,
+                start_angle: 0.0,
+                ccw: false,
+                constrain: cadcraft_doc::HelixConstrain::Turns,
+            },
+        ] {
+            let path = add(&mut s, EntityKind::Helix(helix));
+            // Must never panic; the sanitized values may still yield a degenerate (but finite)
+            // helix this slice is free to either accept or refuse — only the no-panic property
+            // is asserted here, matching this module's own other `hostile_*_never_panic` tests.
+            let _ = s.execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex() }));
+        }
+    }
+
+    #[test]
+    fn helix_path_dxf_round_trip_preserves_swept_mesh_volume() {
+        let mut s = new_session();
+        // Deliberately few turns/coarse profile: the swept mesh's own triangle count must stay
+        // under `cadcraft_io`'s own disclosed `MAX_DXF_MESH_TRIANGLES` bound (4096) or the DXF
+        // round trip truncates it (an existing, disclosed limit unrelated to this widening —
+        // confirmed by a live test failure, not guessed), so this only proves the *reachable*
+        // case, matching `dxf_round_trip_preserves_swept_mesh_volume`'s own small-mesh choice.
+        let profile = add(&mut s, circle_profile(0.4));
+        let helix = cadcraft_doc::Helix {
+            center: Vec3::ZERO,
+            base_radius: 3.0,
+            top_radius: 3.0,
+            height: 2.5,
+            turns: 1.0,
+            start_angle: 0.0,
+            ccw: true,
+            constrain: cadcraft_doc::HelixConstrain::Height,
+        };
+        let path = add(&mut s, EntityKind::Helix(helix));
         let out = run_sweep_json(&mut s, profile, path);
         let vol_before = out["volume"].as_f64().unwrap();
         let doc = s.doc().unwrap().clone();
