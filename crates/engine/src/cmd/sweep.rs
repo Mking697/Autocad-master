@@ -21,12 +21,36 @@
 //! unconditionally (no `DELOBJ`-equivalent setting yet, disclosed, same as `super::extrude`'s
 //! own `DELOBJ` disclosure) — a failed `sweep` call leaves both source entities untouched.
 //!
-//! **This slice implements only the default Alignment = Yes case, unscaled and untwisted**
-//! (`scale`/`twist` params are accepted only at their identity/no-op defaults — a non-default
-//! value is refused with a named error rather than silently ignored or approximated). Spline and
-//! helix path curves are explicitly out of scope (disclosed, not guessed at): both need a materially
+//! **This slice implements only the default Alignment = Yes case.** `scale`/`twist` are now
+//! implemented for real (not merely accepted at identity), confirmed from the same SWEEP command
+//! reference: **Scale** — "The scale factor is uniformly applied to the objects that are swept
+//! from the start to the end of the sweep path" — implemented as a linear interpolation of the
+//! profile's own in-plane size (about its own local origin, i.e. [`Frame::pos`]) from `1.0` at
+//! the path's start to the given `scale` at its end, parametrized by cumulative arc-length
+//! fraction along the path (see [`arc_length_fractions`]); **Twist** — "the amount of rotation
+//! along the entire length of the sweep path" — implemented as a linear interpolation of an
+//! additional rotation of the profile about the path's own running RMF tangent (reusing
+//! [`cadcraft_geom::Vec3::rotate_about_axis`], the same axis-angle/Rodrigues primitive the
+//! sibling REVOLVE slice's own non-coplanar-axis widening added, per that slice's own "search
+//! before building" convention — not a new rotation helper), from `0` at the start to the given
+//! `twist` degrees at the end. Both confirmed from Autodesk's own public reference
+//! (`help.autodesk.com`, SWEEP (Command) and its companion "About Creating a Solid or Surface by
+//! Sweeping" page), not guessed. `scale` must be finite and strictly positive (zero, negative,
+//! `NaN`/`Inf` are refused — a zero/negative scale has no well-defined "uniformly applied" size
+//! and this slice declines to guess a mirroring/collapsing convention AutoCAD's own reference
+//! doesn't spell out); `twist` must simply be finite (any magnitude is a well-defined rotation,
+//! including ones many multiples of a full turn). Spline and helix path curves remain explicitly
+//! out of scope (disclosed, not guessed at, unchanged by this widening): both need a materially
 //! larger curve kernel (NURBS evaluation, or a true 3D helix parametrization) than this slice's
-//! own scope. **Accepted path kinds**: [`cadcraft_doc::Line`] (a single straight segment),
+//! own scope. (**Disclosed discretization note on `scale`/`twist`**: the globally linear
+//! interpolation described above is only piecewise-linear *between the path's own tessellated
+//! samples* — exactly like the existing sharp-bend disclosure below, a path with too few samples
+//! relative to a large `twist` rate under-resolves it, e.g. a 3-sample straight path and a full
+//! `twist = 90` shows a measurable volume deviation for an otherwise rotation-invariant circular
+//! profile that a finer-sampled equivalent path converges away from — confirmed empirically via
+//! a live smoke test, not guessed; a LINE path always has exactly 2 samples, so a large twist on
+//! one needs a polyline/3D-polyline path with intermediate points for a well-resolved result.)
+//! **Accepted path kinds**: [`cadcraft_doc::Line`] (a single straight segment),
 //! [`cadcraft_doc::LwPolyline`] (open or closed, straight or bulged segments),
 //! [`cadcraft_doc::Polyline3d`] (open or closed, straight segments), [`cadcraft_doc::Arc`] (open)
 //! and [`cadcraft_doc::Circle`] (closed) — the straight-line and polyline cases required for
@@ -104,15 +128,18 @@ use crate::{Result, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("sweep", "Sweep", run_sweep).menu(&["Draw", "Modeling", "Sweep"]).params(
-        "{profile: handle, path: handle} — sweeps a closed Region/LWPOLYLINE/CIRCLE/full-ELLIPSE \
-             profile along an existing LINE, (open or closed) LWPOLYLINE/3D POLYLINE, ARC or CIRCLE \
-             path curve into a Mesh3d solid, keeping the profile's plane perpendicular to the path's \
-             own local tangent throughout (AutoCAD's own default `Alignment = Yes`, confirmed from \
-             the SWEEP command reference, not guessed). Both the source profile and the source path \
-             are erased on success, matching real AutoCAD's own default `DELOBJ` behaviour for a \
-             solid-producing SWEEP. `scale`/`twist` (if given) are only accepted at their identity \
-             defaults (1.0 / 0.0 degrees) — progressive scale/twist along the path, and spline/helix \
-             path curves, are out of scope this slice (disclosed)",
+        "{profile: handle, path: handle, scale?: number (default 1.0), twist?: degrees (default 0.0)} \
+             — sweeps a closed Region/LWPOLYLINE/CIRCLE/full-ELLIPSE profile along an existing LINE, \
+             (open or closed) LWPOLYLINE/3D POLYLINE, ARC or CIRCLE path curve into a Mesh3d solid, \
+             keeping the profile's plane perpendicular to the path's own local tangent throughout \
+             (AutoCAD's own default `Alignment = Yes`, confirmed from the SWEEP command reference, \
+             not guessed). `scale` (finite, strictly positive) linearly grows/shrinks the profile's \
+             own in-plane size from 1.0 at the path's start to `scale` at its end; `twist` (finite \
+             degrees) linearly adds an extra rotation of the profile about the path's own running \
+             tangent from 0 at the start to `twist` at the end — both match AutoCAD's own documented \
+             SWEEP Scale/Twist options. Both the source profile and the source path are erased on \
+             success, matching real AutoCAD's own default `DELOBJ` behaviour for a solid-producing \
+             SWEEP. Spline/helix path curves are out of scope this slice (disclosed)",
     )]
 }
 
@@ -386,15 +413,86 @@ fn path_self_intersects(points: &[Vec3], closed: bool, tol: f64) -> bool {
 
 /// One sweep cross-section frame: `pos` is the path sample it sits at, `u`/`v` are its own
 /// perpendicular-to-tangent, unit, right-handed basis (profile 2D point `(x, y)` maps to
-/// `pos + u*x + v*y`; `u.cross(v)` equals the path's own local tangent direction there).
+/// `pos + u*x + v*y`; `u.cross(v)` equals the path's own local tangent direction there). `t` is
+/// this sample's own cumulative arc-length fraction along the path (`0.0` at the first sample,
+/// `1.0` at the last for an open path — see [`arc_length_fractions`]), the parameter `scale`/
+/// `twist` are linearly interpolated over (see this module's own doc comment for the AutoCAD
+/// semantics this implements).
 struct Frame {
     pos: Vec3,
     u: Vec3,
     v: Vec3,
+    t: f64,
 }
 
-fn to3(frame: &Frame, p: Vec2) -> Vec3 {
-    frame.pos + frame.u * p.x + frame.v * p.y
+/// Linear interpolation from `a` (at `t = 0`) to `b` (at `t = 1`) — shared by both `scale`'s and
+/// `twist`'s own "1.0/0.0 at the start, the given end value at the end" semantics. At `t`'s own
+/// endpoints this reduces to exactly `a`/`b` (floating-point exact: `a + (b - a) * 0.0 == a` and
+/// `a + (b - a) * 1.0 == b` for any finite `a`/`b`), which is what keeps the identity case
+/// (`scale = 1.0`, `twist = 0.0`) byte-identical to this module's original unscaled/untwisted
+/// sweep (`lerp(1.0, 1.0, t) == 1.0` and `lerp(0.0, 0.0, t) == 0.0` for every `t`, not just the
+/// endpoints, since `b - a` is itself exactly `0.0` in that case).
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Maps profile 2D point `p` through `frame`, applying this sample's own linearly-interpolated
+/// `scale` (about the frame's own origin `frame.pos`, i.e. the profile's own local origin — the
+/// point is scaled in its own 2D coordinates before ever being mapped into 3D) and `twist_rad`
+/// (an additional rotation about the path's own running tangent `frame.u.cross(frame.v)`, via
+/// [`cadcraft_geom::Vec3::rotate_about_axis`] — reused, not reinvented, see this module's own doc
+/// comment). When `local_twist` is exactly `0.0` (always true for the identity case, and for
+/// every frame whenever the caller's own `twist_rad` is `0.0`) the rotation is skipped entirely
+/// rather than applying a (mathematically also-identity, but not bit-for-bit free) 0-radian
+/// rotation, which is what keeps this function byte-identical to the original unscaled/untwisted
+/// `to3` whenever both parameters are at their identity defaults.
+fn to3(frame: &Frame, p: Vec2, scale: f64, twist_rad: f64) -> Vec3 {
+    let local_scale = lerp(1.0, scale, frame.t);
+    let local_twist = lerp(0.0, twist_rad, frame.t);
+    let raw = frame.pos + frame.u * (p.x * local_scale) + frame.v * (p.y * local_scale);
+    if local_twist == 0.0 {
+        return raw;
+    }
+    let tangent = frame.u.cross(frame.v).normalized();
+    raw.rotate_about_axis(frame.pos, tangent, local_twist)
+}
+
+/// This path's own cumulative arc-length fraction at each sample (`points[0]` gets `0.0`; the
+/// last sample gets `1.0` for an open path, or the fraction of the full loop length — including
+/// its own closing segment — already covered by the time it's reached, for a closed one; see
+/// this module's own doc comment on why `scale`/`twist` are parametrized this way). Falls back to
+/// even index spacing (never divides by zero) on a degenerate (effectively zero-length) path —
+/// never a panic regardless of how hostile `points` is.
+fn arc_length_fractions(points: &[Vec3], closed: bool) -> Vec<f64> {
+    let n = points.len();
+    if n < 2 {
+        return vec![0.0; n];
+    }
+    let mut cum = Vec::with_capacity(n);
+    let mut acc = 0.0_f64;
+    cum.push(0.0);
+    for i in 1..n {
+        let seg = match (points.get(i - 1), points.get(i)) {
+            (Some(&a), Some(&b)) => (b - a).len(),
+            _ => 0.0,
+        };
+        acc += seg;
+        cum.push(acc);
+    }
+    let wrap = if closed {
+        match (points.first(), points.last()) {
+            (Some(&a), Some(&b)) => (a - b).len(),
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let total = acc + wrap;
+    if total <= FRAME_EPS {
+        let denom = (n - 1).max(1) as f64;
+        return (0..n).map(|i| i as f64 / denom).collect();
+    }
+    cum.into_iter().map(|c| (c / total).clamp(0.0, 1.0)).collect()
 }
 
 /// The path's own unit tangent at each sample: a central difference for interior samples, a
@@ -478,15 +576,16 @@ fn build_frames(points: &[Vec3], closed: bool) -> Option<Vec<Frame>> {
     if us.len() != n {
         return None;
     }
+    let fracs = arc_length_fractions(points, closed);
     let mut frames = Vec::with_capacity(n);
     for i in 0..n {
-        let t = *tans.get(i)?;
+        let tan = *tans.get(i)?;
         let u = *us.get(i)?;
-        let v = t.cross(u).normalized();
+        let v = tan.cross(u).normalized();
         if v.len() < FRAME_EPS {
             return None;
         }
-        frames.push(Frame { pos: *points.get(i)?, u, v });
+        frames.push(Frame { pos: *points.get(i)?, u, v, t: *fracs.get(i).unwrap_or(&0.0) });
     }
     Some(frames)
 }
@@ -501,7 +600,7 @@ fn push_tri(mesh: &mut TriMesh, a: Vec3, b: Vec3, c: Vec3) {
 /// consecutive frames (wrapping the last frame back to the first for a closed path), plus two
 /// triangulated end caps for an open path (none for a closed one — see this module's own doc
 /// comment). `None` when the caps fail to triangulate at all (an entirely degenerate profile).
-fn build_swept_mesh(loops: &[ProfileLoop], frames: &[Frame], closed: bool) -> Option<TriMesh> {
+fn build_swept_mesh(loops: &[ProfileLoop], frames: &[Frame], closed: bool, scale: f64, twist_rad: f64) -> Option<TriMesh> {
     let n = frames.len();
     if n < 2 {
         return None;
@@ -517,8 +616,8 @@ fn build_swept_mesh(loops: &[ProfileLoop], frames: &[Frame], closed: bool) -> Op
             for i in 0..m {
                 let j = (i + 1) % m;
                 let (p_i, p_j) = (*l.pts.get(i)?, *l.pts.get(j)?);
-                let (a_i, a_j) = (to3(fa, p_i), to3(fa, p_j));
-                let (b_i, b_j) = (to3(fb, p_i), to3(fb, p_j));
+                let (a_i, a_j) = (to3(fa, p_i, scale, twist_rad), to3(fa, p_j, scale, twist_rad));
+                let (b_i, b_j) = (to3(fb, p_i, scale, twist_rad), to3(fb, p_j, scale, twist_rad));
                 // Outward side-wall formula for a loop traversed with material to its left —
                 // identical to `cadcraft_geom::tessellate_cylinder`'s / `extrude::build_prism`'s
                 // own side wall, generalized from fixed Z heights to arbitrary oriented frames.
@@ -540,12 +639,12 @@ fn build_swept_mesh(loops: &[ProfileLoop], frames: &[Frame], closed: bool) -> Op
             // direction, see `Frame`'s own doc comment); the start cap must face *backward*
             // (away from the solid, -tangent), so the winding is reversed here — the same
             // swap `extrude::build_prism`'s own bottom cap uses.
-            push_tri(&mut mesh, to3(f0, *a), to3(f0, *c), to3(f0, *b));
+            push_tri(&mut mesh, to3(f0, *a, scale, twist_rad), to3(f0, *c, scale, twist_rad), to3(f0, *b, scale, twist_rad));
         }
         let fl = frames.last()?;
         for tri in cap_tris.chunks(3) {
             let [a, b, c] = tri else { continue };
-            push_tri(&mut mesh, to3(fl, *a), to3(fl, *b), to3(fl, *c));
+            push_tri(&mut mesh, to3(fl, *a, scale, twist_rad), to3(fl, *b, scale, twist_rad), to3(fl, *c, scale, twist_rad));
         }
     }
     Some(mesh)
@@ -557,19 +656,22 @@ fn run_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     if profile_handle == path_handle {
         return Err(bad("sweep", "`profile` and `path` must be different objects"));
     }
-    for (key, default) in [("scale", 1.0), ("twist", 0.0)] {
-        if let Some(v) = p.get(key).and_then(Value::as_f64)
-            && (!v.is_finite() || (v - default).abs() > 1e-9)
-        {
-            return Err(bad(
-                "sweep",
-                format!(
-                    "`{key}` is not supported yet (this slice sweeps straight, unscaled and untwisted \
-                     only); omit it or pass its identity default ({default})"
-                ),
-            ));
-        }
+    // `scale`: AutoCAD's own SWEEP Scale option — "uniformly applied to the objects that are
+    // swept from the start to the end of the sweep path" (confirmed from the command reference,
+    // see this module's own doc comment); a zero/negative/non-finite value has no well-defined
+    // "uniformly applied" size and is refused rather than guessed at.
+    let scale = p.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(bad("sweep", "`scale` (if given) must be a finite, strictly positive number (AutoCAD's own SWEEP Scale option)"));
     }
+    // `twist`: AutoCAD's own SWEEP Twist option — "the amount of rotation along the entire
+    // length of the sweep path" (confirmed from the command reference) — any finite angle
+    // (including many multiples of a full turn) is a well-defined rotation.
+    let twist_deg = p.get("twist").and_then(Value::as_f64).unwrap_or(0.0);
+    if !twist_deg.is_finite() {
+        return Err(bad("sweep", "`twist` (if given) must be a finite number of degrees"));
+    }
+    let twist_rad = twist_deg.to_radians();
 
     let d = s.doc()?;
     let profile_entity = d.entity(profile_handle).ok_or_else(|| bad("sweep", format!("no such object `{}`", profile_handle.hex())))?;
@@ -641,7 +743,7 @@ fn run_sweep(s: &mut Session, p: &Value) -> Result<Value> {
 
     let frames = build_frames(&path_pts, path_closed)
         .ok_or_else(|| bad("sweep", "could not build a sweep frame along this path (a degenerate/zero-length segment made the tangent undefined)"))?;
-    let mesh = build_swept_mesh(&loops, &frames, path_closed)
+    let mesh = build_swept_mesh(&loops, &frames, path_closed, scale, twist_rad)
         .ok_or_else(|| bad("sweep", "could not triangulate the profile along this path into a solid (degenerate boundary)"))?;
     if !mesh.is_valid() {
         return Err(bad("sweep", "the resulting mesh is too large (exceeds the maximum vertex/triangle count)"));
@@ -844,6 +946,188 @@ mod tests {
     }
 
     #[test]
+    fn scale_identity_and_twist_identity_match_legacy_default_behaviour_byte_for_byte() {
+        // `scale = 1.0`/`twist = 0.0` passed explicitly must produce exactly the same result as
+        // omitting them altogether — this module's own byte-identical regression proof for the
+        // legacy unscaled/untwisted sweep, not just "doesn't crash".
+        let mut s = new_session();
+        let profile_a = add(&mut s, circle_profile(2.0));
+        let path_a = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }));
+        let baseline = run_sweep_json(&mut s, profile_a, path_a);
+
+        let profile_b = add(&mut s, circle_profile(2.0));
+        let path_b = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }));
+        let explicit = s
+            .execute("sweep", &json!({ "profile": profile_b.hex(), "path": path_b.hex(), "scale": 1.0, "twist": 0.0 }))
+            .unwrap_or_else(|e| panic!("sweep failed: {e}"));
+
+        assert_eq!(
+            baseline["volume"].as_f64().unwrap().to_bits(),
+            explicit["volume"].as_f64().unwrap().to_bits(),
+            "explicit identity params changed the result"
+        );
+        assert_eq!(baseline["boundsSize"], explicit["boundsSize"]);
+    }
+
+    #[test]
+    fn end_scale_two_on_straight_path_matches_cone_frustum_volume() {
+        // A circular profile swept along a straight path with a linear end scale of 2.0 produces
+        // a cone frustum: V = (h/3) * (A0 + A1 + sqrt(A0 * A1)), the standard closed-form frustum
+        // volume, with A0/A1 the start/end cross-section areas (AutoCAD's own SWEEP Scale option,
+        // confirmed from the command reference — see this module's own doc comment).
+        let (r, h, end_scale) = (2.0, 10.0, 2.0_f64);
+        let mut s = new_session();
+        let profile = add(&mut s, circle_profile(r));
+        let path = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, h) }));
+        let out = s
+            .execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex(), "scale": end_scale }))
+            .unwrap_or_else(|e| panic!("sweep failed: {e}"));
+        let vol = out["volume"].as_f64().unwrap();
+        let (a0, a1) = (PI * r * r, PI * (r * end_scale) * (r * end_scale));
+        let analytic = (h / 3.0) * (a0 + a1 + (a0 * a1).sqrt());
+        let err = (vol - analytic).abs() / analytic;
+        assert!(err < 0.01, "scaled sweep volume error {err} too large (got {vol}, want {analytic})");
+    }
+
+    /// An L-shaped profile (no rotational symmetry whatsoever, unlike a circle/square/rectangle)
+    /// used by the twist-position tests below: a single asymmetric corner vertex far from the
+    /// profile's own origin makes "is this vertex genuinely rotated" unambiguous to check.
+    fn l_shaped_profile() -> EntityKind {
+        EntityKind::LwPolyline(LwPolyline {
+            vertices: vec![
+                PolyVertex::new(Vec2::new(0.0, 0.0)),
+                PolyVertex::new(Vec2::new(4.0, 0.0)),
+                PolyVertex::new(Vec2::new(4.0, 1.0)),
+                PolyVertex::new(Vec2::new(1.0, 1.0)),
+                PolyVertex::new(Vec2::new(1.0, 4.0)),
+                PolyVertex::new(Vec2::new(0.0, 4.0)),
+            ],
+            closed: true,
+            const_width: 0.0,
+            elevation: 0.0,
+            plinegen: false,
+        })
+    }
+
+    #[test]
+    fn end_twist_360_on_asymmetric_profile_rotates_midpoint_cross_section() {
+        // A straight vertical 3-point path ((0,0,0)->(0,0,5)->(0,0,10)) gives an exact arc-length
+        // fraction t=0.5 at its own middle sample. With `twist = 360` the local twist there is
+        // `lerp(0, 360, 0.5) = 180` degrees. For a straight vertical path this module's own RMF
+        // falls back to the world +X/+Y reference (tangent near-vertical — see this module's own
+        // doc comment), so `u = +X`, `v = +Y` throughout; rotating profile point (px, py) by 180
+        // degrees about the tangent (+Z) through the frame's own origin lands it at (-px, -py),
+        // exactly — checked directly against the actual output mesh's own vertex list, not just
+        // a volume check (the L-shape's own lack of rotational symmetry makes this unambiguous).
+        let mut s = new_session();
+        let profile = add(&mut s, l_shaped_profile());
+        let path = add(
+            &mut s,
+            EntityKind::Polyline3d(Polyline3d {
+                points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 10.0)],
+                closed: false,
+            }),
+        );
+        let out = s
+            .execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex(), "twist": 360.0 }))
+            .unwrap_or_else(|e| panic!("sweep failed: {e}"));
+        let handle = cadcraft_doc::Handle::parse_hex(out["handle"].as_str().unwrap()).unwrap();
+        let EntityKind::Mesh3d(mesh) = &s.doc().unwrap().entity(handle).unwrap().kind else { panic!("expected Mesh3d") };
+
+        let (px, py) = (4.0, 1.0); // the profile's own asymmetric outer corner
+        let expected = Vec3::new(-px, -py, 5.0);
+        let found = mesh.vertices.iter().any(|v| (*v - expected).len() < 1e-6);
+        assert!(found, "no mesh vertex near the expected 180-degree-twisted midpoint position {expected:?}");
+        // The untwisted start position must still be present (t=0 has zero local twist).
+        let start_expected = Vec3::new(px, py, 0.0);
+        let found_start = mesh.vertices.iter().any(|v| (*v - start_expected).len() < 1e-6);
+        assert!(found_start, "no mesh vertex near the expected untwisted start position {start_expected:?}");
+    }
+
+    #[test]
+    fn combined_scale_and_twist_rotates_and_grows_midpoint_cross_section() {
+        // Same 3-point straight vertical path as the twist-only test above, but with both a
+        // `scale` end value and a (smaller, 90-degree) `twist` end value together, checked
+        // against the same closed-form "scale then rotate about the frame's own origin" model.
+        let mut s = new_session();
+        let profile = add(&mut s, l_shaped_profile());
+        let path = add(
+            &mut s,
+            EntityKind::Polyline3d(Polyline3d {
+                points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 10.0)],
+                closed: false,
+            }),
+        );
+        let out = s
+            .execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex(), "scale": 2.0, "twist": 90.0 }))
+            .unwrap_or_else(|e| panic!("sweep failed: {e}"));
+        let handle = cadcraft_doc::Handle::parse_hex(out["handle"].as_str().unwrap()).unwrap();
+        let EntityKind::Mesh3d(mesh) = &s.doc().unwrap().entity(handle).unwrap().kind else { panic!("expected Mesh3d") };
+
+        // At the midpoint (t=0.5): local_scale = lerp(1,2,0.5) = 1.5, local_twist = lerp(0,90,0.5)
+        // = 45 degrees. Scale the corner (px, py) by 1.5, then rotate 45 degrees about +Z.
+        let (px, py) = (4.0_f64, 1.0_f64);
+        let (sx, sy) = (px * 1.5, py * 1.5);
+        let (s45, c45) = (45.0_f64.to_radians().sin(), 45.0_f64.to_radians().cos());
+        let expected = Vec3::new(sx * c45 - sy * s45, sx * s45 + sy * c45, 5.0);
+        let found = mesh.vertices.iter().any(|v| (*v - expected).len() < 1e-6);
+        assert!(found, "no mesh vertex near the expected combined scale+twist midpoint position {expected:?}");
+    }
+
+    #[test]
+    fn hostile_scale_values_never_panic() {
+        let mut s = new_session();
+        let profile = add(&mut s, circle_profile(1.0));
+        let path = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 5.0) }));
+        // Finite, out-of-range scale values are actually carried through `json!` and must be
+        // refused outright.
+        for bad_scale in [0.0, -1.0, -1e10] {
+            let r = s.execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex(), "scale": bad_scale }));
+            assert!(r.is_err(), "bad scale {bad_scale} unexpectedly succeeded: {r:?}");
+            assert!(s.doc().unwrap().entity(profile).is_some(), "refused: source untouched for scale {bad_scale}");
+        }
+        // `NaN`/`Infinity`/`-Infinity` are deliberately *not* asserted to fail here: JSON itself
+        // has no literal for them, so `serde_json`'s own `json!` macro silently turns a
+        // non-finite `f64` into `Value::Null` when building this test payload (matching
+        // `revolve.rs`'s own documented test-representability limit for the same reason) — a
+        // `null` here falls back to this parameter's own default (1.0) rather than ever reaching
+        // the `is_finite` guard at all; this loop's only real assertion is "never panics".
+        for bad_scale in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let fresh_profile = add(&mut s, circle_profile(1.0));
+            let fresh_path = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 5.0) }));
+            let r = s.execute("sweep", &json!({ "profile": fresh_profile.hex(), "path": fresh_path.hex(), "scale": bad_scale }));
+            let _ = r;
+        }
+        // A huge-but-finite positive scale must never panic (the result may legitimately be Ok
+        // or Err on mesh-size grounds, but never a crash); doesn't consume the shared entities
+        // since it is expected to either succeed (fresh handles needed next) or fail cleanly.
+        let r = s.execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex(), "scale": 1e150 }));
+        let _ = r;
+        // A huge-but-finite twist (many multiples of a full turn) must never panic either.
+        for bad_twist in [1e10, -1e10] {
+            let fresh_profile = add(&mut s, circle_profile(1.0));
+            let fresh_path = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 5.0) }));
+            let r = s.execute("sweep", &json!({ "profile": fresh_profile.hex(), "path": fresh_path.hex(), "twist": bad_twist }));
+            // A huge-but-finite twist is mathematically well-defined (sin/cos of any finite
+            // radian value); must succeed and produce a finite, sane volume, never a panic.
+            let out = r.unwrap_or_else(|e| panic!("huge-but-finite twist {bad_twist} unexpectedly failed: {e}"));
+            assert!(out["volume"].as_f64().unwrap().is_finite());
+        }
+        // `NaN`/`Infinity` twist values hit the same `json!` representability limit as scale's
+        // own above; only asserted never to panic.
+        for bad_twist in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let fresh_profile = add(&mut s, circle_profile(1.0));
+            let fresh_path = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 5.0) }));
+            let r = s.execute("sweep", &json!({ "profile": fresh_profile.hex(), "path": fresh_path.hex(), "twist": bad_twist }));
+            let _ = r;
+        }
+        // Confirm the session survived the whole fuzzing pass.
+        let fresh_profile = add(&mut s, circle_profile(1.0));
+        let fresh_path = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 5.0) }));
+        let _ = run_sweep_json(&mut s, fresh_profile, fresh_path);
+    }
+
+    #[test]
     fn open_profile_is_refused_not_swept() {
         let mut s = new_session();
         let kind = EntityKind::LwPolyline(LwPolyline {
@@ -858,18 +1142,6 @@ mod tests {
         let err = s.execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex() })).unwrap_err();
         assert!(err.to_string().to_lowercase().contains("closed") || err.to_string().to_lowercase().contains("region"));
         assert!(s.doc().unwrap().entity(profile).is_some());
-    }
-
-    #[test]
-    fn non_default_scale_or_twist_is_refused_not_silently_ignored() {
-        let mut s = new_session();
-        let profile = add(&mut s, circle_profile(1.0));
-        let path = add(&mut s, EntityKind::Line(Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 5.0) }));
-        let err = s.execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex(), "scale": 2.0 })).unwrap_err();
-        assert!(err.to_string().to_lowercase().contains("scale"));
-        assert!(s.doc().unwrap().entity(profile).is_some());
-        let err2 = s.execute("sweep", &json!({ "profile": profile.hex(), "path": path.hex(), "twist": 45.0 })).unwrap_err();
-        assert!(err2.to_string().to_lowercase().contains("twist"));
     }
 
     #[test]
