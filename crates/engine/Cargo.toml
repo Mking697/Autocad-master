@@ -22,6 +22,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+# FIELD/UPDATEFIELD's Date evaluator: calendar arithmetic only (no `clock` feature — the wall
+# clock itself comes from `std::time::SystemTime` off wasm32, or the caller's `now` param on
+# wasm32; see `cmd::field`), matching AGENTS.md's "time goes through chrono" rule.
+chrono = { workspace = true }
 # R-tree spatial index for picking, window selection and object snaps (MIT OR Apache-2.0).
 rstar = { version = "0.13", default-features = false }
 
