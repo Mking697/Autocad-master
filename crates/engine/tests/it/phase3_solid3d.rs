@@ -1036,6 +1036,76 @@ fn torus_cone_cylinder_and_sphere_all_in_one_file_round_trip_independently() {
 }
 
 #[test]
+fn torus_under_a_90_degree_rotated_ucs_repositions_the_centre_into_wcs() {
+    let mut s = Session::new();
+    // A 90-degree UCS rotation about Z at the world origin: local +X maps to world +Y (same
+    // UCS `pyramid`'s own equivalent test already confirms for a single point).
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [0, 1, 0] })).unwrap();
+    s.execute("torus", &json!({ "center": [3, 0, 0], "radius1": 1.0, "radius2": 0.3 })).unwrap();
+    let (_, t) = torus3d(&s).expect("a Torus3d entity");
+    assert!((t.center.x - 0.0).abs() < 1e-9);
+    assert!((t.center.y - 3.0).abs() < 1e-9);
+}
+
+/// **Widens the previously-undiscovered gap**: unlike `box`/`wedge`/`cylinder`/`sphere`/`cone`,
+/// `torus` never had its own `..._is_cleanly_refused` test before this session — grepping every
+/// UCS-related test in this file (per this file's own convention) found `pyramid`'s and
+/// `polysolid`'s own refusal tests, but none for `torus`; it was simply untested under a tilted
+/// UCS, not separately disclosed as refused. This is therefore a genuinely new test of new
+/// behaviour, not a replacement. Same UCS and closed-form `(s*(lx+lz), s*(lx-lz), ly)` transform
+/// as `box`'s own hand-derived test: the local centre `(0,0,0)` must land at WCS `(0,0,0)`, and
+/// the torus's ring must now lie in the UCS's own tilted XY plane (proven by checking that every
+/// vertex's distance from the UCS's local Z axis — not world Z — matches the torus's own
+/// footprint radius), not world XY.
+#[test]
+fn torus_under_genuinely_tilted_ucs_rotates_its_own_ring_plane() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned(), "this UCS must be genuinely tilted for this test to be meaningful");
+    s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 1.0, "radius2": 0.3 })).unwrap();
+    assert!(torus3d(&s).is_none(), "a tilted torus is a Mesh3d, not a Torus3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    let s_ = 1.0 / std::f64::consts::SQRT_2;
+    let z_axis = Vec3::new(s_, -s_, 0.0); // this UCS's own tilted z_axis, not world (0,0,1)
+    let center_wcs = Vec3::ZERO;
+    // Every vertex's distance from the axis line (through `center_wcs` along `z_axis`) must sit
+    // within [radius1 - radius2, radius1 + radius2] — the true radial envelope of a torus's
+    // tube, wherever its ring plane actually is; a ring left in world XY instead would put most
+    // vertices far outside that envelope relative to this particular tilted axis.
+    for v in &m.vertices {
+        let d = *v - center_wcs;
+        let along = d.dot(z_axis);
+        let radial = (d - z_axis * along).len();
+        assert!(
+            (0.3 - 1e-6..=1.3 + 1e-6).contains(&radial),
+            "vertex {v:?} radial distance {radial} from the tilted axis out of the torus's own envelope"
+        );
+    }
+    // Volume is (approximately, per tessellate_torus's own disclosed polygon-approximation
+    // error) rotation-invariant: the analytic torus volume is 2*pi^2*radius1*radius2^2.
+    let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 1.0 * 0.3 * 0.3;
+    assert!((m.volume() - expected).abs() / expected < 0.05, "volume {} should approach {expected}", m.volume());
+}
+
+#[test]
+fn torus_never_panics_under_hostile_or_degenerate_ucs_state() {
+    for u in [
+        Ucs { origin: Vec3::new(f64::NAN, 0.0, 0.0), x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(f64::INFINITY, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::ZERO, y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.5, 0.5, 0.5), y_axis: Vec3::new(-0.5, 0.5, 0.5) },
+    ] {
+        let mut s = Session::new();
+        s.state_mut().unwrap().ucs.current = u;
+        let r = s.execute("torus", &json!({ "center": [1, 2, 3], "radius1": 1.0, "radius2": 0.3 }));
+        if r.is_err() {
+            assert!(torus3d(&s).is_none() && mesh3d(&s).is_none());
+        }
+    }
+}
+
+#[test]
 fn torus_move_transform_shifts_center_and_scales_both_radii() {
     let mut s = Session::new();
     s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 4.0, "radius2": 1.0 })).unwrap();
@@ -1901,13 +1971,66 @@ fn pyramid_under_a_90_degree_rotated_ucs_repositions_the_base_point_into_wcs() {
     assert!((p.base_center.y - 3.0).abs() < 1e-9);
 }
 
+/// **Replaces the former `pyramid_under_a_tilted_ucs_is_cleanly_refused`** (same replaced-by-
+/// design reasoning as `box`/`wedge`/`cylinder`/`cone`/`sphere`'s own widened tests above): the
+/// base polygon's own plane (and apex direction) must tilt with a genuinely tilted UCS (real
+/// AutoCAD's own PYRAMID base always lies in the current UCS's XY plane, apex along its local
+/// +Z, at creation), which `run_pyramid` now represents via a `Mesh3d`. Same UCS and closed-form
+/// `(s*(lx+lz), s*(lx-lz), ly)` transform as `box`'s own hand-derived test: the local base
+/// centre `(0,0,0)` must land at WCS `(0,0,0)`, and the local apex `(0,0,height)` (the pyramid's
+/// own local `+Z`, i.e. the UCS's local `+Z`) must land at the UCS's own tilted `z_axis`, not
+/// world `(0,0,1)`, proving the apex direction genuinely rotated rather than staying upright.
 #[test]
-fn pyramid_under_a_tilted_ucs_is_cleanly_refused() {
+fn pyramid_under_genuinely_tilted_ucs_rotates_its_own_base_plane() {
     let mut s = Session::new();
-    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 1] })).unwrap();
-    let err = s.execute("pyramid", &json!({ "base": [1, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 2.0 })).unwrap_err();
-    assert!(err.to_string().contains("pyramid"), "{err}");
-    assert!(pyramid3d(&s).is_none());
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned(), "this UCS must be genuinely tilted for this test to be meaningful");
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 1.0, "circumscribed": true })).unwrap();
+    assert!(pyramid3d(&s).is_none(), "a tilted pyramid is a Mesh3d, not a Pyramid3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    let s_ = 1.0 / std::f64::consts::SQRT_2;
+    let base_wcs = Vec3::new(0.0, 0.0, 0.0);
+    let apex_wcs = Vec3::new(s_, -s_, 0.0); // the UCS's own tilted z_axis, not world (0,0,1)
+    assert!(m.vertices.iter().any(|v| (*v - base_wcs).len() < 1e-6), "base centre should be at {base_wcs:?}");
+    assert!(m.vertices.iter().any(|v| (*v - apex_wcs).len() < 1e-6), "apex should follow the tilted UCS Z axis to {apex_wcs:?}, not world +Z");
+    // A true pyramid's volume is exact (flat-faced, no curvature approximation): base_area * height / 3.
+    // With `circumscribed=true`, `baseRadius=1.0` is already the vertex radius of a square
+    // (4-sided), whose side length is `1.0 * sqrt(2)`, so area = 2.0.
+    let expected = 2.0 * 1.0 / 3.0;
+    assert!((m.volume() - expected).abs() < 1e-6, "volume {} should be exactly {expected}", m.volume());
+}
+
+#[test]
+fn pyramid_under_arbitrary_tilted_ucs_produces_a_mesh_with_preserved_volume() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [1.0, -2.0, 3.0], "xAxisPoint": [2.0, -1.0, 4.0], "onPlanePoint": [0.5, 2.0, 5.0] })).unwrap();
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 6, "baseRadius": 1.0, "height": 2.0, "circumscribed": true })).unwrap();
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    assert!(m.is_valid());
+    // A regular-hexagon (6-sided, circumscribed radius 1) base has area `(3*sqrt(3)/2) * r^2`;
+    // a true pyramid's exact volume is `base_area * height / 3`.
+    let base_area = 3.0 * 3f64.sqrt() / 2.0;
+    let expected = base_area * 2.0 / 3.0;
+    assert!((m.volume() - expected).abs() < 1e-6, "volume {} should be exactly {expected} (rotation never changes a solid's own volume)", m.volume());
+}
+
+#[test]
+fn pyramid_never_panics_under_hostile_or_degenerate_ucs_state() {
+    for u in [
+        Ucs { origin: Vec3::new(f64::NAN, 0.0, 0.0), x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(f64::INFINITY, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::ZERO, y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.5, 0.5, 0.5), y_axis: Vec3::new(-0.5, 0.5, 0.5) },
+    ] {
+        let mut s = Session::new();
+        s.state_mut().unwrap().ucs.current = u;
+        let r = s.execute("pyramid", &json!({ "base": [1, 2, 3], "sides": 4, "baseRadius": 1.0, "height": 2.0 }));
+        if r.is_err() {
+            assert!(pyramid3d(&s).is_none() && mesh3d(&s).is_none());
+        }
+    }
 }
 
 // ---------------- MESH3D / cylinder-box BSP boolean ----------------
@@ -2446,13 +2569,67 @@ fn polysolid_under_a_90_degree_rotated_ucs_repositions_every_point_into_wcs() {
     assert!(p.points[0].dist(p.points[1]) > 1e-6);
 }
 
+/// **Replaces the former `polysolid_under_a_tilted_ucs_is_cleanly_refused`** (same replaced-by-
+/// design reasoning as `box`/`wedge`/`cylinder`/`cone`/`sphere`/`pyramid`/`torus`'s own widened
+/// tests above): unlike those, a polysolid's path stays *planar in local coordinates* (the
+/// whole point of `run_polysolid`'s own new doc comment — tessellate locally, rotate
+/// afterwards), so its own wall area/volume is exact and rotation-invariant no matter how
+/// tilted the UCS. A 2-point open wall (`width=1.0`, `height=2.0`, default centre justify) has
+/// an exact footprint area of `length * width` and an exact volume of `area * height`.
 #[test]
-fn polysolid_under_a_tilted_ucs_is_cleanly_refused() {
+fn polysolid_under_genuinely_tilted_ucs_produces_a_mesh_with_preserved_volume() {
     let mut s = Session::new();
     s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 1] })).unwrap();
-    let err = s.execute("polysolid", &json!({ "points": [[1, 0, 0], [5, 0, 0]], "height": 2.0, "width": 0.5 })).unwrap_err();
-    assert!(err.to_string().contains("polysolid"), "{err}");
-    assert!(polysolid3d(&s).is_none());
+    assert!(!s.state().unwrap().ucs.current.is_axis_aligned());
+    s.execute("polysolid", &json!({ "points": [[1, 0, 0], [5, 0, 0]], "height": 2.0, "width": 0.5 })).unwrap();
+    assert!(polysolid3d(&s).is_none(), "a tilted polysolid is a Mesh3d, not a Polysolid3d");
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    assert!(m.is_valid());
+    let expected = 4.0 * 0.5 * 2.0; // length 4 * width 0.5 * height 2.0
+    assert!((m.volume() - expected).abs() < 1e-6, "volume {} should be exactly {expected} (rotation never changes a solid's own volume)", m.volume());
+}
+
+/// Closed-form check, mirroring `box`'s own hand-derived tilted test: a 2-point open wall under
+/// the same `xAxis: [1, 1, 0]` UCS this file's other closed-form tests use, whose local points
+/// have no Z component, so the whole local wall sits in the UCS's own local Z=0 plane — every
+/// resulting WCS vertex's own `(s*(lx+lz), s*(lx-lz), ly)` closed form is directly checkable.
+#[test]
+fn polysolid_under_genuinely_tilted_ucs_has_hand_derivable_vertex_positions() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxis": [1, 1, 0] })).unwrap();
+    s.execute("polysolid", &json!({ "points": [[0, 0, 0], [2, 0, 0]], "height": 1.0, "width": 1.0 })).unwrap();
+    let (_, m) = mesh3d(&s).expect("a Mesh3d entity");
+    let s_ = 1.0 / std::f64::consts::SQRT_2;
+    let expect = |lx: f64, ly: f64, lz: f64| Vec3::new(s_ * (lx + lz), s_ * (lx - lz), ly);
+    // The local, pre-rotation wall (centre-justified, width 1.0) spans local x in [0, 2], local
+    // y (the wall's width direction, since the path runs along local x) in [-0.5, 0.5], local z
+    // (elevation to elevation+height) in [0, 1].
+    for lx in [0.0, 2.0] {
+        for ly in [-0.5, 0.5] {
+            for lz in [0.0, 1.0] {
+                let w = expect(lx, ly, lz);
+                assert!(m.vertices.iter().any(|v| (*v - w).len() < 1e-6), "expected a vertex near {w:?} (local {lx},{ly},{lz})");
+            }
+        }
+    }
+}
+
+#[test]
+fn polysolid_never_panics_under_hostile_or_degenerate_ucs_state() {
+    for u in [
+        Ucs { origin: Vec3::new(f64::NAN, 0.0, 0.0), x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(f64::INFINITY, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::ZERO, y_axis: Vec3::new(0.0, 1.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(1.0, 0.0, 0.0), y_axis: Vec3::new(1.0, 0.0, 0.0) },
+        Ucs { origin: Vec3::ZERO, x_axis: Vec3::new(0.5, 0.5, 0.5), y_axis: Vec3::new(-0.5, 0.5, 0.5) },
+    ] {
+        let mut s = Session::new();
+        s.state_mut().unwrap().ucs.current = u;
+        let r = s.execute("polysolid", &json!({ "points": [[1, 2, 3], [5, 2, 3]], "height": 2.0, "width": 0.5 }));
+        if r.is_err() {
+            assert!(polysolid3d(&s).is_none() && mesh3d(&s).is_none());
+        }
+    }
 }
 
 #[test]
@@ -2644,5 +2821,114 @@ fn cylinder_under_tilted_ucs_keeps_its_volume_through_a_real_dxf_save_and_reopen
         _ => None,
     });
     let after = after.expect("the tilted cylinder's Mesh3d must round-trip through DXF");
+    assert!((after.volume() - volume_before).abs() < 1e-6, "volume must be unchanged after save/reopen: {} vs {}", after.volume(), volume_before);
+}
+
+// ---------------- TORUS/PYRAMID/POLYSOLID under a genuinely tilted UCS: byte-identical regression ----------------
+
+#[test]
+fn torus_pyramid_and_polysolid_under_world_and_axis_aligned_ucs_are_byte_identical_to_legacy() {
+    // Same direct `to_bits()` regression-proof style as
+    // `box_cylinder_sphere_wedge_cone_under_world_and_axis_aligned_ucs_are_byte_identical_to_legacy`:
+    // World and a flipped-axis UCS both still take the exact same code path as before this
+    // change (`ucs_is_world_or_axis_aligned` true), so this is a genuine regression proof.
+    let mut s = Session::new();
+    s.execute("torus", &json!({ "center": [1, 2, 3], "radius1": 4.0, "radius2": 1.0 })).unwrap();
+    let (_, t) = torus3d(&s).expect("World must still produce a Torus3d, not a Mesh3d");
+    assert_eq!(t.center.x.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(t.radius1.to_bits(), 4.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    s.execute("torus", &json!({ "center": [3, 2, 0], "radius1": 1.0, "radius2": 0.3 })).unwrap();
+    let (_, t) = torus3d(&s).expect("an axis-aligned UCS must still produce a Torus3d, not a Mesh3d");
+    // local (3,2,0) -> (1,1,1) + (-3,0,0) + (0,2,0) = (-2,3,1)
+    assert_eq!(t.center.x.to_bits(), (-2.0_f64).to_bits());
+    assert_eq!(t.center.y.to_bits(), 3.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.execute("pyramid", &json!({ "base": [1, 2, 3], "sides": 4, "baseRadius": 4.0, "height": 6.0 })).unwrap();
+    let (_, py) = pyramid3d(&s).expect("World must still produce a Pyramid3d, not a Mesh3d");
+    assert_eq!(py.base_center.x.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(py.base_radius.to_bits(), 4.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    s.execute("pyramid", &json!({ "base": [3, 0, 0], "sides": 4, "baseRadius": 1.0, "height": 2.0 })).unwrap();
+    let (_, py) = pyramid3d(&s).expect("an axis-aligned UCS must still produce a Pyramid3d, not a Mesh3d");
+    // local (3,0,0) -> (1,1,1) + (-3,0,0) + (0,0,0) = (-2,1,1)
+    assert_eq!(py.base_center.x.to_bits(), (-2.0_f64).to_bits());
+    assert_eq!(py.base_center.y.to_bits(), 1.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.execute("polysolid", &json!({ "points": [[1, 2, 3], [11, 2, 3]], "height": 2.0, "width": 0.5 })).unwrap();
+    let (_, ps) = polysolid3d(&s).expect("World must still produce a Polysolid3d, not a Mesh3d");
+    assert_eq!(ps.points[0].x.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(ps.elevation.to_bits(), 3.0_f64.to_bits());
+
+    let mut s = Session::new();
+    s.state_mut().unwrap().ucs.current =
+        Ucs { origin: Vec3::new(1.0, 1.0, 1.0), x_axis: Vec3::new(-1.0, 0.0, 0.0), y_axis: Vec3::new(0.0, 1.0, 0.0) };
+    s.execute("polysolid", &json!({ "points": [[3, 0, 0], [8, 0, 0]], "height": 2.0, "width": 0.5 })).unwrap();
+    let (_, ps) = polysolid3d(&s).expect("an axis-aligned UCS must still produce a Polysolid3d, not a Mesh3d");
+    // local (3,0,0) -> (1,1,1) + (-3,0,0) + (0,0,0) = (-2,1,1); elevation is this point's own z.
+    assert_eq!(ps.points[0].x.to_bits(), (-2.0_f64).to_bits());
+    assert_eq!(ps.points[0].y.to_bits(), 1.0_f64.to_bits());
+    assert_eq!(ps.elevation.to_bits(), 1.0_f64.to_bits());
+}
+
+#[test]
+fn torus_under_tilted_ucs_keeps_its_volume_through_a_real_dxf_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [0, 1, 1] })).unwrap();
+    s.execute("torus", &json!({ "center": [0, 0, 0], "radius1": 1.0, "radius2": 0.3 })).unwrap();
+    let (_, before) = mesh3d(&s).expect("a Mesh3d entity from the tilted torus");
+    let volume_before = before.volume();
+
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after = reopened.model.iter().find_map(|e| match &e.kind {
+        EntityKind::Mesh3d(m) => Some(m.clone()),
+        _ => None,
+    });
+    let after = after.expect("the tilted torus's Mesh3d must round-trip through DXF");
+    assert!((after.volume() - volume_before).abs() < 1e-6, "volume must be unchanged after save/reopen: {} vs {}", after.volume(), volume_before);
+}
+
+#[test]
+fn pyramid_under_tilted_ucs_keeps_its_volume_through_a_real_dxf_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [0, 1, 1] })).unwrap();
+    s.execute("pyramid", &json!({ "base": [0, 0, 0], "sides": 6, "baseRadius": 1.0, "height": 2.0, "circumscribed": true })).unwrap();
+    let (_, before) = mesh3d(&s).expect("a Mesh3d entity from the tilted pyramid");
+    let volume_before = before.volume();
+
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after = reopened.model.iter().find_map(|e| match &e.kind {
+        EntityKind::Mesh3d(m) => Some(m.clone()),
+        _ => None,
+    });
+    let after = after.expect("the tilted pyramid's Mesh3d must round-trip through DXF");
+    assert!((after.volume() - volume_before).abs() < 1e-6, "volume must be unchanged after save/reopen: {} vs {}", after.volume(), volume_before);
+}
+
+#[test]
+fn polysolid_under_tilted_ucs_keeps_its_area_through_a_real_dxf_save_and_reopen() {
+    let mut s = Session::new();
+    s.execute("ucs", &json!({ "origin": [0, 0, 0], "xAxisPoint": [1, 0, 0], "onPlanePoint": [0, 1, 1] })).unwrap();
+    s.execute("polysolid", &json!({ "points": [[1, 0, 0], [5, 0, 0]], "height": 2.0, "width": 0.5 })).unwrap();
+    let (_, before) = mesh3d(&s).expect("a Mesh3d entity from the tilted polysolid");
+    let volume_before = before.volume();
+
+    let bytes = cadcraft_io::write_dxf(s.doc().unwrap());
+    let reopened = cadcraft_io::read_dxf(bytes.as_bytes()).unwrap();
+    let after = reopened.model.iter().find_map(|e| match &e.kind {
+        EntityKind::Mesh3d(m) => Some(m.clone()),
+        _ => None,
+    });
+    let after = after.expect("the tilted polysolid's Mesh3d must round-trip through DXF");
     assert!((after.volume() - volume_before).abs() < 1e-6, "volume must be unchanged after save/reopen: {} vs {}", after.volume(), volume_before);
 }

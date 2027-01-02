@@ -297,13 +297,15 @@ fn run_box(s: &mut Session, p: &Value) -> Result<Value> {
 /// exactly mirroring `run_box`'s own World/axis-aligned fast paths: World is an identity fast
 /// path, any other axis-aligned UCS (90-degree rotation and/or axis-flip) transforms the point
 /// into WCS via [`ucs_to_wcs_point`]. A genuinely tilted UCS is refused here with a clear,
-/// named error: still correct for `sphere`/`torus`/`pyramid`/`polysolid` (which have no 3D
-/// rotation of their own to apply — see their own call sites for the disclosed, narrower set
-/// this restriction still applies to after this change: `sphere` no longer calls this helper at
-/// all, since a sphere's own radius has no orientation either way, so it can honour a tilted
-/// UCS with nothing more than this same point transform — see `run_sphere`). `cylinder`/`cone`
+/// named error — this file's remaining callers for a genuinely tilted UCS (after this session's
+/// torus/pyramid widening) are only `polysolid`'s own axis-aligned branch (each of its points
+/// individually, see `run_polysolid`'s own doc comment for why its *tilted* branch bypasses this
+/// helper instead). `sphere` no longer calls this helper at all, since a sphere's own radius has
+/// no orientation either way, so it can honour a tilted UCS with nothing more than the general
+/// `ucs_to_wcs_point` transform directly (see `run_sphere`). `cylinder`/`cone`/`torus`/`pyramid`
 /// also no longer call this for a genuinely tilted UCS (see their own doc comments) since their
-/// axis must rotate with the UCS too, which only a full mesh tessellation can represent.
+/// own orientation (an axis, or a base polygon's plane) must rotate with the UCS too, which only
+/// a full mesh tessellation can represent.
 fn ucs_aware_point(s: &Session, cmd: &str, local: Vec3) -> Result<Vec3> {
     let ucs = s.state()?.ucs.current.clone();
     if ucs == Ucs::WORLD {
@@ -503,14 +505,33 @@ fn run_torus(s: &mut Session, p: &Value) -> Result<Value> {
     let radius1 = p.get("radius1").and_then(Value::as_f64).ok_or_else(|| bad("torus", "`radius1` (number) is required"))?;
     let radius2 = p.get("radius2").and_then(Value::as_f64).ok_or_else(|| bad("torus", "`radius2` (number) is required"))?;
     // `center` is given in the session's current UCS, same convention as `cylinder`/`sphere`/
-    // `cone`. A torus has no orientation of its own (always upright in this slice), so only its
-    // single point needs repositioning.
-    let center = ucs_aware_point(s, "torus", center)?;
-    let t = Torus3d { center, radius1, radius2 };
-    if !t.is_valid() {
+    // `cone`. For World or any axis-aligned UCS, a torus's ring is upright either way, so only
+    // its single centre point needs repositioning — this path is byte-identical to before this
+    // change. A genuinely tilted UCS must tilt the torus's own ring plane along with the UCS's
+    // local XY plane (a real AutoCAD TORUS's ring always lies in the current UCS's XY plane at
+    // creation time) — `Torus3d` has no orientation field of its own (disclosed at the top of
+    // this file), so this is represented the same way `run_cylinder`'s tilted path is:
+    // tessellate in local coordinates, then carry every vertex into WCS via `mesh_to_wcs`,
+    // producing an `EntityKind::Mesh3d` whose ring genuinely lies in the tilted UCS's XY plane
+    // rather than staying in world XY.
+    let ucs = s.state()?.ucs.current.clone();
+    if ucs_is_world_or_axis_aligned(&ucs) {
+        let center = ucs_aware_point(s, "torus", center)?;
+        let t = Torus3d { center, radius1, radius2 };
+        if !t.is_valid() {
+            return Err(bad("torus", "`radius1` and `radius2` must both be finite and strictly positive"));
+        }
+        let handle = s.add_entity(EntityKind::Torus3d(t))?;
+        return Ok(json!({ "handle": handle.hex() }));
+    }
+    if !(center.is_finite() && radius1.is_finite() && radius1 > 1e-9 && radius2.is_finite() && radius2 > 1e-9) {
         return Err(bad("torus", "`radius1` and `radius2` must both be finite and strictly positive"));
     }
-    let handle = s.add_entity(EntityKind::Torus3d(t))?;
+    let mesh = mesh_to_wcs(&ucs, tessellate_torus(center, radius1, radius2, TORUS_PATH_SEGMENTS, TORUS_TUBE_SEGMENTS));
+    if !mesh.is_valid() {
+        return Err(bad("torus", "the tilted torus produced an invalid mesh"));
+    }
+    let handle = s.add_entity(EntityKind::Mesh3d(mesh))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 
@@ -533,11 +554,36 @@ fn run_pyramid(s: &mut Session, p: &Value) -> Result<Value> {
     let top_radius = p.get("topRadius").and_then(Value::as_f64).unwrap_or(0.0);
     let circumscribed = p.get("circumscribed").and_then(Value::as_bool).unwrap_or(false);
     // `base` is given in the session's current UCS, same convention as `box`/`cylinder`/
-    // `sphere`/`cone`/`torus`. Neither radius is ever negative in either frame and the base
-    // polygon's own orientation is fixed (no rotation parameter in this slice), so — like
-    // `cylinder`/`sphere`/`cone`/`torus` and unlike `box`'s extent/size — only the base point
-    // needs repositioning, not any sign handling.
-    let base = ucs_aware_point(s, "pyramid", base)?;
+    // `sphere`/`cone`/`torus`. For World or any axis-aligned UCS, neither radius is ever
+    // negative in either frame and the base polygon's own orientation is fixed (no rotation
+    // parameter in this slice), so — like `cylinder`/`sphere`/`cone`/`torus` — only the base
+    // point needs repositioning, not any sign handling; this path is byte-identical to before
+    // this change. A genuinely tilted UCS must tilt the base polygon's own plane (and the apex
+    // direction) along with the UCS's local XY/Z (a real AutoCAD PYRAMID's base always lies in
+    // the current UCS's XY plane, apex along its local +Z, at creation time) — `Pyramid3d` has
+    // no orientation field of its own (disclosed at the top of this file), so this is
+    // represented the same way `run_cylinder`/`run_cone`'s tilted path is: tessellate in local
+    // coordinates, then carry every vertex into WCS via `mesh_to_wcs`.
+    let ucs = s.state()?.ucs.current.clone();
+    if ucs_is_world_or_axis_aligned(&ucs) {
+        let base = ucs_aware_point(s, "pyramid", base)?;
+        let py = Pyramid3d { base_center: base, sides, base_radius, circumscribed, height, top_radius };
+        if !py.is_valid() {
+            return Err(bad(
+                "pyramid",
+                "`sides` must be an integer from 3 to 32, `baseRadius` and `height` must both be \
+                 finite and strictly positive, and `topRadius` (if given) must be finite and \
+                 non-negative",
+            ));
+        }
+        let handle = s.add_entity(EntityKind::Pyramid3d(py))?;
+        return Ok(json!({ "handle": handle.hex() }));
+    }
+    // Build (and validate) the local pyramid exactly as the World/axis-aligned branch above
+    // does, just with a local (not yet UCS-transformed) base centre, then reuse its own
+    // `base_vertex_radius`/`top_vertex_radius` (the inscribed-to-circumscribed conversion) —
+    // the same values `mesh_of`'s own `EntityKind::Pyramid3d` arm already feeds to
+    // `tessellate_pyramid` for the World case — to tessellate in local coordinates.
     let py = Pyramid3d { base_center: base, sides, base_radius, circumscribed, height, top_radius };
     if !py.is_valid() {
         return Err(bad(
@@ -547,7 +593,11 @@ fn run_pyramid(s: &mut Session, p: &Value) -> Result<Value> {
              non-negative",
         ));
     }
-    let handle = s.add_entity(EntityKind::Pyramid3d(py))?;
+    let mesh = mesh_to_wcs(&ucs, tessellate_pyramid(py.base_center, py.sides, py.base_vertex_radius(), py.top_vertex_radius(), py.height));
+    if !mesh.is_valid() {
+        return Err(bad("pyramid", "the tilted pyramid produced an invalid mesh"));
+    }
+    let handle = s.add_entity(EntityKind::Mesh3d(mesh))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 
@@ -556,14 +606,28 @@ fn run_pyramid(s: &mut Session, p: &Value) -> Result<Value> {
 /// Phase 3's eighth solid primitive: AutoCAD's own POLYSOLID (a path of 2+ points, `height`,
 /// `width`, an optional `justify` and an optional `closed`). Unlike every other primitive in
 /// this file, its defining geometry is itself a *list* of points rather than a single centre —
-/// each is read and UCS-transformed individually via [`ucs_aware_point`], the same point-level
+/// each is read in the session's current UCS's local frame first; for World or any axis-aligned
+/// UCS they are then transformed individually via [`ucs_aware_point`], the same point-level
 /// UCS-awareness every other non-box primitive already uses (`cylinder`/`sphere`/`cone`/
-/// `torus`/`pyramid`'s own base point); no axis-flip sign handling is ever needed for a point
+/// `torus`/`pyramid`'s own base point) — no axis-flip sign handling is ever needed for a point
 /// list the way `box`/`wedge`'s own extent is, since each point is independently transformed.
-/// Same JSON-only, no-prompt-sequence shape as the other non-box primitives; it does not
-/// participate in `union`/`intersect`/`subtract`'s box-only CSG path either (disclosed, out of
-/// scope, same as the others). Curved (Arc) segments and the Object-conversion input mode are
-/// out of scope this slice (disclosed in `Polysolid3d`'s own doc comment).
+/// This path is byte-identical to before this change.
+///
+/// A genuinely tilted UCS instead builds the *entire* `Polysolid3d` in local coordinates (its
+/// path points, its single elevation plane, everything [`Polysolid3d::is_valid`] checks) exactly
+/// as the axis-aligned branch does, just without transforming any point first — the wall is
+/// still perfectly planar there, where it was always defined — then tessellates it once via the
+/// existing, already-exact [`tessellate_polysolid`] (the same function `mesh_of`'s own
+/// `EntityKind::Polysolid3d` arm already calls for the World case) and only *afterwards* carries
+/// every resulting mesh vertex into WCS via [`mesh_to_wcs`]. This sidesteps the "a rotated
+/// path's points no longer share one WCS Z" problem a naive per-point transform followed by
+/// reusing `Polysolid3d`'s own flat-elevation representation would hit — the rotation happens
+/// after triangulation, not before, the same order `run_box`/`run_cylinder`/`run_cone`'s own
+/// tilted paths already use. Same JSON-only, no-prompt-sequence shape as the other non-box
+/// primitives; it does not participate in `union`/`intersect`/`subtract`'s box-only CSG path
+/// either (disclosed, out of scope, same as the others). Curved (Arc) segments and the
+/// Object-conversion input mode are out of scope this slice (disclosed in `Polysolid3d`'s own
+/// doc comment).
 fn run_polysolid(s: &mut Session, p: &Value) -> Result<Value> {
     let pts = p.get("points").and_then(Value::as_array).ok_or_else(|| bad("polysolid", "`points` (array of [x,y,z], 2+) is required"))?;
     if pts.len() < 2 {
@@ -582,9 +646,10 @@ fn run_polysolid(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad("polysolid", format!("`justify` must be \"left\", \"center\" or \"right\", got `{other}`"))),
     };
     let closed = p.get("closed").and_then(Value::as_bool).unwrap_or(false);
-    // Each point is given in the session's current UCS, same convention as `cylinder`/`sphere`/
-    // `cone`/`torus`/`pyramid`'s own base point; transformed into WCS one at a time.
-    let mut wcs_points = Vec::with_capacity(pts.len());
+    // Each point is parsed into the session's current UCS's local frame first (no transform
+    // yet) — shared by both branches below, same convention as `cylinder`/`sphere`/`cone`/
+    // `torus`/`pyramid`'s own base point.
+    let mut local_points = Vec::with_capacity(pts.len());
     for (i, v) in pts.iter().enumerate() {
         let x = v.as_array().and_then(|a| a.first()).and_then(Value::as_f64);
         let y = v.as_array().and_then(|a| a.get(1)).and_then(Value::as_f64);
@@ -594,16 +659,39 @@ fn run_polysolid(s: &mut Session, p: &Value) -> Result<Value> {
         if !local.is_finite() {
             return Err(bad("polysolid", format!("`points[{i}]` must be finite")));
         }
-        wcs_points.push(ucs_aware_point(s, "polysolid", local)?);
+        local_points.push(local);
     }
-    // A polysolid is always planar in this slice (see `Polysolid3d`'s own doc comment): the
-    // first point's own Z becomes the single shared elevation plane, matching real AutoCAD's
-    // own LWPOLYLINE-backed POLYSOLID representation (which this is written as — see
-    // `dxf_polysolid3d`'s own doc comment).
-    let elevation = wcs_points.first().map(|pt: &Vec3| pt.z).unwrap_or(0.0);
-    let points = wcs_points.iter().map(|p| p.xy()).collect();
-    let ps = Polysolid3d { points, elevation, height, width, justify, closed };
-    if !ps.is_valid() {
+    let ucs = s.state()?.ucs.current.clone();
+    if ucs_is_world_or_axis_aligned(&ucs) {
+        let mut wcs_points = Vec::with_capacity(local_points.len());
+        for local in &local_points {
+            wcs_points.push(ucs_aware_point(s, "polysolid", *local)?);
+        }
+        // A polysolid is always planar in this slice (see `Polysolid3d`'s own doc comment): the
+        // first point's own Z becomes the single shared elevation plane, matching real AutoCAD's
+        // own LWPOLYLINE-backed POLYSOLID representation (which this is written as — see
+        // `dxf_polysolid3d`'s own doc comment).
+        let elevation = wcs_points.first().map(|pt: &Vec3| pt.z).unwrap_or(0.0);
+        let points = wcs_points.iter().map(|p| p.xy()).collect();
+        let ps = Polysolid3d { points, elevation, height, width, justify, closed };
+        if !ps.is_valid() {
+            return Err(bad(
+                "polysolid",
+                "`height` and `width` must both be finite and strictly positive, `points` must have \
+                 2-100000 finite entries, and no two consecutive points (including the closing \
+                 segment when `closed`) may coincide",
+            ));
+        }
+        let handle = s.add_entity(EntityKind::Polysolid3d(ps))?;
+        return Ok(json!({ "handle": handle.hex() }));
+    }
+    // Genuinely tilted UCS: the same elevation/point-list construction as above, just kept in
+    // local coordinates instead of transformed into WCS first (see this function's own doc
+    // comment for why).
+    let local_elevation = local_points.first().map(|pt: &Vec3| pt.z).unwrap_or(0.0);
+    let local_xy = local_points.iter().map(|p| p.xy()).collect();
+    let local_ps = Polysolid3d { points: local_xy, elevation: local_elevation, height, width, justify, closed };
+    if !local_ps.is_valid() {
         return Err(bad(
             "polysolid",
             "`height` and `width` must both be finite and strictly positive, `points` must have \
@@ -611,7 +699,13 @@ fn run_polysolid(s: &mut Session, p: &Value) -> Result<Value> {
              segment when `closed`) may coincide",
         ));
     }
-    let handle = s.add_entity(EntityKind::Polysolid3d(ps))?;
+    let mesh = tessellate_polysolid(&local_ps)
+        .ok_or_else(|| bad("polysolid", "the tilted polysolid's footprint could not be tessellated (degenerate or self-intersecting path)"))?;
+    let mesh = mesh_to_wcs(&ucs, mesh);
+    if !mesh.is_valid() {
+        return Err(bad("polysolid", "the tilted polysolid produced an invalid mesh"));
+    }
+    let handle = s.add_entity(EntityKind::Mesh3d(mesh))?;
     Ok(json!({ "handle": handle.hex() }))
 }
 
