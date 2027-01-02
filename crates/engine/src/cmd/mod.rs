@@ -25,6 +25,7 @@ mod inquiry;
 mod layer;
 mod layout;
 mod lisp;
+mod loft;
 mod mleader_content;
 pub(crate) mod mleader_edit;
 mod modify;
@@ -196,6 +197,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(extrude::specs());
         v.extend(revolve::specs());
         v.extend(sweep::specs());
+        v.extend(loft::specs());
         v.extend(blocks::specs());
         v.extend(modify::specs());
         v.extend(draworder::specs());
